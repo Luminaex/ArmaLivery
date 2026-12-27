@@ -36,5 +36,5 @@ built from, and beside it a `.sha256` file with its checksum.
    is, so use plain sentences.
 5. **Publish release**, as the latest one and not as a pre-release. From then on every ArmaLivery offers it.
 
-Do not rename or replace the two files of a release: an update is only installed if the zip has the published checksum. While the
-repository is private nobody is offered anything, as GitHub does not show its releases.
+Do not rename or replace the two files of a release: an update is only installed if the zip has the published checksum. While a
+release is a draft nobody is offered it.
