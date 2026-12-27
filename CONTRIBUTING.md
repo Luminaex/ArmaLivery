@@ -1,17 +1,17 @@
 # Contributing
 
 Thank you for helping. You can report a bug, ask for a feature, change the code, or share brushes, palettes and decals.
-ArmaPaint is a working name; the repository is called ArmaLivery.
 
 ## The one rule that matters most
 
 **Nothing from Arma 3 or any other game goes in this repository**, and nothing made from such files: no textures,
-models, configs, archives, exported liveries or traced copies. This applies to issues and pull requests too.
+models, configs, archives, exported liveries or traced copies. This applies to issues and pull requests too. The only
+exceptions are the pictures of the program in `docs/media` and the helicopter in the logo.
 
 ## Code
 
-You need Windows, [Rust](https://rustup.rs) (stable) and the Visual Studio C++ build tools. [README.md](README.md) says
-how to run the program and the tests, and [PLAN.md](PLAN.md) what is planned. For anything large, open an issue first.
+You need Windows, [Rust](https://rustup.rs) (stable) and the Visual Studio C++ build tools. The [wiki](docs/wiki/Building.md)
+says how to run the program and the tests, and [PLAN.md](PLAN.md) what is planned. For anything large, open an issue first.
 
 Before a pull request:
 
@@ -43,8 +43,15 @@ Brush presets, colour palettes and image decals (stripes, chevrons, hazard marks
 - **Released under [CC0 1.0](community/LICENSE)**: anyone may use it for anything, with no credit required. You cannot
   take that back later.
 
-You do not need to know git: on GitHub, open the folder, choose **Add file > Upload files** and GitHub offers to make
-the pull request.
+The easiest way is **Share** in ArmaLivery, next to your own preset, palette or decal: it writes the files as they must be and
+shows the steps. By hand, without knowing git:
+
+1. On GitHub choose **Fork**, which makes a copy of the project that you may change.
+2. In your copy choose **Add file > Upload files** and drag the `community` folder with your files onto the page. Then
+   **Commit changes**.
+3. Choose **Contribute**, then **Open pull request**.
+
+What is accepted is built into the next version. The automated build checks that every file loads.
 
 ## Bugs and ideas
 

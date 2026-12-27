@@ -73,6 +73,25 @@ pub(crate) fn pieces(surface: &Surface, ball: Ball, number: usize) -> Vec<Piece>
 /// Calls `texel` for each texel of the piece within the ball, those of the gutter included: with the pixel's number in
 /// its tile, its squared distance from the ball's centre and the way to it from there.
 pub(crate) fn visit(surface: &Surface, piece: &Piece, ball: Ball, mut texel: impl FnMut(usize, f32, Vec3)) {
+    visit_covered(surface, piece, ball, &mut texel);
+    let triangle = &surface.triangles[piece.triangle];
+    let size = surface.sizes[triangle.slot].map(|side| side.min(TILE) as i32);
+    let reach_squared = ball.radius * ball.radius;
+    let texture = surface.sizes[triangle.slot].map(|side| side as i32);
+    let corner = [0, 1].map(|axis| piece.corner[axis].rem_euclid(texture[axis]));
+    for gutter in &surface.gutter[triangle.gutter.clone()] {
+        let (x, y) = (i32::from(gutter.x) - corner[0], i32::from(gutter.y) - corner[1]);
+        if (0..size[0]).contains(&x) && (0..size[1]).contains(&y) {
+            let from_centre = triangle.on_side(gutter.side.into(), gutter.along) - ball.centre;
+            if from_centre.length_squared() <= reach_squared {
+                texel(y as usize * TILE as usize + x as usize, from_centre.length_squared(), from_centre);
+            }
+        }
+    }
+}
+
+/// As [`visit`], without the gutter: only texels whose middle the triangle covers.
+pub(crate) fn visit_covered(surface: &Surface, piece: &Piece, ball: Ball, mut texel: impl FnMut(usize, f32, Vec3)) {
     let triangle = &surface.triangles[piece.triangle];
     let size = surface.sizes[triangle.slot].map(|side| side.min(TILE) as i32);
     let reach_squared = ball.radius * ball.radius;
@@ -104,18 +123,6 @@ pub(crate) fn visit(surface: &Surface, piece: &Piece, ball: Ball, mut texel: imp
             for x in from..=to {
                 let along = x as f32 - nearest;
                 texel(start + x as usize, along * along * per_texel + offset, nearest_point + across * along);
-            }
-        }
-    }
-
-    let texture = surface.sizes[triangle.slot].map(|side| side as i32);
-    let corner = [0, 1].map(|axis| piece.corner[axis].rem_euclid(texture[axis]));
-    for gutter in &surface.gutter[triangle.gutter.clone()] {
-        let (x, y) = (i32::from(gutter.x) - corner[0], i32::from(gutter.y) - corner[1]);
-        if (0..size[0]).contains(&x) && (0..size[1]).contains(&y) {
-            let from_centre = triangle.on_side(gutter.side.into(), gutter.along) - ball.centre;
-            if from_centre.length_squared() <= reach_squared {
-                texel(y as usize * TILE as usize + x as usize, from_centre.length_squared(), from_centre);
             }
         }
     }

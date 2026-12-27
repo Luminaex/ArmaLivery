@@ -1,9 +1,11 @@
-# ArmaPaint
+# ArmaLivery
 
-A native Arma 3 texture editor for Windows with a live 3D preview. The name is provisional and the program is in early
-development. These pages describe what is on `master`.
+A native Arma 3 texture editor for Windows with a live 3D preview. These pages describe what is on `master`.
 
-- [Getting started](Getting-started.md)
-- [Painting](Painting.md)
-- [Exporting to the game](Exporting.md)
+- [Getting started](Getting-started.md): install it, pick something, move around, save
+- [Painting](Painting.md): tools, brushes, layers, texts and pictures
+- [Exporting to the game](Exporting.md): see it while you paint, and use it in a mission
+- [Settings and shortcuts](Settings.md)
+- [Limits and questions](Limits-and-questions.md): what it cannot do, and what to do when something is wrong
+- [Building](Building.md): from the source, and the tests
 - [Contributing](Contributing.md)

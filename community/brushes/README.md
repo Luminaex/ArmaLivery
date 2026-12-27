@@ -1,7 +1,6 @@
 # Brushes
 
-Brush presets and their PNG tips. **ArmaPaint does not read this folder yet**: the plan is to build it into each release.
-The format below is the one the program uses on your computer today; the layout of this folder may still change.
+Brush presets and their PNG tips. **Share**, next to a preset of your own, writes these files for you.
 
 ## Where to put files
 
@@ -12,7 +11,7 @@ Use names that say what the brush does. Do not replace someone else's file.
 
 ## Preset format
 
-Your own presets are in `%LOCALAPPDATA%\ArmaPaint\brushes\presets.json`, and your tips in the `tips` folder beside it.
+Your own presets are in `%LOCALAPPDATA%\ArmaLivery\brushes\presets.json`, and your tips in the `tips` folder beside it.
 The file is a list; copy the presets you want to share into a new `.json` file, keeping the square brackets.
 
 ```json
@@ -57,9 +56,3 @@ Every field is required. A preset does not keep a colour.
 - A PNG, at most 4096 x 4096. Larger than 1024 is reduced to 1024, so there is no need to go beyond that.
 - Black paints and white does not. If any of the picture is see-through, what is opaque paints instead.
 - A picture that is not square is put in the middle of a square. An empty picture is refused.
-
-## Trying a shared brush
-
-Close ArmaPaint. Copy the tips into your `tips` folder and add the presets to your `presets.json`. If you have no
-`presets.json` yet, save any preset in ArmaPaint first. Keep a copy of the file: if it is damaged, ArmaPaint reports it
-and shows no presets until it is repaired or deleted.

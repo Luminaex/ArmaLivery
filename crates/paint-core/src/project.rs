@@ -10,12 +10,18 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::blend::Blend;
-use crate::document::{Document, Layer, Slot};
+use crate::document::{Document, Layer, Origin, Slot};
+use crate::effects::Effects;
+use crate::placed::{Content, Placed};
 use crate::tiles::{Pixel, TILE_PIXELS, tile_count};
 
-const FORMAT: &str = "ArmaPaint project";
-const VERSION: u32 = 2;
-/// The oldest version that can still be read. It had one layer, without a blend mode, that could not be hidden.
+const FORMAT: &str = "ArmaLivery project";
+/// What projects said before the program was given its name.
+const FORMER_FORMAT: &str = "ArmaPaint project";
+const VERSION: u32 = 5;
+/// The oldest version that can still be read. It had one layer, without a blend mode, that could not be hidden. Version 2
+/// had no effects, texts and pictures, before version 4 all slots were those of one class, and
+/// before version 5 each had the very texture that its origin names, where it is now that of the class's colour.
 const OLDEST_VERSION: u32 = 1;
 const DESCRIPTION: &str = "project.json";
 const TILE_BYTES: usize = TILE_PIXELS * size_of::<Pixel>();
@@ -38,6 +44,9 @@ struct SlotDescription {
     name: String,
     width: u32,
     height: u32,
+    /// Since version 4.
+    #[serde(default)]
+    origin: Option<Origin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,9 +59,20 @@ struct LayerDescription {
     /// Not in version 1.
     #[serde(default)]
     blend: Blend,
+    /// Since version 3.
+    #[serde(default)]
+    effects: Effects,
+    /// Since version 3.
+    #[serde(default)]
+    object: Option<Placed>,
     /// Slot and tile of every painted tile.
     tiles: Vec<(usize, usize)>,
 }
+
+/// The largest PNG file that a project may hold. More would only fill the memory.
+pub const PICTURE_BYTES: u64 = 256 << 20;
+/// Enough for hundreds of layers that are painted all over.
+const DESCRIPTION_BYTES: u64 = 512 << 20;
 
 fn yes() -> bool {
     true
@@ -62,14 +82,23 @@ fn tile_name(layer: usize, slot: usize, tile: usize) -> String {
     format!("layers/{layer}/slot{slot}/tile{tile}.rgba")
 }
 
-/// `class`: what the document was painted on.
+fn picture_name(layer: usize) -> String {
+    format!("layers/{layer}/picture.png")
+}
+
+/// `class`: what is open with the document.
 pub fn save(document: &Document, class: &str, to: impl Write + Seek) -> Result<()> {
-    let slot = |slot: &Slot| SlotDescription { name: slot.name.clone(), width: slot.size()[0], height: slot.size()[1] };
+    let slot = |slot: &Slot| {
+        let ([width, height], origin) = (slot.size(), Some(slot.origin.clone()));
+        SlotDescription { name: slot.name.clone(), width, height, origin }
+    };
     let layer = |layer: &Arc<Layer>| LayerDescription {
         name: layer.name.clone(),
         opacity: layer.opacity,
         visible: layer.visible,
         blend: layer.blend,
+        effects: layer.effects,
+        object: layer.object().map(|object| Placed::clone(object)),
         tiles: layer.tiles().map(|(slot, tile, _)| (slot, tile)).collect(),
     };
     let description = Description {
@@ -86,6 +115,10 @@ pub fn save(document: &Document, class: &str, to: impl Write + Seek) -> Result<(
     zip.start_file(DESCRIPTION, options)?;
     zip.write_all(&serde_json::to_vec_pretty(&description)?)?;
     for (index, layer) in document.layers().iter().enumerate() {
+        if let Some(Content::Picture(picture)) = layer.object().map(|object| &object.content) {
+            zip.start_file(picture_name(index), options)?;
+            zip.write_all(&picture.file)?;
+        }
         for (slot, tile, pixels) in layer.tiles() {
             zip.start_file(tile_name(index, slot, tile), options)?;
             zip.write_all(pixels.as_flattened())?;
@@ -93,6 +126,13 @@ pub fn save(document: &Document, class: &str, to: impl Write + Seek) -> Result<(
     }
     zip.finish()?;
     Ok(())
+}
+
+fn read_description(from: impl Read) -> Result<Description> {
+    let mut text = Vec::new();
+    from.take(DESCRIPTION_BYTES + 1).read_to_end(&mut text)?;
+    ensure!(text.len() as u64 <= DESCRIPTION_BYTES, "it is too large");
+    Ok(serde_json::from_slice(&text)?)
 }
 
 /// A project file whose description has been read.
@@ -103,29 +143,48 @@ pub struct Project<R> {
 
 impl<R: Read + Seek> Project<R> {
     pub fn open(from: R) -> Result<Self> {
-        let mut zip = ZipArchive::new(from).context("this is not an ArmaPaint project, or it is damaged")?;
+        let mut zip = ZipArchive::new(from).context("this is not an ArmaLivery project, or it is damaged")?;
         let description: Description =
-            serde_json::from_reader(zip.by_name(DESCRIPTION).context("this is not an ArmaPaint project")?)
+            read_description(zip.by_name(DESCRIPTION).context("this is not an ArmaLivery project")?)
                 .context("the project's description is damaged")?;
-        ensure!(description.format == FORMAT, "this is not an ArmaPaint project");
+        ensure!([FORMAT, FORMER_FORMAT].contains(&description.format.as_str()), "this is not an ArmaLivery project");
         let version = description.version;
         ensure!(
             (OLDEST_VERSION..=VERSION).contains(&version),
-            "the project was made by another version of ArmaPaint (its format is {version}; this one reads \
+            "the project was made by another version of ArmaLivery (its format is {version}; this one reads \
              {OLDEST_VERSION} to {VERSION})"
         );
         Ok(Self { zip, description })
     }
 
-    /// What it was painted on.
+    /// What was open when it was saved.
     pub fn class(&self) -> &str {
         &self.description.class
     }
 
-    /// The document, over the class's textures as they are now.
+    /// The slots it was painted on and their sizes; none if they are just those of its class, as they are in older projects.
+    pub fn known_slots(&self) -> Vec<(Origin, [u32; 2])> {
+        let slots = self.description.slots.iter();
+        slots.filter_map(|slot| Some((slot.origin.clone()?, [slot.width, slot.height]))).collect()
+    }
+
+    /// The size of a slot it was painted on, if it had one of that name.
+    pub fn slot_size(&self, name: &str) -> Option<[u32; 2]> {
+        let slot = self.description.slots.iter().find(|slot| slot.name == name)?;
+        Some([slot.width, slot.height])
+    }
+
+    /// The document, over the textures as they are now: first those of [`Self::known_slots`]. It needs [`Document::set_surface`] before it is looked at.
     pub fn into_document(mut self, slots: Vec<Slot>) -> Result<Document> {
-        let saved: Vec<_> = self.description.slots.iter().map(|slot| (&slot.name, [slot.width, slot.height])).collect();
-        let current: Vec<_> = slots.iter().map(|slot| (&slot.name, slot.size())).collect();
+        // an older project knows its slots by name only
+        let is_older = self.description.slots.iter().any(|slot| slot.origin.is_none());
+        let name_of = |slot: &Slot| if is_older { slot.name.clone() } else { slot.origin.key.clone() };
+        let saved = self.description.slots.iter().map(|slot| {
+            let origin = slot.origin.as_ref().filter(|_| !is_older);
+            (origin.map_or(&slot.name, |origin| &origin.key).clone(), [slot.width, slot.height])
+        });
+        let saved: Vec<_> = saved.collect();
+        let current: Vec<_> = slots.iter().map(|slot| (name_of(slot), slot.size())).collect();
         ensure!(
             saved == current,
             "the class's textures are not those the project was painted on: it has {saved:?}, the game {current:?}"
@@ -137,7 +196,24 @@ impl<R: Read + Seek> Project<R> {
             let opacity = saved.opacity;
             ensure!((0.0..=1.0).contains(&opacity), "the opacity of {} is {opacity}", saved.name);
             let settings = Layer::empty(saved.name, &slots);
-            let mut layer = Layer { opacity, visible: saved.visible, blend: saved.blend, ..settings };
+            let mut object = saved.object;
+            if let Some(object) = &mut object {
+                object.lie.check(slots.len()).with_context(|| format!("\"{}\" cannot be used", settings.name))?;
+                if let Some(view) = object.view.as_object_mut() {
+                    view.remove("helpers"); // a switch that there was before the first release
+                }
+                if let Content::Picture(picture) = &mut object.content {
+                    let name = picture_name(index);
+                    let file = self.zip.by_name(&name).with_context(|| format!("{name} is missing"))?;
+                    let bytes = Arc::make_mut(&mut picture.file);
+                    file.take(PICTURE_BYTES + 1)
+                        .read_to_end(bytes)
+                        .with_context(|| format!("{name} in the project is damaged"))?;
+                    ensure!(bytes.len() as u64 <= PICTURE_BYTES, "{name} in the project is too large");
+                }
+            }
+            let (visible, blend, effects) = (saved.visible, saved.blend, saved.effects);
+            let mut layer = Layer { opacity, visible, blend, effects, object: object.map(Arc::new), ..settings };
             for (slot, tile) in saved.tiles {
                 let name = tile_name(index, slot, tile);
                 let exists = slots.get(slot).is_some_and(|slot| tile < tile_count(slot.size()));
@@ -200,6 +276,7 @@ mod tests {
         let document = painted();
         let project = Project::open(Cursor::new(saved(&document))).unwrap();
         assert_eq!(project.class(), "C_Test_F");
+        assert_eq!((project.slot_size("camo1"), project.slot_size("clan")), (Some(SIZES[1]), None));
         let opened = project.into_document(slots([50, 60, 70, 255])).unwrap();
         assert!((0..2).all(|slot| opened.flatten(slot) == document.flatten(slot)));
         assert!(!opened.has_unsaved_changes() && !opened.can_undo());
@@ -233,12 +310,90 @@ mod tests {
         assert!(opened.flatten(0) == document.flatten(0));
     }
 
+    #[test]
+    fn slots_of_other_variants_come_back() {
+        let of = |mut slots: Vec<Slot>, keys: [&str; 2]| -> Vec<Slot> {
+            slots.truncate(keys.len());
+            let origin = |key: &str, number| Origin { key: key.into(), class: "Truck_F".into(), number };
+            let named = |(number, (slot, key)): (usize, (Slot, &str))| slot.of(origin(key, number), None);
+            slots.into_iter().zip(keys).enumerate().map(named).collect()
+        };
+        let mut document = painted();
+        document.set_slots(of(slots([50, 60, 70, 255]), ["camo0", "camo1"]));
+        let file = saved(&document);
+        let open = || Project::open(Cursor::new(file.clone())).unwrap();
+        let known = open().known_slots();
+        assert_eq!(
+            known.iter().map(|(origin, size)| (origin.key.as_str(), origin.number, *size)).collect::<Vec<_>>(),
+            [("camo0", 0, SIZES[0]), ("camo1", 1, SIZES[1])]
+        );
+        let opened = open().into_document(of(slots([50, 60, 70, 255]), ["camo0", "camo1"])).unwrap();
+        assert!((0..2).all(|slot| opened.is_painted(slot) && opened.flatten(slot) == document.flatten(slot)));
+        // it goes by the texture, not by what the slot is called
+        let error = open().into_document(of(slots([50, 60, 70, 255]), ["camo0", "other"])).err().unwrap();
+        assert!(error.to_string().contains("other"), "{error:#}");
+    }
+
+    #[test]
+    fn texts_pictures_and_effects_come_back_and_can_still_be_changed() {
+        use crate::placed::tests::{SIZES, a_box, on_the_right, with_an_object};
+        use crate::{OutlineEffect, ShadowEffect, Text};
+        let mut document = with_an_object(on_the_right());
+        document.change_layer(1, |layer| {
+            layer.effects = Effects {
+                outline: Some(OutlineEffect { colour: [1, 2, 3], width: 0.0123 }),
+                shadow: Some(ShadowEffect { opacity: 0.77, ..Default::default() }),
+                hue: -33.3,
+                ..Default::default()
+            }
+        });
+        document.commit();
+        let (mut text, rendered) = crate::placed::tests::object(crate::Lie { turn: 0.1, ..on_the_right() });
+        let (font, words) = ("Arial".into(), "G-ÄBC\nzwei".into());
+        text.content = Content::Text(Text { text: words, font, bold: true, italic: false, colour: [9, 8, 7] });
+        document.add_object("G-ÄBC".into(), text, rendered);
+        document.commit();
+
+        let slots = || {
+            SIZES
+                .map(|size| {
+                    Slot::new("camo".into(), size, vec![[100, 100, 100, 255]; (size[0] * size[1]) as usize]).unwrap()
+                })
+                .to_vec()
+        };
+        let file = saved(&document);
+        let mut opened = Project::open(Cursor::new(file.clone())).unwrap().into_document(slots()).unwrap();
+        opened.set_surface(Arc::new(a_box()));
+        assert!((0..3).all(|slot| opened.flatten(slot) == document.flatten(slot)));
+        for (a, b) in opened.layers().iter().zip(document.layers()) {
+            assert_eq!((&a.name, a.object(), a.effects), (&b.name, b.object(), b.effects));
+        }
+        assert!(!opened.has_unsaved_changes() && !opened.can_undo());
+
+        // what an older program kept about its view
+        let mut older = crate::Placed::clone(document.layers()[1].object().unwrap());
+        older.view = serde_json::json!({ "helpers": false, "glass": true });
+        document.change_object(1, older, crate::Rendered { tiles: Vec::new(), is_shared: false });
+        let opened = Project::open(Cursor::new(saved(&document))).unwrap().into_document(slots()).unwrap();
+        assert_eq!(opened.layers()[1].object().unwrap().view, serde_json::json!({ "glass": true }));
+
+        // one that lies on a slot the class does not have
+        let Content::Picture(_) = &document.layers()[1].object().unwrap().content else { panic!() };
+        let mut nowhere = crate::Placed::clone(document.layers()[1].object().unwrap());
+        nowhere.lie.slot = Some(7);
+        let nothing = crate::Rendered { tiles: Vec::new(), is_shared: false };
+        document.change_object(1, nowhere, nothing);
+        let error = Project::open(Cursor::new(saved(&document))).unwrap().into_document(slots()).err().unwrap();
+        assert!(format!("{error:#}").contains("Crest"), "{error:#}");
+    }
+
     /// The file was written by the program as it was in phase 2, with the same strokes as in `painted`.
     #[test]
     fn a_project_from_phase_2_still_opens() {
         let file = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/phase2.armapaint"));
         let project = Project::open(Cursor::new(file.as_slice())).unwrap();
-        assert_eq!((project.description.version, project.class()), (1, "C_Test_F"));
+        let description = &project.description;
+        assert_eq!((description.version, description.format.as_str(), project.class()), (1, FORMER_FORMAT, "C_Test_F"));
         let opened = project.into_document(slots([50, 60, 70, 255])).unwrap();
         let expected = painted();
         assert!((0..2).all(|slot| opened.is_painted(slot) && opened.flatten(slot) == expected.flatten(slot)));
@@ -255,6 +410,12 @@ mod tests {
         assert_eq!(opened.flatten(0)[0], [1, 2, 3, 255]);
         let tiles = opened.layers()[0].slots.iter().map(|tiles| tiles.existing().count()).collect::<Vec<_>>();
         assert_eq!(tiles, [2, 1]);
+    }
+
+    #[test]
+    fn a_description_that_would_fill_the_memory_is_refused() {
+        let error = read_description(std::io::repeat(b' ')).err().unwrap();
+        assert!(error.to_string().contains("too large"));
     }
 
     #[test]

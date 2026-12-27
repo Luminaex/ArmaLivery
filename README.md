@@ -1,129 +1,60 @@
-# ArmaPaint
+<div align="center">
 
-A native Arma 3 texture editor for Windows with a live 3D preview. The name is provisional and the program is in early
-development: it paints vehicles, uniforms and backpacks, on layers, with textured brushes, an eraser, a clone tool
-and a fill tool, and selects and moves paint. [PLAN.md](PLAN.md) has the phases.
+<img src="assets/logo/wide.png" alt="ArmaLivery" width="560">
 
-## Run it
+Paint Arma 3 vehicles, uniforms and backpacks in 3D.
 
-You need Arma 3 (installed through Steam), [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+<img src="docs/media/turntable.gif" alt="A painted van turning round" width="640">
 
-    cargo run --release
+</div>
 
-or, to open something straight away, `cargo run --release -- C_Hatchback_01_F`. The program itself ends up at
-`target\release\armapaint.exe`.
+---
 
-It finds the game through Steam. If that fails, or you want another copy, use **Arma 3 folder...**. Only the official
-game and Bohemia's own DLC are read; the game's files are never changed.
+### 🎨 What it does
 
-## What it does so far
+ArmaLivery is a Windows program that opens anything in your own copy of Arma 3 that can be retextured, and lets you paint
+straight onto the model. A stroke runs over every panel and texture under the brush, with the flat texture beside it.
 
-- **Objects**: every public vehicle, uniform and backpack whose textures a script can replace, with a search (name,
-  class, faction) and a category filter. Uniforms and backpacks that are not public are found by their exact class name.
-- **Uniforms** are shown on the soldier they are worn as, in the model's rest pose, without head, vest, helmet and weapon.
-  **Backpack** in the toolbar puts a backpack on, in grey, to see what it covers: the one you opened last. The pointer does
-  not go through it, and it is not painted. The bottom line names the part under the pointer (left and right are the
-  wearer's) and the parts that share its paint.
-- **Shared** in the toolbar marks in pink where several parts use the same place on the texture. On most uniforms the
-  sleeves and trouser legs do: paint on the left is on the right too, in the game as well.
-- **Painting**: the left button paints, in the 3D view across every slot under the brush and in the UV view on that slot.
-  Brush (**B**) and eraser (**E**) with size (**[** and **]**), hardness and opacity. The eraser takes
-  the paint of the chosen layer away. Hidden parts and slots that are ticked off are not painted. Parts that share a place
-  on the texture, such as mirrored sides and wheels, are painted together. Undo is **Ctrl+Z**, redo **Ctrl+Y**.
-- **Brush tips and presets** are behind the button that shows the tip: round, five textured ones, or a PNG of your own
-  (black paints, white does not; of a picture with transparency, what is opaque paints). The menu also has spacing, random
-  size, opacity and angle, scatter, and what a pen's pressure changes. A preset keeps all of that with size, hardness and
-  opacity, but not the colour. **Pen pressure is untested on hardware**: there was no tablet to try it with.
-- **Smoothing** steadies a stroke: the brush follows the pointer on a rope of that length.
-- **Mirror** paints the same on the other side of the model, left and right, from the 3D view and from the UV view.
-- **Clone** (**S**) copies from one place of the model to another, also between slots: **Alt**+click where to copy from, then
-  paint. The distance between the two stays the same from stroke to stroke until you choose another source. It copies the
-  colours you see onto the chosen layer.
-- **Parts** in the toolbar lists the doors, hatches, ramps, landing gear, canopies and the like that the vehicle's model can
-  move. Each can be closed, open or hidden, to see and paint what it covers. A hidden part gets no paint. The textures and
-  the export do not depend on it, and it is not saved. Some vehicles have doors that the model cannot open.
-- **Fill** (**G**), with a click in either view: the whole UV island (everything that hangs together on the texture), or
-  the part of it whose colour is similar to the one you click, within a tolerance. It goes by the colours you see, not
-  only by those of the chosen layer.
-- **Select** (**M**) by rectangle, lasso, UV island or colour (with a tolerance; **Everywhere** finds the colour on the
-  whole model), in either view. **Shift** adds, **Alt** subtracts, **Ctrl+Shift+I** inverts, **Ctrl+D** clears. It is one
-  selection across all slots, with a dashed edge in both views; brush, eraser, fill and clone stay inside it. In the 3D
-  view it takes what you can see, not what is behind. It can be undone, but is not saved in the project.
-- **Transform** (**T**) moves the selected paint of the chosen layer, or all of the layer's paint when nothing is
-  selected. Drag the box, or click where it should go; corners scale, the round knob turns (**Shift**: in steps of 15
-  degrees), and the toolbar has exact numbers and flips. In the 3D view the paint is laid on the surface, so it can go to
-  another panel or slot whatever their layouts; in the UV view it moves flat on that texture. **Enter** or another tool
-  puts it down, **Esc** cancels. While a large area is dragged it looks coarse until you let go.
-- **Copy and paste**: **Ctrl+C** copies the selected paint, **Ctrl+V** puts it on a new layer, ready to be moved. Only
-  within the open object.
-- **Eyedropper** (**I**, or **Alt**+click with any tool but Clone): takes the colour you see, without the 3D view's lighting.
-- **Layers**: one stack for all slots. New (**Ctrl+Shift+N**), duplicate (**Ctrl+J**), merge down (**Ctrl+E**) and
-  delete; a tick shows or hides, a double click renames, dragging moves. Each layer has an opacity and one of 17 blend
-  modes. All of it can be undone. After merging down, a blend mode of the upper layer only counts where the lower layer
-  has paint.
-- **Projects** (`.armapaint`): **Ctrl+S** saves, **Ctrl+O** opens. They hold your layers only; the texture under them
-  comes from the game each time. Projects from before there were layers still open.
-- **Autosave**: unsaved work is copied in the background, at most every 20 seconds (less often for very large projects),
-  to a place of ArmaPaint's own. After a crash the next start offers it. Your project file only changes when you save.
-- **Export**: a `.paa` and a `.png` for each slot with paint on a layer that is shown, and the code that applies them (see
-  below).
-- **Export GIF...** saves a looping picture (800 by 500, 4.5 seconds) of the model turning round once, from the height you
-  look from. It shows the lighting, glass, open and hidden parts and backpack as the 3D view does, without the grid,
-  wireframe and marks.
-- **3D**: right drag orbits, middle drag pans, the wheel zooms to the pointer, **F** frames the vehicle. A right click
-  selects the slot under the pointer. The toolbar has view presets, lighting, wireframe, the grid, parts the game hides
-  at first, helper faces and glass.
-- **UV**: the selected slot's texture with its layout. Right or middle drag pans, the wheel zooms, **Fit** shows all of
-  it. What the pointer is on is highlighted in the other view, and described at the bottom of the window.
-- **Slots**: the class's `hiddenSelections` with their textures; the tick shows or hides one on the vehicle. Textures
-  that the game does not have are listed below; such slots start as one plain colour. Some slots cannot be painted,
-  and say why: those whose part of the model is missing or gets its texture from another slot, and `insignia`, the patch
-  on a soldier's shoulder.
+There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. **Send to game** shows the
+result in the running game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 
-The 3D view shows colour textures with simple lighting. It is not the game's shading: no normal maps or reflections.
+The [guide](docs/wiki/Home.md) explains all of it, including [what it cannot do](docs/wiki/Limits-and-questions.md).
 
-## See it in the game
+---
 
-A vehicle:
+### 🚀 Get started
 
-1. **Export...** to a folder named `textures` inside your mission's folder (next to `mission.sqm`).
-2. Paste the code from the export window (also in `..._init.txt`) into the vehicle's init field in the editor, for example
+You need 64-bit Windows and Arma 3 from Steam. No mods and no Arma 3 Tools.
 
-       this setVariable ["BIS_enableRandomization", false];
-       this setObjectTexture [0, "textures\c_hatchback_01_f_0_camo1_co.paa"];
+Download the zip from [Releases](https://github.com/Luminaex/ArmaLivery/releases), unpack it and start `armalivery.exe`.
+Windows may say that it protected your PC, because the program is not signed: choose **More info**, then **Run anyway**.
+It asks GitHub at every start whether a newer version is out, and can install that for you;
+[Settings](docs/wiki/Settings.md#updates) turns this off. Nothing else is sent.
+If you would rather not download it, [build it yourself](docs/wiki/Building.md).
 
-3. Preview the mission. The vehicle must be of the class you painted.
+Press **New**, pick something and paint. [Getting started](docs/wiki/Getting-started.md) has the rest.
 
-A uniform or a backpack:
+---
 
-1. **Export...** to the same `textures` folder.
-2. In the editor, give the soldier the uniform or backpack you painted, and the variable name `wearer`.
-3. Paste the code from the export window (also in `..._initServer.txt`) into `initServer.sqf` in the mission's folder, for
-   example
+### 📸 See it work
 
-       waitUntil { time > 0 };
-       wearer setObjectTextureGlobal [0, "textures\u_b_combatuniform_mcam_0_camo_co.paa"];
-       (backpackContainer wearer) setObjectTextureGlobal [0, "textures\b_kitbag_mcamo_0_camo_co.paa"];
+<img src="docs/media/decal.gif" alt="Moving a picture over the side of a van" width="49%"> <img src="docs/media/painting.png" alt="A van in the 3D view and its texture in the UV view" width="49%">
+<img src="docs/media/helicopter.png" alt="A helicopter with a text and a star" width="49%"> <img src="docs/media/uniform.png" alt="A uniform with a dyed shirt" width="49%">
 
-4. Preview the mission.
+---
 
-A mission cannot add a new uniform; it can only put the texture on by script. It is lost when the soldier changes the
-uniform or backpack, so the script has to do it again then, and after a respawn.
+### 🤝 Join in
 
-ArmaPaint keeps its settings, an index of the game's archives, its autosaves and your brushes in `%LOCALAPPDATA%\ArmaPaint`.
-The settings and the index can be deleted; the `autosave` folder holds work that was not saved, and `brushes` your presets
-and tips.
+Made a brush, palette or decal you like? Press **Share** next to it and follow the steps; good ones come with the next
+version for everybody. Bug reports, ideas and code are welcome too. [CONTRIBUTING.md](CONTRIBUTING.md) has the few rules.
 
-## Tests
+---
 
-    cargo test                                       needs nothing
-    cargo test --release -- --ignored --nocapture    reads the installed game
+### 📌 Small print
 
-The second set checks that every class can be read, opens every vehicle model and every uniform and backpack class, tries
-the pointer and the layer panel, opens every moving part, mirrors and clones, selects and moves paint, makes GIFs, paints, saves, recovers and exports a van, a uniform and a backpack (to folders in `%TEMP%\ArmaPaintScratch`), measures the speed of a large brush
-and of many layers, and draws the window to a PNG in the temporary folder (`ARMAPAINT_CLASS` picks the vehicle,
-`ARMAPAINT_POINTER=x,y` places the pointer).
-
-## Licence
-
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you prefer. See [NOTICE](NOTICE) for credits.
+- The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you prefer. [NOTICE](NOTICE) has the credits, and
+  shared brushes, palettes and decals are [CC0](community/LICENSE).
+- The helicopter in the logo is the UH-80 Ghost Hawk icon from Arma 3. It belongs to Bohemia Interactive and is not covered by
+  this project's licences. The same goes for the models and textures seen in the pictures; the liveries are made up.
+- ArmaLivery is a fan project, not made, endorsed or supported by Bohemia Interactive. It contains no other game files and
+  never changes yours.

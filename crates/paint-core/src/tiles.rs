@@ -18,6 +18,11 @@ pub struct Tiles {
     tiles: Vec<Option<Tile>>,
 }
 
+/// The same tiles for other slots. `new`: for each of them its size, and which of the old ones it is, if any.
+pub fn on_slots(tiles: &[Tiles], new: &[([u32; 2], Option<usize>)]) -> Vec<Tiles> {
+    new.iter().map(|&(size, old)| old.map_or_else(|| Tiles::new(size), |old| tiles[old].clone())).collect()
+}
+
 /// The part of a texture that a tile covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Area {

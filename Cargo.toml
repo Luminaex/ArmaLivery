@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/a3-formats", "crates/paint-core", "crates/armapaint"]
+members = ["crates/a3-formats", "crates/paint-core", "crates/armalivery"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,15 +8,18 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
+repository = "https://github.com/Luminaex/ArmaLivery"
 
 [workspace.dependencies]
 a3-formats = { path = "crates/a3-formats" }
 paint-core = { path = "crates/paint-core" }
-eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "wgpu"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu"] }
 egui_dock = "=0.23.0"
+egui-phosphor = "0.15"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["derive"] }
-glam = { version = "0.34", features = ["bytemuck"] }
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
 rayon = "1.12"
 png = "0.18"
 pollster = "1"
@@ -24,9 +27,13 @@ rfd = "0.18"
 rust-lzo1x = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 texpresso = { version = "2.0.2", features = ["rayon"] }
 anyhow = "1"
+# the encryption that Windows has
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 winreg = "0.56"
+winresource = { version = "0.1.34", default-features = false }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Dependencies are optimised in debug builds too: decoding textures is unusably slow otherwise.

@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::blend::{Blend, over};
 use crate::document::{Document, Layer};
+use crate::effects::Effects;
 use crate::mips::halve;
 use crate::selection::Selection;
 use crate::surface::Surface;
@@ -26,6 +27,7 @@ pub struct Cutout {
     /// Of the layer.
     opacity: f32,
     blend: Blend,
+    effects: Effects,
     /// Per slot and tile its smaller versions, each half as large as the one before, once they are wanted.
     smaller: Vec<Vec<OnceLock<Vec<Vec<Pixel>>>>>,
 }
@@ -50,11 +52,12 @@ pub struct Spot {
 }
 
 impl Cutout {
-    /// Of the active layer; `None` when there is no paint within the selection. The document stays as it is.
+    /// Of the active layer, where the open model has it; `None` when there is no paint within the selection. The document
+    /// stays as it is.
     pub fn take(document: &Document) -> Option<Self> {
         let layer = &document.layers()[document.active()];
         let selection = document.selection();
-        let taken: Vec<_> = layer.tiles().collect();
+        let taken: Vec<_> = layer.tiles().filter(|&(slot, ..)| document.slots()[slot].number.is_some()).collect();
         let taken = taken.into_par_iter().filter_map(|(slot, number, tile)| {
             let Some(selection) = selection else { return Some((slot, number, tile.clone())) };
             let mask = selection.tile((slot, number))?;
@@ -72,7 +75,7 @@ impl Cutout {
         }
         let count = |slot: &Tiles| (0..slot.count()).map(|_| OnceLock::new()).collect();
         let smaller = slots.iter().map(count).collect();
-        Some(Self { slots, sizes, opacity: layer.opacity, blend: layer.blend, smaller })
+        Some(Self { slots, sizes, opacity: layer.opacity, blend: layer.blend, effects: layer.effects, smaller })
     }
 
     pub fn is_on(&self, slot: usize) -> bool {
@@ -137,7 +140,17 @@ impl Cutout {
 
     /// As a layer of its own.
     pub(crate) fn layer(&self, name: String) -> Layer {
-        Layer { name, visible: true, opacity: self.opacity, blend: self.blend, slots: self.slots.clone() }
+        Layer {
+            name,
+            visible: true,
+            opacity: self.opacity,
+            blend: self.blend,
+            effects: self.effects,
+            slots: self.slots.clone(),
+            object: None,
+            under: None,
+            visible_before: None,
+        }
     }
 
     /// The pixel of one of the versions; the texture repeats beyond its sides.
@@ -165,19 +178,24 @@ impl Cutout {
     /// In the last version a tile is one pixel.
     const LAST_LEVEL: usize = TILE.ilog2() as usize;
 
-    /// The colour at a spot, mixed from the four pixels around it, with an alpha from 0 to 1.
+    /// The colour at a spot, as [`mixed`] gives it.
     fn colour(&self, spot: &Spot) -> (Pixel, f32) {
         let (slot, at) = spot.from;
-        let mut sum = [0.0; 4];
-        for ((x, y), share) in around(at / (1 << spot.level) as f32) {
-            let pixel = self.pixel(slot, spot.level, x, y);
-            let alpha = f32::from(pixel[3]) * share;
-            (0..3).for_each(|c| sum[c] += f32::from(pixel[c]) * alpha);
-            sum[3] += alpha;
-        }
-        let [r, g, b] = [sum[0], sum[1], sum[2]].map(|c| (c / sum[3].max(f32::MIN_POSITIVE) + 0.5) as u8);
-        ([r, g, b, 255], sum[3] / 255.0)
+        mixed(at / (1 << spot.level) as f32, |x, y| self.pixel(slot, spot.level, x, y))
     }
+}
+
+/// The colour at a place between pixels, mixed from the four around it, with an alpha from 0 to 1.
+pub(crate) fn mixed(at: Vec2, pixel: impl Fn(i32, i32) -> Pixel) -> (Pixel, f32) {
+    let mut sum = [0.0; 4];
+    for ((x, y), share) in around(at) {
+        let pixel = pixel(x, y);
+        let alpha = f32::from(pixel[3]) * share;
+        (0..3).for_each(|c| sum[c] += f32::from(pixel[c]) * alpha);
+        sum[3] += alpha;
+    }
+    let [r, g, b] = [sum[0], sum[1], sum[2]].map(|c| (c / sum[3].max(f32::MIN_POSITIVE) + 0.5) as u8);
+    ([r, g, b, 255], sum[3] / 255.0)
 }
 
 /// The four pixels around a place, and how much of each there is.
@@ -308,6 +326,8 @@ impl Moving {
         for ((slot, tile), content) in contents {
             document.replace_tile(self.layer, slot, tile, content);
         }
+        // outline and shadow come back once it is put down
+        document.show_under(self.layer, None);
         self.changed = now;
     }
 
@@ -320,6 +340,7 @@ impl Moving {
     /// Everything is as it was, and the paint can be placed again.
     pub fn restore(&mut self, document: &mut Document) {
         self.put_back(document, |_| true);
+        document.show_under(self.layer, self.original.under.clone());
         self.changed.clear();
         document.commit(); // comes to nothing
     }

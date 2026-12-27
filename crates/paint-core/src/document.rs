@@ -1,15 +1,20 @@
 //! What is being painted: the game's textures at the bottom, layers above them, and the steps to undo.
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
-use crate::blend::{Blend, composite};
+use crate::blend::{Blend, composite, over};
 use crate::cutout::Cutout;
+use crate::effects::{Effects, Under};
+use crate::placed::{Placed, Rendered};
 use crate::selection::Selection;
-use crate::tiles::{Area, Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, tile_count, tiles_across};
+use crate::surface::Surface;
+use crate::tiles::{self, Area, Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, tile_count, tiles_across};
 
 /// Undo keeps at most this much, but always the last step.
 const UNDO_BYTES: usize = 1 << 30;
@@ -34,14 +39,29 @@ pub struct Document {
     version: u64,
     saved_version: Option<u64>,
     newest_version: u64,
+    /// The model with everything that moves as it was when it was opened: what outlines and shadows are measured on.
+    surface: Option<Arc<Surface>>,
 }
 
 /// One texture that the layers lie on.
 #[derive(Clone)]
 pub struct Slot {
     pub name: String,
+    pub origin: Origin,
+    /// What the open model knows it by; `None` when only other variants of the model have it.
+    pub number: Option<usize>,
     size: [u32; 2],
     base: Arc<Vec<Pixel>>,
+}
+
+/// Which of the game's textures a slot was made for. What is open now can have another one there that is laid out alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The same for all classes that have the texture, and different for all slots of a document.
+    pub key: String,
+    /// The first class that was open with it, and its number there.
+    pub class: String,
+    pub number: usize,
 }
 
 /// A copy shares the layers, and changed layers still share their unchanged tiles.
@@ -62,8 +82,15 @@ pub struct Layer {
     /// 0 to 1.
     pub opacity: f32,
     pub blend: Blend,
-    /// One per slot.
+    pub effects: Effects,
+    /// The paint, without the effects. One per slot.
     pub(crate) slots: Vec<Tiles>,
+    /// What the paint was made from, if it is a text or a picture that can be changed.
+    pub(crate) object: Option<Arc<Placed>>,
+    /// Outline and shadow. During a stroke they are those from before it.
+    pub(crate) under: Option<Arc<Under>>,
+    /// While a single layer is shown alone: whether this one was visible before. Not saved.
+    pub(crate) visible_before: Option<bool>,
 }
 
 /// The layers as they were before an action (or after it, once undone).
@@ -83,7 +110,13 @@ impl Slot {
             "the texture of {name} is {width} x {height}; sides must be powers of two up to {MAX_SIDE}"
         );
         ensure!(base.len() == width as usize * height as usize, "the texture of {name} has the wrong number of pixels");
-        Ok(Self { name, size, base: Arc::new(base) })
+        let origin = Origin { key: name.clone(), ..Origin::default() };
+        Ok(Self { name, origin, number: Some(0), size, base: Arc::new(base) })
+    }
+
+    /// Says which one of the game's it is.
+    pub fn of(self, origin: Origin, number: Option<usize>) -> Self {
+        Self { origin, number, ..self }
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -99,7 +132,22 @@ impl Slot {
 impl Layer {
     pub(crate) fn empty(name: String, slots: &[Slot]) -> Self {
         let slots = slots.iter().map(|slot| Tiles::new(slot.size)).collect();
-        Self { name, visible: true, opacity: 1.0, blend: Blend::Normal, slots }
+        Self {
+            name,
+            visible: true,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            effects: Effects::default(),
+            slots,
+            object: None,
+            under: None,
+            visible_before: None,
+        }
+    }
+
+    /// The text or the picture that the layer shows. Such a layer cannot be painted on.
+    pub fn object(&self) -> Option<&Arc<Placed>> {
+        self.object.as_ref()
     }
 
     /// Whether what is painted on it can be seen at all.
@@ -111,11 +159,80 @@ impl Layer {
         self.slots.len()
     }
 
-    fn is_like(&self, other: &Self) -> bool {
-        (self.visible, self.opacity, self.blend) == (other.visible, other.opacity, other.blend)
+    /// Whether there is nothing on it, neither paint nor a text or picture.
+    pub fn is_empty(&self) -> bool {
+        self.object.is_none() && self.tiles().next().is_none()
     }
 
-    /// Slot, number and content of every tile.
+    /// The layer over other slots, as [`tiles::on_slots`].
+    fn on_slots(&self, new: &[([u32; 2], Option<usize>)]) -> Self {
+        let object = self.object.clone().and_then(|mut object| {
+            if let Some(slot) = object.lie.slot {
+                let now = new.iter().position(|&(_, old)| old == Some(slot))?;
+                if now != slot {
+                    Arc::make_mut(&mut object).lie.slot = Some(now);
+                }
+            }
+            Some(object)
+        });
+        let under = self.under.as_ref().map(|under| Arc::new(under.on_slots(new)));
+        Self { slots: tiles::on_slots(&self.slots, new), object, under, ..self.clone() }
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        (self.visible, self.opacity, self.blend, self.effects)
+            == (other.visible, other.opacity, other.blend, other.effects)
+    }
+
+    /// A tile of the paint with its effects, before opacity and blend mode; `None` when there is nothing on it.
+    fn look(&self, slot: usize, tile: usize) -> Option<Cow<'_, [Pixel]>> {
+        let paint = self.slots[slot].get(tile);
+        let under = self.under.as_ref().and_then(|under| under.tiles[slot].get(tile));
+        let recoloured = |pixel: Pixel| if self.effects.has_colours() { self.effects.recoloured(pixel) } else { pixel };
+        Some(match (paint, under) {
+            (None, None) => return None,
+            (None, Some(under)) => Cow::Borrowed(under.as_slice()),
+            (Some(paint), None) if !self.effects.has_colours() => Cow::Borrowed(paint.as_slice()),
+            (Some(paint), None) => paint.iter().map(|&pixel| recoloured(pixel)).collect(),
+            (Some(paint), Some(under)) => {
+                let lay =
+                    |(&under, &pixel): (&Pixel, &Pixel)| over(under, recoloured(pixel), f32::from(pixel[3]) / 255.0);
+                under.iter().zip(paint.iter()).map(lay).collect()
+            }
+        })
+    }
+
+    /// Slot and number of the tiles that [`Self::look`] has something for.
+    fn seen_tiles(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.stored_tiles().map(|(slot, tile, _)| (slot, tile))
+    }
+
+    /// As [`Self::tiles`], those of outline and shadow too.
+    fn stored_tiles(&self) -> impl Iterator<Item = (usize, usize, &Tile)> {
+        let under = self.under.iter().flat_map(|under| under.tiles.iter().enumerate());
+        let under = under.flat_map(|(slot, tiles)| tiles.existing().map(move |(number, tile)| (slot, number, tile)));
+        self.tiles().chain(under)
+    }
+
+    /// Works out outline and shadow again if the paint or the settings have changed.
+    fn refresh(&mut self, surface: Option<&Arc<Surface>>) {
+        self.under = self.effects.has_under().then(|| {
+            let surface = surface.expect("a document whose layers have effects needs the model's surface");
+            Arc::new(Under::new(surface, &self.slots, &self.effects))
+        });
+    }
+
+    fn is_fresh(&self, surface: Option<&Arc<Surface>>) -> bool {
+        match (&self.under, surface) {
+            (Some(under), Some(surface)) => {
+                self.effects.has_under() && under.is_for(surface, &self.slots, &self.effects)
+            }
+            (Some(_), None) => false,
+            (None, _) => !self.effects.has_under(),
+        }
+    }
+
+    /// Slot, number and content of every tile of the paint.
     pub(crate) fn tiles(&self) -> impl Iterator<Item = (usize, usize, &Tile)> {
         self.slots
             .iter()
@@ -126,7 +243,19 @@ impl Layer {
     /// Slot and number of the tiles that are not one and the same in both layers.
     fn different_tiles(&self, other: &Self) -> Vec<(usize, usize)> {
         let tiles = self.slots.iter().zip(&other.slots).enumerate();
-        tiles.flat_map(|(slot, (a, b))| a.different(b).map(move |tile| (slot, tile))).collect()
+        let paint = tiles.flat_map(|(slot, (a, b))| a.different(b).map(move |tile| (slot, tile)));
+        let under = match (&self.under, &other.under) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => Vec::new(),
+            (Some(a), Some(b)) => {
+                let tiles = a.tiles.iter().zip(&b.tiles).enumerate();
+                tiles.flat_map(|(slot, (a, b))| a.different(b).map(move |tile| (slot, tile))).collect()
+            }
+            (a, b) => {
+                let tiles = a.iter().chain(b).flat_map(|under| under.tiles.iter().enumerate());
+                tiles.flat_map(|(slot, tiles)| tiles.existing().map(move |(tile, _)| (slot, tile))).collect()
+            }
+        };
+        paint.chain(under).collect()
     }
 }
 
@@ -141,7 +270,8 @@ impl Stack {
 
     fn has_same_layers(&self, other: &Self) -> bool {
         let same = |(a, b): (&Arc<Layer>, &Arc<Layer>)| {
-            Arc::ptr_eq(a, b) || a.name == b.name && a.is_like(b) && a.different_tiles(b).is_empty()
+            Arc::ptr_eq(a, b)
+                || a.name == b.name && a.object == b.object && a.is_like(b) && a.different_tiles(b).is_empty()
         };
         self.layers.len() == other.layers.len() && self.layers.iter().zip(&other.layers).all(same)
     }
@@ -165,7 +295,7 @@ impl Stack {
             return if a.is_shown() { a.different_tiles(b) } else { Vec::new() };
         }
         let shown = a.iter().chain(b).filter(|layer| layer.is_shown());
-        shown.flat_map(|layer| layer.tiles().map(|(slot, tile, _)| (slot, tile))).collect()
+        shown.flat_map(|layer| layer.seen_tiles()).collect()
     }
 
     /// The size of the pixels that `other` does not have.
@@ -175,11 +305,11 @@ impl Stack {
             .layers
             .iter()
             .filter(changed)
-            .flat_map(|layer| layer.tiles())
+            .flat_map(|layer| layer.stored_tiles())
             .map(|(.., tile)| Arc::as_ptr(tile))
             .collect();
         if !own.is_empty() {
-            for (.., tile) in other.layers.iter().flat_map(|layer| layer.tiles()) {
+            for (.., tile) in other.layers.iter().flat_map(|layer| layer.stored_tiles()) {
                 own.remove(&Arc::as_ptr(tile));
             }
         }
@@ -191,8 +321,12 @@ impl Stack {
 impl Document {
     /// One empty layer over the slots' textures.
     pub fn new(slots: Vec<Slot>) -> Self {
-        let layer = Layer::empty("Layer 1".into(), &slots);
+        let layer = Self::first_layer(&slots);
         Self::with_layers(slots, vec![layer], 0)
+    }
+
+    fn first_layer(slots: &[Slot]) -> Layer {
+        Layer::empty("Layer 1".into(), slots)
     }
 
     pub(crate) fn with_layers(slots: Vec<Slot>, layers: Vec<Layer>, active: usize) -> Self {
@@ -209,6 +343,79 @@ impl Document {
             version: 0,
             saved_version: Some(0),
             newest_version: 0,
+            surface: None,
+        }
+    }
+
+    /// Gives it the model that outlines and shadows are measured on, and works out those of its layers. Necessary before a
+    /// layer can have any.
+    pub fn set_surface(&mut self, surface: Arc<Surface>) {
+        self.surface = Some(surface);
+        self.refresh();
+        self.changed.extend(self.stack.layers.iter().flat_map(|layer| layer.seen_tiles()));
+    }
+
+    /// Puts the layers over other textures, in every step to undo as well. Those that it had already keep their paint; the
+    /// rest start empty, and what was on the ones that are missing is gone for good. It needs [`Document::set_surface`]
+    /// afterwards.
+    pub fn set_slots(&mut self, slots: Vec<Slot>) {
+        self.lay_over(slots);
+        // no file has any of these
+        let steps = self.undo.iter_mut().chain(&mut self.redo).map(|step| &mut step.version);
+        for version in steps.chain([&mut self.version]) {
+            self.newest_version += 1;
+            *version = self.newest_version;
+        }
+        self.saved_version = None;
+    }
+
+    /// What the slot looks like over another texture of the same size.
+    pub fn flatten_over(&self, slot: usize, base: Vec<Pixel>) -> Vec<Pixel> {
+        assert_eq!(base.len(), self.slots[slot].base.len());
+        let mut other = self.clone();
+        other.slots[slot].base = Arc::new(base);
+        other.flatten(slot)
+    }
+
+    /// Puts the layers over the textures of another variant or colour of the model. `slots`: those it has now, in the same order, and
+    /// any that are new. No paint is lost or changed, so that there is nothing to save. As [`Self::set_slots`] otherwise.
+    pub fn switch_slots(&mut self, slots: Vec<Slot>) {
+        let is_kept = |(old, new): (&Slot, &Slot)| old.origin == new.origin && old.size == new.size;
+        assert!(slots.len() >= self.slots.len() && self.slots.iter().zip(&slots).all(is_kept), "a slot is missing");
+        self.lay_over(slots);
+    }
+
+    fn lay_over(&mut self, slots: Vec<Slot>) {
+        self.commit();
+        let place =
+            |new: &Slot| self.slots.iter().position(|old| old.origin.key == new.origin.key && old.size == new.size);
+        let new: Vec<_> = slots.iter().map(|slot| (slot.size, place(slot))).collect();
+        // steps share their layers, and still do afterwards; the old ones are kept so that no address is used twice
+        let mut moved: HashMap<*const Layer, (Arc<Layer>, Arc<Layer>)> = HashMap::new();
+        let steps = self.undo.iter_mut().chain(&mut self.redo).map(|step| &mut step.stack);
+        for stack in steps.chain([&mut self.stack]) {
+            for layer in &mut stack.layers {
+                let old = layer.clone();
+                let (_, moved) =
+                    moved.entry(Arc::as_ptr(layer)).or_insert_with(|| (old.clone(), Arc::new(old.on_slots(&new))));
+                *layer = moved.clone();
+            }
+            stack.selection = stack.selection.take().and_then(|own| own.on_slots(&new)).map(Arc::new);
+        }
+        let all = new.iter().enumerate().flat_map(|(slot, &(size, _))| (0..tile_count(size)).map(move |t| (slot, t)));
+        self.changed = all.collect();
+        self.slots = slots;
+    }
+
+    /// Brings outlines and shadows up to date.
+    fn refresh(&mut self) {
+        let surface = self.surface.as_ref();
+        for layer in self.stack.layers.iter_mut().filter(|layer| !layer.is_fresh(surface)) {
+            let before = layer.clone();
+            Arc::make_mut(layer).refresh(surface);
+            if layer.is_shown() {
+                self.changed.extend(before.different_tiles(layer));
+            }
         }
     }
 
@@ -234,7 +441,7 @@ impl Document {
 
     /// Whether there is something on the slot that can be seen.
     pub fn is_painted(&self, slot: usize) -> bool {
-        self.stack.layers.iter().any(|layer| layer.is_shown() && layer.slots[slot].existing().next().is_some())
+        self.stack.layers.iter().any(|layer| layer.is_shown() && layer.seen_tiles().any(|(on, _)| on == slot))
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
@@ -261,6 +468,25 @@ impl Document {
         self.saved_version = None;
     }
 
+    /// The slot of what was changed since the textures were last brought up to date, if none of it is on the open model.
+    pub fn changed_elsewhere(&self) -> Option<usize> {
+        let is_elsewhere = self.changed.iter().all(|&(slot, _)| self.slots[slot].number.is_none());
+        self.changed.first().map(|&(slot, _)| slot).filter(|_| is_elsewhere)
+    }
+
+    /// Notes the model that texts and pictures lie on, for those of older projects, which did not say so. It must have no
+    /// steps to undo yet.
+    pub fn note_model(&mut self, model: &str) {
+        for layer in &mut self.stack.layers {
+            let Some(object) = &layer.object else { continue };
+            if object.view.as_object().is_some_and(|view| !view.contains_key("model")) {
+                let mut object = object.clone();
+                Arc::make_mut(&mut object).view["model"] = model.into();
+                Arc::make_mut(layer).object = Some(object);
+            }
+        }
+    }
+
     pub(crate) fn take_changed(&mut self) -> Vec<(usize, usize)> {
         std::mem::take(&mut self.changed).into_iter().collect()
     }
@@ -269,15 +495,29 @@ impl Document {
     pub(crate) fn replace_tile(&mut self, layer: usize, slot: usize, tile: usize, content: Option<Tile>) {
         self.pending.get_or_insert_with(|| self.stack.clone());
         let layer = Arc::make_mut(&mut self.stack.layers[layer]);
+        assert!(layer.object.is_none(), "a text or a picture is not painted on");
         layer.slots[slot].replace(tile, content);
         if layer.is_shown() {
             self.changed.insert((slot, tile));
         }
     }
 
+    /// Shows other outlines and shadows on a layer, or none, until the next commit.
+    pub(crate) fn show_under(&mut self, layer: usize, under: Option<Arc<Under>>) {
+        let layer = &mut self.stack.layers[layer];
+        if layer.under.is_some() || under.is_some() {
+            let before = layer.clone();
+            Arc::make_mut(layer).under = under;
+            if layer.is_shown() {
+                self.changed.extend(before.different_tiles(layer));
+            }
+        }
+    }
+
     fn change(&mut self, change: impl FnOnce(&mut Stack)) {
         let before = self.stack.clone();
         change(&mut self.stack);
+        self.refresh();
         self.changed.extend(before.visible_differences(&self.stack));
         self.pending.get_or_insert(before);
     }
@@ -302,6 +542,7 @@ impl Document {
     /// Makes the changes since the last commit one step to undo, unless they came to nothing.
     pub fn commit(&mut self) {
         let Some(before) = self.pending.take() else { return };
+        self.refresh();
         let is_only_selection = before.has_same_layers(&self.stack);
         if is_only_selection && before.has_same_selection(&self.stack) {
             return;
@@ -342,6 +583,33 @@ impl Document {
         self.commit();
     }
 
+    /// A new layer above the active one with a text or a picture. A step only after [`Document::commit`].
+    pub fn add_object(&mut self, name: String, object: Placed, rendered: Rendered) {
+        let layer = Layer::empty(name, &self.slots);
+        self.change(|stack| {
+            stack.active += 1;
+            stack.layers.insert(stack.active, Arc::new(layer));
+        });
+        self.change_object(self.active(), object, rendered);
+    }
+
+    /// Puts another text or picture, or the same one lying elsewhere, on a layer that has one. `rendered`: what it comes
+    /// to. A step only after [`Document::commit`].
+    pub fn change_object(&mut self, layer: usize, object: Placed, rendered: Rendered) {
+        let mut slots: Vec<_> = self.slots.iter().map(|slot| Tiles::new(slot.size)).collect();
+        for ((slot, tile), pixels) in rendered.tiles {
+            slots[slot].replace(tile, Some(pixels));
+        }
+        self.change_layer(layer, |layer| (layer.slots, layer.object) = (slots, Some(Arc::new(object))));
+    }
+
+    /// Makes the active layer's text or picture ordinary paint, which can be painted on but not changed as such.
+    pub fn turn_into_paint(&mut self) {
+        self.commit();
+        self.change_layer(self.active(), |layer| layer.object = None);
+        self.commit();
+    }
+
     pub fn duplicate_layer(&mut self) {
         let layer = &self.stack.layers[self.stack.active];
         self.insert_layer(Layer { name: format!("{} copy", layer.name), ..Layer::clone(layer) });
@@ -357,17 +625,57 @@ impl Document {
         self.commit();
     }
 
-    pub fn can_delete_layer(&self) -> bool {
-        self.stack.layers.len() > 1
-    }
-
-    /// Deletes the active layer; the one below it becomes active.
+    /// Deletes the active layer; the one below it becomes active. A fresh one takes the place of the last one.
     pub fn delete_layer(&mut self) {
-        assert!(self.can_delete_layer(), "the last layer stays");
         self.commit();
+        let fresh = Arc::new(Self::first_layer(&self.slots));
         self.change(|stack| {
             stack.layers.remove(stack.active);
             stack.active = stack.active.saturating_sub(1);
+            if stack.layers.is_empty() {
+                stack.layers.push(fresh);
+            }
+        });
+        self.commit();
+    }
+
+    /// Takes everything off the active layer, whatever is selected. Its name and settings stay.
+    pub fn clear_layer(&mut self) {
+        self.commit();
+        let Layer { slots, .. } = Layer::empty(String::new(), &self.slots);
+        self.change_layer(self.active(), |layer| (layer.slots, layer.object) = (slots, None));
+        self.commit();
+    }
+
+    /// Shows or hides a layer. What was visible before one was shown alone does not come back then.
+    pub fn set_visible(&mut self, layer: usize, visible: bool) {
+        self.commit();
+        self.change(|stack| {
+            for other in stack.layers.iter_mut().filter(|other| other.visible_before.is_some()) {
+                Arc::make_mut(other).visible_before = None;
+            }
+            Arc::make_mut(&mut stack.layers[layer]).visible = visible;
+        });
+        self.commit();
+    }
+
+    /// Shows this layer and no other one; if that is so already, those that were visible before.
+    pub fn show_alone(&mut self, alone: usize) {
+        self.commit();
+        let is_alone = self.stack.layers.iter().enumerate().all(|(number, layer)| {
+            let is_restorable = number != alone || layer.visible_before.is_some();
+            layer.visible == (number == alone) && is_restorable
+        });
+        self.change(|stack| {
+            for (number, layer) in stack.layers.iter_mut().enumerate() {
+                let layer = Arc::make_mut(layer);
+                if is_alone {
+                    layer.visible = layer.visible_before.take().unwrap_or(layer.visible);
+                } else {
+                    layer.visible_before.get_or_insert(layer.visible);
+                    layer.visible = number == alone;
+                }
+            }
         });
         self.commit();
     }
@@ -401,24 +709,24 @@ impl Document {
     /// Makes the active layer and the one below it a single one, which keeps the lower one's name.
     ///
     /// The picture stays the same, with one exception: a blend mode of the active layer only has an effect on what the
-    /// lower layer has painted, no longer on what is under both.
+    /// lower layer has painted, no longer on what is under both. Effects, texts and pictures become paint.
     pub fn merge_down(&mut self) {
         assert!(self.can_merge_down());
         self.commit();
         let active = self.stack.active;
         let (above, below) = (&self.stack.layers[active], &self.stack.layers[active - 1]);
-        let mut merged = Layer { opacity: 1.0, ..Layer::clone(below) };
-        let numbers: BTreeSet<_> = above.tiles().chain(below.tiles()).map(|(slot, tile, _)| (slot, tile)).collect();
+        let mut merged = Layer::empty(below.name.clone(), &self.slots);
+        let numbers: BTreeSet<_> = above.seen_tiles().chain(below.seen_tiles()).collect();
         let tiles = numbers.into_par_iter().map(|(slot, tile)| {
-            let (above_tile, below_tile) = (above.slots[slot].get(tile), below.slots[slot].get(tile));
-            let content = match (above_tile, below_tile) {
-                (None, Some(tile)) if below.opacity == 1.0 => tile.clone(),
-                _ => {
+            let (above_tile, below_tile) = (above.look(slot, tile), below.look(slot, tile));
+            let content = match (above_tile, below.slots[slot].get(tile)) {
+                (None, Some(tile)) if below.opacity == 1.0 && below.effects.is_none() => tile.clone(),
+                (above_tile, _) => {
                     let mut pixels = below_tile.map_or_else(|| vec![[0; 4]; TILE_PIXELS], |tile| tile.to_vec());
                     let weaken = |pixel: &mut Pixel| pixel[3] = (f32::from(pixel[3]) * below.opacity + 0.5) as u8;
                     pixels.iter_mut().for_each(weaken);
                     if let Some(tile) = above_tile {
-                        composite(above.blend, &mut pixels, tile, above.opacity);
+                        composite(above.blend, &mut pixels, &tile, above.opacity);
                     }
                     Arc::new(pixels)
                 }
@@ -480,7 +788,7 @@ impl Document {
             out.extend_from_slice(&base[start..start + area.width as usize]);
         }
         for layer in self.stack.layers.iter().filter(|layer| layer.is_shown()) {
-            let Some(above) = layer.slots[slot].get(tile) else { continue };
+            let Some(above) = layer.look(slot, tile) else { continue };
             for (out, above) in out.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
                 composite(layer.blend, out, &above[..out.len()], layer.opacity);
             }
@@ -534,6 +842,111 @@ mod tests {
     fn fill(document: &mut Document, tile: usize, colour: Pixel) {
         document.replace_tile(document.active(), 0, tile, Some(plain(colour)));
         document.commit();
+    }
+
+    #[test]
+    fn a_slot_comes_and_goes_and_the_steps_stay() {
+        let slot =
+            |name: &str, side: u32| Slot::new(name.into(), [side; 2], vec![[0; 4]; (side * side) as usize]).unwrap();
+        let mut document = document([512, 256]);
+        let first = document.slots()[0].clone();
+        fill(&mut document, 0, [200, 0, 0, 255]);
+        document.add_layer();
+        fill(&mut document, 1, [0, 200, 0, 255]);
+        document.mark_saved(document.version());
+        let (flat, before) = (document.flatten(0), document.version());
+
+        document.set_slots(vec![first.clone(), slot("logo", 512)]);
+        assert!(document.flatten(0) == flat && !document.is_painted(1));
+        assert!(document.has_unsaved_changes() && document.version() > before);
+        document.replace_tile(1, 1, 3, Some(plain([9; 4])));
+        document.commit();
+        assert!(document.is_painted(1));
+        (0..2).for_each(|_| document.undo());
+        assert_eq!((document.flatten(0)[256], document.has_unsaved_changes()), (GREY, true));
+        assert!(Arc::ptr_eq(&document.layers()[0], &document.undo[1].stack.layers[0]), "steps still share layers");
+        (0..2).for_each(|_| document.redo());
+        assert!(document.is_painted(1) && document.flatten(0) == flat);
+
+        document.set_slots(vec![first.clone()]);
+        assert!(document.flatten(0) == flat);
+        // what comes back is another one, and empty
+        document.set_slots(vec![first, slot("logo", 256)]);
+        assert!(!document.is_painted(1) && document.can_undo());
+        while document.can_undo() {
+            document.undo();
+        }
+        assert_eq!((document.flatten(0)[0], document.layers().len()), (GREY, 1));
+    }
+
+    #[test]
+    fn another_variant_keeps_the_paint_and_the_steps() {
+        let slot = |key: &str, number| {
+            let origin = Origin { key: key.into(), class: "Truck_F".into(), number: 0 };
+            Slot::new("camo".into(), [256; 2], vec![GREY; TILE_PIXELS]).unwrap().of(origin, number)
+        };
+        let paint = |document: &mut Document, slot: usize, colour: Pixel| {
+            document.replace_tile(0, slot, 0, Some(plain(colour)));
+            document.commit();
+        };
+        let mut document = Document::new(vec![slot("cab", Some(0)), slot("tank", Some(1))]);
+        paint(&mut document, 0, [1; 4]);
+        paint(&mut document, 1, [2; 4]);
+        document.mark_saved(document.version());
+        let version = document.version();
+
+        document.switch_slots(vec![slot("cab", Some(0)), slot("tank", None), slot("cover", Some(1))]);
+        assert!(!document.has_unsaved_changes() && document.version() == version, "there is nothing to save");
+        assert_eq!([0, 1, 2].map(|slot| document.is_painted(slot)), [true, true, false]);
+        document.take_changed();
+        paint(&mut document, 2, [3; 4]);
+        assert_eq!(document.changed_elsewhere(), None);
+        // what is copied or moved is only what can be seen
+        let cutout = Cutout::take(&document).unwrap();
+        assert_eq!([0, 1, 2].map(|slot| cutout.is_on(slot)), [true, false, true]);
+
+        document.undo();
+        document.take_changed();
+        document.undo();
+        assert_eq!((document.is_painted(1), document.changed_elsewhere()), (false, Some(1)));
+        document.redo();
+        document.redo();
+        document.switch_slots(vec![slot("cab", Some(0)), slot("tank", Some(1)), slot("cover", None)]);
+        assert_eq!([0, 1, 2].map(|slot| document.is_painted(slot)), [true; 3]);
+        assert_eq!(document.flatten(1)[0], document.flatten(1)[TILE_PIXELS - 1]);
+        (0..3).for_each(|_| document.undo());
+        assert!(!document.can_undo() && (0..3).all(|slot| !document.is_painted(slot)));
+    }
+
+    #[test]
+    fn outlines_are_measured_again_on_another_model() {
+        use crate::effects::OutlineEffect;
+        let mut document = document([256, 256]);
+        let surface = |_| Arc::new(Surface::flat(&[[256, 256]]));
+        let mut half = vec![[0; 4]; TILE_PIXELS];
+        half[..TILE_PIXELS / 2].fill([9, 9, 9, 255]);
+        document.set_surface(surface(0));
+        document.replace_tile(0, 0, 0, Some(Arc::new(half)));
+        document
+            .change_layer(0, |layer| layer.effects.outline = Some(OutlineEffect { width: 5.0, ..Default::default() }));
+        document.commit();
+        let (first, flat) = (document.layers()[0].under.clone().unwrap(), document.flatten(0));
+        document.set_surface(surface(1));
+        assert!(!Arc::ptr_eq(&first, document.layers()[0].under.as_ref().unwrap()));
+        assert!(document.flatten(0) == flat && document.is_settled());
+    }
+
+    #[test]
+    fn texts_of_older_projects_get_their_model() {
+        let mut document = crate::placed::tests::with_an_object(crate::placed::tests::on_the_right());
+        let mut object = Placed::clone(document.layers()[1].object().unwrap());
+        object.view = serde_json::json!({ "glass": true });
+        document.change_object(1, object, Rendered { tiles: Vec::new(), is_shared: false });
+        document.commit();
+        document.note_model("truck.p3d");
+        document.note_model("other.p3d");
+        let view = &document.layers()[1].object().unwrap().view;
+        assert_eq!(*view, serde_json::json!({ "glass": true, "model": "truck.p3d" }));
     }
 
     #[test]
@@ -611,13 +1024,84 @@ mod tests {
         document.delete_layer();
         assert_eq!((names(&document), document.active()), (vec!["Layer 1", "Layer 2"], 0));
         document.delete_layer();
-        assert_eq!((names(&document), document.can_delete_layer()), (vec!["Layer 2"], false));
+        assert_eq!(names(&document), ["Layer 2"]);
         document.add_layer();
         assert_eq!(names(&document), ["Layer 2", "Layer 3"]);
         document.duplicate_layer();
         assert_eq!((names(&document), document.active()), (vec!["Layer 2", "Layer 3", "Layer 3 copy"], 2));
         document.move_layer(2, 0);
         assert_eq!((names(&document), document.active()), (vec!["Layer 3 copy", "Layer 2", "Layer 3"], 0));
+    }
+
+    #[test]
+    fn a_layer_is_shown_alone_and_the_others_come_back() {
+        let mut document = document([256, 256]);
+        (0..3).for_each(|_| document.add_layer());
+        document.set_visible(1, false);
+        let shown = |document: &Document| document.layers().iter().map(|layer| layer.visible).collect::<Vec<_>>();
+        let before = [true, false, true, true];
+        document.show_alone(2);
+        assert_eq!(shown(&document), [false, false, true, false]);
+        document.show_alone(1); // a hidden one, while another is alone
+        assert_eq!(shown(&document), [false, true, false, false]);
+        document.show_alone(1);
+        assert_eq!(shown(&document), before);
+
+        // each is one step
+        document.undo();
+        assert_eq!(shown(&document), [false, true, false, false]);
+        document.undo();
+        assert_eq!(shown(&document), [false, false, true, false]);
+        document.show_alone(2);
+        assert_eq!(shown(&document), before);
+
+        // layers may come and move meanwhile
+        document.show_alone(0);
+        document.move_layer(1, 3);
+        document.add_layer();
+        document.show_alone(0);
+        document.show_alone(0);
+        assert_eq!(shown(&document), [true, true, true, false, true]);
+
+        // what is ticked by hand counts from then on
+        document.show_alone(0);
+        document.set_visible(1, true);
+        document.show_alone(0);
+        document.show_alone(0);
+        assert_eq!(shown(&document), [true, true, false, false, false]);
+
+        let mut one = self::document([256, 256]);
+        one.show_alone(0);
+        one.show_alone(0);
+        assert!(shown(&one) == [true] && !one.can_undo() && !one.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_cleared_layer_keeps_its_settings() {
+        let mut document = document([256, 256]);
+        fill(&mut document, 0, [9, 0, 0, 255]);
+        document.change_layer(0, |layer| (layer.name, layer.opacity) = ("Stripes".into(), 0.5));
+        document.commit();
+        let painted = document.flatten(0);
+        document.clear_layer();
+        assert!(document.layers()[0].is_empty() && !document.is_painted(0));
+        assert_eq!((names(&document), document.layers()[0].opacity), (vec!["Stripes"], 0.5));
+        document.undo();
+        assert!(document.flatten(0) == painted);
+    }
+
+    #[test]
+    fn an_empty_layer_takes_the_place_of_the_last_one() {
+        let mut document = document([256, 256]);
+        document.change_layer(0, |layer| layer.name = "Stripes".into());
+        fill(&mut document, 0, [9, 0, 0, 255]);
+        let painted = document.flatten(0);
+        document.delete_layer();
+        assert_eq!((names(&document), document.active(), document.is_painted(0)), (vec!["Layer 1"], 0, false));
+        document.undo();
+        assert!(names(&document) == ["Stripes"] && document.flatten(0) == painted);
+        document.redo();
+        assert!(names(&document) == ["Layer 1"] && !document.is_painted(0));
     }
 
     #[test]

@@ -156,7 +156,7 @@ fn class_body(data: &[u8], offset: usize, name: &str, depth: usize, read: &mut H
             4 => {
                 text(&mut r)?;
             }
-            // `name[] += {...}`: read as a plain array, as nothing ArmaPaint uses is written this way
+            // `name[] += {...}`: read as a plain array, as nothing ArmaLivery uses is written this way
             5 => {
                 r.skip(4)?;
                 let name = text(&mut r)?;

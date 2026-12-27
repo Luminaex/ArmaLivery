@@ -1,27 +1,41 @@
 # Getting started
 
-## What you need
+## Install it
 
-- Windows (64-bit) and Arma 3 installed through Steam.
-- [Rust](https://rustup.rs) and the Visual Studio C++ build tools. There is no download of a ready-made program yet.
+You need 64-bit Windows and Arma 3 installed through Steam.
 
-## Run it
+1. Download `ArmaLivery-...-windows-x64.zip` from [Releases](https://github.com/Luminaex/ArmaLivery/releases).
+2. Unpack it wherever you like and start `armalivery.exe`. There is no installer; to remove it, delete the folder.
+3. Windows may show "Windows protected your PC", because the program is not signed. Choose **More info**, then **Run
+   anyway**.
 
-In the folder with the source:
+ArmaLivery finds the game through Steam. If that fails, it asks for the folder. Only the official game and Bohemia's own
+DLC are read, and the game's files are never changed. The first start takes a little longer, as it looks through the archives.
 
-    cargo run --release
+**If you used it while it was called ArmaPaint:** close ArmaPaint before you start ArmaLivery for the first time. Your
+settings, brushes and autosaves then move over by themselves, and `.armapaint` projects still open.
 
-The program ends up at `target\release\armapaint.exe`. To open an object straight away, give its class name:
+## Keep it up to date
 
-    cargo run --release -- C_Hatchback_01_F
+At every start ArmaLivery asks GitHub whether a newer version is out. If so, there is a button for it on the start screen and
+in the top bar. It shows what is new; **Update** downloads it, checks that it arrived as published, puts it in the place of the
+old one and starts it. Unsaved work is asked about first, and your settings, projects and everything else of yours stay as they
+are. If anything goes wrong, the version you have stays.
 
-ArmaPaint finds the game through Steam. If that fails, or you want another copy, use **Arma 3 folder...**. Only the
-official game and Bohemia's own DLC are read, and the game's files are never changed.
+It has to be able to write to its own folder: if you put it under `C:\Program Files`, download the new zip yourself instead.
+[Settings](Settings.md#updates) can turn the question off, and ask at once.
 
 ## Pick something to paint
 
-The list holds vehicles, uniforms and backpacks whose textures a script can replace. Search by name, class or faction, or
-filter by category. Uniforms and backpacks that are not public are found by their exact class name.
+Choose **New** on the start screen, or later the button with the model's name at the top. The list holds vehicles, uniforms
+and backpacks whose textures a script can replace. Search by name, class or faction, or filter by category. Uniforms and
+backpacks that are not public are found by their exact class name.
+
+Models that are painted together are one line with an arrow, such as all HEMTTs in both colours: click it to see them. See
+[Variants](Painting.md#variants) and [Other colours](Painting.md#other-colours-of-a-vehicle).
+
+The star at the end of a line makes it a favourite. Favourites and what you painted last are at the top of the list, as long as
+nothing is typed in the search field.
 
 ## Move around
 
@@ -30,14 +44,35 @@ filter by category. Uniforms and backpacks that are not public are found by thei
 | 3D view | right drag | orbit |
 | 3D view | middle drag | pan |
 | 3D view | wheel | zoom to the pointer |
-| 3D view | **F** | frame the model |
+| 3D view | **F** | show the whole model |
+| 3D view | **1** to **8** | look from a corner, the front, the rear, a side, above or below |
 | 3D view | right click | select the slot under the pointer |
 | UV view | right or middle drag, wheel | pan, zoom |
+| UV view | **Shift+F** | show the whole texture |
 
-The 3D view shows the colour textures with simple lighting, not the game's shading.
+[Settings](Settings.md) has other mouse buttons, such as Blender's, and other keys.
+
+**Show**, over the 3D view, has lighting, wireframe, the grid, glass, and parts that the game hides at first.
 
 ## Save your work
 
-**Ctrl+S** saves a project (`.armapaint`), **Ctrl+O** opens one. A project holds your layers only; the texture under them
-comes from the game each time. Unsaved work is also copied in the background, and offered again after a crash. Settings,
-autosaves and your brushes are kept in `%LOCALAPPDATA%\ArmaPaint`.
+**Ctrl+S** saves a project (`.armalivery`), **Ctrl+O** opens one. A project holds your layers only; the texture under them
+comes from the game each time. The start screen lists the projects you used last, as far as their files are still there. You can
+also drop a project onto the window to open it; if there is unsaved work, it asks first.
+
+Unsaved work is also copied in the background, and offered again after a crash.
+
+## Where it keeps things
+
+In `%LOCALAPPDATA%\ArmaLivery`:
+
+| | |
+|---|---|
+| `settings.json`, `pbo_index.json` | settings, and what is in the game's archives; both can be deleted |
+| `autosave` | work that was not saved |
+| `brushes`, `palettes`, `decals` | your own |
+| `remembered.json` | recent projects and colours, what you painted last, and favourites; can be deleted |
+| `share` | what you chose to share; can be deleted |
+| `log.txt`, `log_before.txt` | what was done and what went wrong since the last start, and the time before; can be deleted |
+| `reports` | the last [problem report](Limits-and-questions.md#report-a-problem); can be deleted |
+| `crash.txt` | what went wrong the last time it had to close; can be deleted |
