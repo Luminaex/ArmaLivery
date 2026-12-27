@@ -1,5 +1,5 @@
 name: Feature request
-description: Something ArmaPaint should do
+description: Something ArmaLivery should do
 labels: [enhancement]
 body:
   - type: textarea
@@ -12,7 +12,7 @@ body:
   - type: textarea
     id: idea
     attributes:
-      label: What should ArmaPaint do?
+      label: What should ArmaLivery do?
     validations:
       required: true
   - type: textarea

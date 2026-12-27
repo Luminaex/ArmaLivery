@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Paint chips",
+    "brush": {
+      "tip": {
+        "file": "paint-chips.png"
+      },
+      "size": 0.25,
+      "hardness": 0.8,
+      "opacity": 1.0,
+      "spacing": 0.6,
+      "dynamics": {
+        "size_jitter": 0.5,
+        "opacity_jitter": 0.0,
+        "angle_jitter": 1.0,
+        "scatter": 0.4,
+        "pressure_sizes": true,
+        "pressure_fades": false
+      }
+    }
+  }
+]

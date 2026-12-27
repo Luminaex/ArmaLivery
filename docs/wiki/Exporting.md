@@ -1,7 +1,26 @@
 # Exporting to the game
 
-**Export...** writes a `.paa` and a `.png` for each slot that has paint on a shown layer, and a text file with the code
-that applies them. Choose a folder named `textures` inside your mission's folder, next to `mission.sqm`.
+## See it while you paint
+
+1. Press **Send to game**. With several Arma 3 profiles, ArmaLivery asks once which one you play with;
+   [Settings](Settings.md) can change it.
+2. In Arma 3, open the editor on the map **Virtual Reality**, open the scenario `ArmaLivery_live_test` and play it in
+   singleplayer. What you painted stands in front of you.
+3. Paint on, press **Send to game** again and switch back to the game: it changes after about a second.
+
+It needs no mod, but Arma 3 2.20 or newer. If nothing changes, look whether the scenario is really playing and whether it is
+in the profile that you play with. A profile that the game was told to keep elsewhere (`-profiles`) is not found. It has been
+tried in the game with a vehicle; uniforms and backpacks not yet.
+
+The mission is a folder in the profile's `missions`. You may change it in the editor (time of day, weather), but `init.sqf` is
+put back to ArmaLivery's own. ArmaLivery never writes to a folder of that name that it did not make. You can delete it while the
+game is closed; the next **Send to game** makes it again.
+
+## Use it in your own mission
+
+**Export...**, in the **File** menu, writes a `.paa` and a `.png` for each slot that has paint on a shown layer, and a text file with the code
+that applies them. Choose a folder named `textures` inside your mission's folder, next to `mission.sqm`. **Open folder**
+shows the files afterwards.
 
 ## Vehicles
 
@@ -11,6 +30,23 @@ Paste the code from the export window (also in `..._init.txt`) into the vehicle'
     this setObjectTexture [0, "textures\c_hatchback_01_f_0_camo1_co.paa"];
 
 Preview the mission. The vehicle must be of the class you painted.
+
+The squad logo has a name instead of a number: `this setObjectTexture ["clan", "textures\..._clan_ca.paa"];`. It has not been
+tried in the game yet. When a player whose own squad has a logo gets in, the game may put that one in its place.
+
+## Variants
+
+If you painted several [variants](Painting.md#variants), every texture is written once. A file is named after the variant that
+was open when its texture first came up. The export window shows the code for the open variant, **Code for** that of the others,
+and the text file has it for all of them. **Send to game** shows the open one.
+
+The squad logo is only in the code of the variant that is open.
+
+## Colours
+
+An export has your paint over the [colour](Painting.md#other-colours-of-a-vehicle) that is open, for all variants in that colour.
+To have it over another colour too, choose that one and export again: its files have other names, so both fit in one folder.
+What you painted on a part that this colour does not have is left out, and the export window says so.
 
 ## Uniforms and backpacks
 
@@ -23,4 +59,4 @@ backpack, so the script has to run again then, and after a respawn.
 
 ## A picture to share
 
-**Export GIF...** saves a looping picture of the model turning round once.
+**Export GIF...**, in the same menu, saves a looping picture of the model turning round once.

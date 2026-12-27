@@ -1,0 +1,36 @@
+[package]
+name = "armalivery"
+description = "A native Arma 3 texture editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+a3-formats.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+cosmic-text.workspace = true
+eframe.workspace = true
+egui-phosphor.workspace = true
+egui_dock.workspace = true
+gif.workspace = true
+glam.workspace = true
+paint-core.workspace = true
+png.workspace = true
+rayon.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+winreg.workspace = true
+zip.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

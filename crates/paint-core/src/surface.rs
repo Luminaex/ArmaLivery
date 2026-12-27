@@ -16,6 +16,7 @@ const SAME_CORNER: f32 = 1.0 / 8.0;
 /// Rows that are searched for gutter texels at a time.
 const BAND: i32 = 64;
 
+#[derive(Clone, Copy)]
 pub struct Triangle {
     pub slot: usize,
     /// (0, 0) is the texture's top left corner, (1, 1) the bottom right one; the texture repeats beyond.
@@ -23,6 +24,7 @@ pub struct Triangle {
     pub corners: [Vec3; 3],
 }
 
+#[derive(Clone)]
 pub struct Surface {
     pub(crate) triangles: Vec<Prepared>,
     pub(crate) gutter: Vec<GutterTexel>,
@@ -31,6 +33,7 @@ pub struct Surface {
 }
 
 /// A triangle in texels.
+#[derive(Clone)]
 pub(crate) struct Prepared {
     pub slot: usize,
     /// Moved by whole repeats, so that they start within the first one.
@@ -48,6 +51,7 @@ pub(crate) struct Prepared {
 }
 
 /// A texel that no triangle covers, but that is close to one.
+#[derive(Clone)]
 pub(crate) struct GutterTexel {
     pub x: u16,
     pub y: u16,

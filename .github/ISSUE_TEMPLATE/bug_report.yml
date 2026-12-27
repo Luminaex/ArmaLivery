@@ -6,8 +6,11 @@ body:
     attributes:
       value: |
         **Do not attach game files or anything made from them** (`.pbo`, `.p3d`, `.paa`, `.rvmat`, extracted textures,
-        exported textures, `.armapaint` projects of game objects you did not paint yourself). The class name is enough
-        to find the object. Screenshots of the ArmaPaint window are fine. Check them for your user name and folders.
+        exported textures, `.armalivery` projects of game objects you did not paint yourself). The class name is enough
+        to find the object. Screenshots of the ArmaLivery window are fine. Check them for your user name and folders.
+
+        In ArmaLivery, press **Report a problem...** (on the start screen and in the top bar). It makes a zip with the log,
+        the versions and your graphics card, without your name, and shows you what is in it.
   - type: input
     id: class
     attributes:
@@ -30,29 +33,35 @@ body:
     id: result
     attributes:
       label: What happened, and what you expected
-      description: Include the full error message if there was one.
+      description: |
+        Include the full error message if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: |
+        Drag `ArmaLivery_report.zip` in here. If ArmaLivery does not start, write that instead and fill in the last three
+        fields.
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: ArmaPaint version
-      description: The release, or the commit you built from.
-    validations:
-      required: true
+      label: ArmaLivery version
+      description: Only needed without the zip, or if you built it yourself; then the commit.
   - type: input
     id: windows
     attributes:
       label: Windows version
+      description: Only needed without the zip.
       placeholder: Windows 11 23H2
-    validations:
-      required: true
   - type: input
     id: gpu
     attributes:
       label: Graphics card and driver
-    validations:
-      required: true
+      description: Only needed without the zip.
   - type: checkboxes
     id: files
     attributes:

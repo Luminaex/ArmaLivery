@@ -1,0 +1,233 @@
+//! Makes images of texts, with the fonts installed on this PC, and of PNG files.
+
+use std::io::Cursor;
+
+use anyhow::{Context, Result, ensure};
+use cosmic_text::fontdb::{FaceInfo, Query};
+use cosmic_text::{
+    Attrs, Buffer, CacheKeyFlags, Color, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style, SwashCache, Weight,
+};
+use paint_core::{Content, Image, Pixel, Text, project};
+
+/// Images are not wider or higher than this, in pixels.
+const LARGEST_SIDE: u32 = 8192;
+/// From one line to the next, in heights of the font.
+const LINE: f32 = 1.2;
+const BOLD: Weight = Weight::BOLD;
+
+/// The installed fonts. They are looked for when they are first needed.
+#[derive(Default)]
+pub struct Fonts(Option<Loaded>);
+
+struct Loaded {
+    system: FontSystem,
+    glyphs: SwashCache,
+    families: Vec<String>,
+}
+
+/// Which styles a font family has besides the plain one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Styles {
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Fonts {
+    fn loaded(&mut self) -> &mut Loaded {
+        self.0.get_or_insert_with(|| {
+            let system = FontSystem::new();
+            let families = system.db().faces().filter_map(|face| Some(face.families.first()?.0.clone()));
+            // those are for text that runs from top to bottom
+            let mut families: Vec<_> = families.filter(|name| !name.starts_with('@')).collect();
+            families.sort_by_key(|name| name.to_lowercase());
+            families.dedup();
+            Loaded { system, glyphs: SwashCache::new(), families }
+        })
+    }
+
+    pub fn families(&mut self) -> &[String] {
+        &self.loaded().families
+    }
+
+    pub fn styles(&mut self, family: &str) -> Styles {
+        let loaded = self.loaded();
+        let faces = || loaded.system.db().faces();
+        let of_family = |face: &&FaceInfo| face.families.iter().any(|(name, _)| name == family);
+        Styles {
+            bold: faces().filter(of_family).any(|face| face.weight >= Weight::SEMIBOLD),
+            italic: faces().filter(of_family).any(|face| face.style != Style::Normal),
+        }
+    }
+
+    /// The image of a text or a picture; `None` when nothing of it can be seen, as with a text of spaces.
+    ///
+    /// `unit`: this many pixels should be as high as a capital letter. A picture has the size it has.
+    pub fn image(&mut self, content: &Content, unit: f32) -> Result<Option<Image>> {
+        match content {
+            Content::Text(text) => self.text(text, unit),
+            Content::Picture(picture) => {
+                let (pixels, size) =
+                    read_png(&picture.file).with_context(|| format!("could not use {}", picture.name))?;
+                Ok(Some(Image::new(&pixels, size, size[1] as f32)))
+            }
+        }
+    }
+
+    fn text(&mut self, text: &Text, unit: f32) -> Result<Option<Image>> {
+        let Loaded { system, glyphs, families } = self.loaded();
+        ensure!(
+            families.contains(&text.font),
+            "the font \"{}\" is not installed on this PC: choose another",
+            text.font
+        );
+        let attributes = Attrs::new()
+            .family(Family::Name(&text.font))
+            .weight(if text.bold { BOLD } else { Weight::NORMAL })
+            .style(if text.italic { Style::Italic } else { Style::Normal })
+            .cache_key_flags(CacheKeyFlags::DISABLE_HINTING);
+        let (weight, style, stretch) = (attributes.weight, attributes.style, attributes.stretch);
+        let query = Query { families: &[attributes.family], weight, stretch, style };
+        let font = system.db().query(&query).and_then(|id| system.get_font(id, weight));
+        let font = font.with_context(|| format!("the font \"{}\" cannot be read", text.font))?;
+        let metrics = font.metrics();
+        // symbols have no capital letters
+        let capital = metrics.cap_height.filter(|height| *height > 0.0).unwrap_or(metrics.ascent);
+        let capital = capital / f32::from(metrics.units_per_em);
+
+        // once more if it is too large
+        let mut unit = unit;
+        loop {
+            let size = unit / capital;
+            let mut buffer = Buffer::new(system, Metrics::new(size, size * LINE));
+            buffer.set_size(None, None);
+            buffer.set_text(&text.text, &attributes, Shaping::Advanced, None);
+            buffer.shape_until_scroll(system, false);
+            let widest = buffer.layout_runs().map(|run| run.line_w).fold(0.0, f32::max);
+            let placed: Vec<PhysicalGlyph> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    let left = (widest - run.line_w) / 2.0;
+                    run.glyphs.iter().map(move |glyph| glyph.physical((left, run.line_y), 1.0)).collect::<Vec<_>>()
+                })
+                .collect();
+            // the box is as large as what one sees of it
+            let mut bounds: Option<[i32; 4]> = None;
+            for glyph in &placed {
+                let Some(image) = glyphs.get_image(system, glyph.cache_key) else { continue };
+                let place = image.placement;
+                if place.width > 0 && place.height > 0 {
+                    let (left, top) = (glyph.x + place.left, glyph.y - place.top);
+                    let new = [left, top, left + place.width as i32, top + place.height as i32];
+                    let [a, b, c, d] = bounds.unwrap_or(new);
+                    bounds = Some([a.min(new[0]), b.min(new[1]), c.max(new[2]), d.max(new[3])]);
+                }
+            }
+            let Some([left, top, right, bottom]) = bounds else { return Ok(None) };
+            let [width, height] = [(right - left) as u32, (bottom - top) as u32];
+            let largest = width.max(height);
+            if largest > LARGEST_SIDE {
+                unit *= LARGEST_SIDE as f32 / largest as f32 * 0.98;
+                continue;
+            }
+            let [r, g, b] = text.colour;
+            // the colour is there where the letters are not, too, so that their edges do not get dark
+            let mut pixels: Vec<Pixel> = vec![[r, g, b, 0]; width as usize * height as usize];
+            for glyph in &placed {
+                glyphs.with_pixels(system, glyph.cache_key, Color::rgb(r, g, b), |x, y, colour| {
+                    let (x, y) = ((glyph.x + x - left) as usize, (glyph.y + y - top) as usize);
+                    let pixel = &mut pixels[y * width as usize + x];
+                    let new = colour.as_rgba();
+                    // letters that touch each other do not add up
+                    if new[3] > pixel[3] {
+                        *pixel = new;
+                    }
+                });
+            }
+            // each size has glyphs of its own
+            glyphs.image_cache.clear();
+            return Ok(Some(Image::new(&pixels, [width, height], unit)));
+        }
+    }
+}
+
+/// The pixels of a PNG file, rows from the top.
+pub fn read_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
+    const MOST_BYTES: usize = 512 << 20;
+    ensure!(bytes.len() as u64 <= project::PICTURE_BYTES, "the file is too large");
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: MOST_BYTES });
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    ensure!(width.max(height) <= LARGEST_SIDE, "it is {width} x {height}; {LARGEST_SIDE} is the most");
+    let mut data = vec![0; reader.output_buffer_size().context("the picture is too large")?];
+    let picture = reader.next_frame(&mut data)?;
+    let pixels: Vec<Pixel> = match (picture.color_type, picture.bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => data.as_chunks::<4>().0.to_vec(),
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+            data.as_chunks::<2>().0.iter().map(|&[grey, alpha]| [grey, grey, grey, alpha]).collect()
+        }
+        (colours, bits) => anyhow::bail!("its pixels have an unexpected format ({colours:?}, {bits:?})"),
+    };
+    ensure!(pixels.iter().any(|pixel| pixel[3] > 0), "nothing of it can be seen");
+    Ok((pixels, [width, height]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use paint_core::Picture;
+
+    use super::*;
+
+    fn text(words: &str) -> Content {
+        let (text, font) = (words.into(), "Arial".into());
+        Content::Text(Text { text, font, bold: false, italic: false, colour: [200, 100, 50] })
+    }
+
+    /// Arial is a part of Windows.
+    #[test]
+    fn letters_have_the_height_that_is_asked_for() {
+        let mut fonts = Fonts::default();
+        let mut extent = |words: &str, unit| fonts.image(&text(words), unit).unwrap().unwrap().extent();
+        for unit in [40.0, 300.0] {
+            let one = extent("H", unit);
+            assert!((one.y - 1.0).abs() < 0.05, "{one}");
+            let more = extent("HHHH", unit);
+            assert!(more.x > one.x * 4.0 && (more.y - one.y).abs() < 0.01, "{more}");
+            // the second line is wider, and both are in the box
+            let lines = extent("H\nHHHH", unit);
+            assert!((lines.x - more.x).abs() < 0.05 && lines.y > 2.0, "{lines}");
+        }
+        // too large for a picture, so it has fewer pixels, but the same proportions
+        let (small, large) = (extent("HHHHHHHHHHHH", 100.0), extent("HHHHHHHHHHHH", 4096.0));
+        assert!((small - large).abs().max_element() < 0.1, "{small} and {large}");
+    }
+
+    #[test]
+    fn nothing_to_see_and_unknown_fonts() {
+        let mut fonts = Fonts::default();
+        assert!(fonts.image(&text(" \n "), 100.0).unwrap().is_none());
+        let Content::Text(mut unknown) = text("A") else { panic!() };
+        unknown.font = "No Such Font".into();
+        let error = fonts.image(&Content::Text(unknown), 100.0).err().unwrap();
+        assert!(error.to_string().contains("No Such Font"));
+        assert_eq!(fonts.styles("Arial"), Styles { bold: true, italic: true });
+        assert!(fonts.families().iter().any(|family| family == "Arial"));
+    }
+
+    #[test]
+    fn pictures_are_read_and_damaged_ones_named() {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 20, 10);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&[77; 600]).unwrap();
+        let mut fonts = Fonts::default();
+        let mut image = |file: Vec<u8>| {
+            fonts.image(&Content::Picture(Picture { name: "crest.png".into(), file: Arc::new(file) }), 1.0)
+        };
+        assert_eq!(image(file.clone()).unwrap().unwrap().extent(), glam::Vec2::new(2.0, 1.0));
+        file.truncate(40);
+        assert!(image(file).err().unwrap().to_string().contains("crest.png"));
+    }
+}

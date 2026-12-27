@@ -1,4 +1,4 @@
-//! Readers for the Arma 3 files ArmaPaint needs. No UI, no GPU, no knowledge of where the game is installed.
+//! Readers for the Arma 3 files ArmaLivery needs. No UI, no GPU, no knowledge of where the game is installed.
 //!
 //! Every reader takes bytes (or a stream) and returns an [`Error`] that says what was wrong and where. The caller adds
 //! the file name.

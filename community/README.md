@@ -7,4 +7,6 @@ work only, nothing from Arma 3 or other games, no real logos or crests, no fonts
 - [palettes/](palettes): colour palettes.
 - [decals/](decals): image decals.
 
-ArmaPaint does not load anything from this folder yet.
+Everything here is built into the program. **Share**, next to a preset, palette or decal of your own, writes the files in this
+layout. File names are lower case with hyphens and say what it is; do not replace someone else's file. `cargo test` checks that
+every file loads.

@@ -1,5 +1,5 @@
-ArmaPaint
-Copyright (c) 2026 The ArmaPaint authors
+ArmaLivery
+Copyright (c) 2026 The ArmaLivery authors
 Licensed under MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
 
 The layout of binarised (ODOL) models in crates/a3-formats/src/odol.rs was learned from the MIT-licensed Go port of
@@ -13,5 +13,14 @@ The generator for jitter in crates/paint-core/src/random.rs and the chalk, spong
 crates/paint-core/src/tip.rs are adapted from PhotoCraft (crates/paint/src/rng.rs and procedural.rs), under the same
 copyright and licences.
 
-Arma 3 is a trademark of Bohemia Interactive. ArmaPaint is not made or endorsed by Bohemia Interactive. It contains no
-game files; it reads them from the user's own installation.
+The icons are Phosphor (github.com/phosphor-icons/core), Copyright (c) 2023 Phosphor Icons, MIT licensed, as packaged by
+the egui-phosphor crate.
+
+The brushes, palettes and decals in community/ are released under CC0 1.0, see community/LICENSE.
+
+The helicopter in the logo (assets/logo, and the program's icon) is the UH-80 Ghost Hawk side-view icon from Arma 3. It
+belongs to Bohemia Interactive and is NOT covered by this project's MIT OR Apache-2.0 licence, nor are the Arma 3 models and
+textures seen in the pictures in docs/media.
+
+Arma 3 is a trademark of Bohemia Interactive. ArmaLivery is not made or endorsed by Bohemia Interactive. Apart from the
+above it contains no game files; it reads them from the user's own installation.

@@ -49,6 +49,55 @@ pub fn halve(pixels: &[Pixel], size: [u32; 2]) -> (Vec<Pixel>, [u32; 2]) {
     (out, half)
 }
 
+/// An image with other sides, which must be powers of two as well. A smaller one is averaged, a larger one is smooth.
+pub fn resized(mut pixels: Vec<Pixel>, mut size: [u32; 2], wanted: [u32; 2]) -> Vec<Pixel> {
+    // up first, so that no detail is lost on the way when one side grows and the other shrinks
+    let larger = [size[0].max(wanted[0]), size[1].max(wanted[1])];
+    if larger != size {
+        pixels = enlarged(&pixels, size, larger);
+        size = larger;
+    }
+    while size != wanted {
+        // only the sides that are too long
+        let step = [0, 1].map(|side| (size[side] / wanted[side]).min(2));
+        if step == [2, 2] {
+            (pixels, size) = halve(&pixels, size);
+            continue;
+        }
+        let (width, half) = (size[0] as usize, [size[0] / step[0], size[1] / step[1]]);
+        let (to_light, to_srgb) = (&*TO_LIGHT, TO_SRGB.as_slice());
+        let (beside, below) = (step[0] as usize - 1, (step[1] as usize - 1) * width);
+        let pixel = |number: usize| {
+            let (x, y) = (number % half[0] as usize, number / half[0] as usize);
+            let first = y * step[1] as usize * width + x * step[0] as usize;
+            let other = pixels[first + beside + below];
+            average([pixels[first], other, pixels[first], other], to_light, to_srgb)
+        };
+        pixels = (0..half[0] as usize * half[1] as usize).into_par_iter().map(pixel).collect();
+        size = half;
+    }
+    pixels
+}
+
+fn enlarged(pixels: &[Pixel], [width, height]: [u32; 2], wanted: [u32; 2]) -> Vec<Pixel> {
+    // the two pixels beside the middle of a new one, and how much the second counts
+    let between = |at: u32, side: u32, wanted: u32| {
+        let at = ((at as f32 + 0.5) * side as f32 / wanted as f32 - 0.5).clamp(0.0, (side - 1) as f32);
+        (at as u32, (at as u32 + 1).min(side - 1), at.fract())
+    };
+    let pixel = |number: usize| {
+        let (x, y) = (number as u32 % wanted[0], number as u32 / wanted[0]);
+        let ((left, right, over), (above, below, down)) = (between(x, width, wanted[0]), between(y, height, wanted[1]));
+        let at = |x: u32, y: u32| pixels[(y * width + x) as usize];
+        let mix = |a: f32, b: f32, share: f32| a + (b - a) * share;
+        std::array::from_fn(|channel| {
+            let row = |y| mix(at(left, y)[channel].into(), at(right, y)[channel].into(), over);
+            (mix(row(above), row(below), down) + 0.5) as u8
+        })
+    };
+    (0..wanted[0] as usize * wanted[1] as usize).into_par_iter().map(pixel).collect()
+}
+
 fn average(pixels: [Pixel; 4], to_light: &[f32; 256], to_srgb: &[u8]) -> Pixel {
     let alpha: u32 = pixels.iter().map(|pixel| u32::from(pixel[3])).sum();
     // where nothing is visible the colours still matter a little: filtering can bring them to the edge of what is
@@ -89,6 +138,19 @@ mod tests {
         assert_eq!(halve(&[black, white, white, black], [2, 2]).0, [[188, 188, 188, 255]]);
         let (red, clear_blue) = ([255, 0, 0, 255], [0, 0, 255, 0]);
         assert_eq!(halve(&[red, clear_blue, clear_blue, red], [2, 2]).0, [[255, 0, 0, 128]]);
+    }
+
+    #[test]
+    fn an_image_gets_other_sides() {
+        let (black, white) = ([0, 0, 0, 255], [255; 4]);
+        let pixels = vec![black, white, black, white];
+        assert_eq!(resized(pixels.clone(), [2, 2], [2, 2]), pixels);
+        assert_eq!(resized(pixels.clone(), [2, 2], [2, 1]), [black, white]);
+        assert_eq!(resized(pixels.clone(), [2, 2], [1, 2]), [[188, 188, 188, 255]; 2]);
+        assert_eq!(resized(pixels.clone(), [4, 1], [4, 2]), [black, white, black, white, black, white, black, white]);
+        let wide = resized(vec![black, white], [2, 1], [4, 1]);
+        assert_eq!(wide.iter().map(|pixel| pixel[0]).collect::<Vec<_>>(), [0, 64, 191, 255]);
+        assert_eq!(resized(vec![[7, 8, 9, 10]; 4096], [64, 64], [256, 16]), vec![[7, 8, 9, 10]; 4096]);
     }
 
     #[test]

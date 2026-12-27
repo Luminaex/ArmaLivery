@@ -223,6 +223,14 @@ impl Selection {
         }
     }
 
+    /// The same for other slots, as [`crate::tiles::on_slots`].
+    pub(crate) fn on_slots(&self, new: &[([u32; 2], Option<usize>)]) -> Option<Self> {
+        let mask = |&(size, old): &([u32; 2], Option<usize>)| {
+            old.map_or_else(|| Mask { size, tiles: vec![None; tile_count(size)] }, |old| self.slots[old].clone())
+        };
+        Self { slots: new.iter().map(mask).collect() }.if_any()
+    }
+
     /// Everything but this.
     pub fn inverted(&self) -> Option<Self> {
         self.changed(|(slot, number), tile| {
