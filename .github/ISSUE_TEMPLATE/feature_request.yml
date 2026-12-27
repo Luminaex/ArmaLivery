@@ -1,0 +1,24 @@
+name: Feature request
+description: Something ArmaPaint should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: The job you want done, such as the kind of livery you are making.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should ArmaPaint do?
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it now?
+  - type: markdown
+    attributes:
+      value: "Do not attach game files or anything made from them."
