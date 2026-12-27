@@ -1,0 +1,35 @@
+//! The painting engine: a layered document over several texture slots, strokes on a surface, undo and project files.
+//! No UI, no GPU, no knowledge of the game.
+
+mod blend;
+mod copy;
+mod cutout;
+mod document;
+mod dynamics;
+mod fill;
+pub mod mips;
+mod preview;
+pub mod project;
+mod random;
+mod selection;
+mod shared;
+mod stroke;
+mod surface;
+mod symmetry;
+mod texels;
+mod tiles;
+mod tip;
+
+pub use blend::Blend;
+pub use copy::{Alignment, Snapshot};
+pub use cutout::{Cutout, Moving, Spots, Texel, spots};
+pub use document::{Document, Layer, Slot};
+pub use dynamics::{Dynamics, Variation};
+pub use fill::{Fill, Reach, fill};
+pub use preview::{Patch, Preview};
+pub use selection::{Combine, Outline, Selection};
+pub use stroke::{Brush, Dab, Ink, Source, Spacing, Stroke};
+pub use surface::{Surface, Triangle};
+pub use symmetry::{Lifted, mirrored};
+pub use tiles::{Pixel, TILE};
+pub use tip::{BuiltIn, Tip, TipImage, upright};

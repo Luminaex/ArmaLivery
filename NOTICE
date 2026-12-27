@@ -1,0 +1,17 @@
+ArmaPaint
+Copyright (c) 2026 The ArmaPaint authors
+Licensed under MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+The layout of binarised (ODOL) models in crates/a3-formats/src/odol.rs was learned from the MIT-licensed Go port of
+BIS.P3D.ODOL in github.com/habitualdev/IntelPackage (armaformats/p3d/odol), itself a port of T_D's C# BIS.P3D. No code
+was copied.
+
+The blend mode formulas in crates/paint-core/src/blend.rs are adapted from PhotoCraft (crates/color/src/blend.rs),
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors, licensed under MIT OR Apache-2.0.
+
+The generator for jitter in crates/paint-core/src/random.rs and the chalk, sponge and spatter tips in
+crates/paint-core/src/tip.rs are adapted from PhotoCraft (crates/paint/src/rng.rs and procedural.rs), under the same
+copyright and licences.
+
+Arma 3 is a trademark of Bohemia Interactive. ArmaPaint is not made or endorsed by Bohemia Interactive. It contains no
+game files; it reads them from the user's own installation.
