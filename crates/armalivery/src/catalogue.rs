@@ -85,6 +85,8 @@ pub enum Category {
     Bag,
     /// Folded weapons and drones.
     Kit,
+    /// A model of the user's own, which is in no config and no list.
+    Own,
 }
 
 impl Category {
@@ -112,6 +114,7 @@ impl Category {
             Self::Military => "Military",
             Self::Bag => "Bags",
             Self::Kit => "Weapon and drone bags",
+            Self::Own => "Your own model",
         }
     }
 }

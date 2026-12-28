@@ -19,7 +19,8 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use zip::ZipArchive;
 
 use crate::app::Panels;
-use crate::tasks::{Dialog, Done, Job};
+use crate::job::Job;
+use crate::tasks::{Dialog, Done};
 
 const PROGRAM: &str = "armalivery.exe";
 /// The program that was replaced. It ends in .exe, so that it can still be started should the PC stop at the wrong moment.

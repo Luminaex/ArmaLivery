@@ -21,6 +21,8 @@ use crate::whole_file;
 /// What the editor calls the mission.
 pub const NAME: &str = "ArmaLivery_live_test";
 /// The map that the mission is on: "Virtual Reality" in the editor.
+/// Why a model of the user's own does not go there.
+pub const NOT_OWN: &str = "Only what is in the game can be sent to it. Export the textures and use them in your addon";
 const WORLD: &str = "VR";
 const MISSION: &str = include_str!("live/mission.sqm");
 const SCRIPT: &str = include_str!("live/init.sqf");

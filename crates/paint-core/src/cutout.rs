@@ -375,14 +375,14 @@ impl Moving {
     }
 }
 
-fn faded(pixel: Pixel, share: f32) -> Pixel {
+pub(crate) fn faded(pixel: Pixel, share: f32) -> Pixel {
     match (f32::from(pixel[3]) * share + 0.5) as u8 {
         0 => [0; 4],
         alpha => [pixel[0], pixel[1], pixel[2], alpha],
     }
 }
 
-fn has_paint(tile: &Tile) -> bool {
+pub(crate) fn has_paint(tile: &Tile) -> bool {
     tile.iter().any(|pixel| pixel[3] > 0)
 }
 

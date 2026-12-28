@@ -36,6 +36,7 @@ pub enum Action {
     NewLayer,
     DuplicateLayer,
     MergeDown,
+    /// Or only its selected paint, when something is selected. Settings that are saved have this name.
     DeleteLayer,
     Open,
     Save,
@@ -102,7 +103,7 @@ pub const GROUPS: [(&str, &[Row]); 6] = [
             (Action::NewLayer, "New layer", CTRL_SHIFT, Key::N),
             (Action::DuplicateLayer, "Duplicate the layer", CTRL, Key::J),
             (Action::MergeDown, "Merge the layer down", CTRL, Key::E),
-            (Action::DeleteLayer, "Delete the layer", NONE, Key::Delete),
+            (Action::DeleteLayer, "Delete the selected paint, or else the layer", NONE, Key::Delete),
         ],
     ),
     (

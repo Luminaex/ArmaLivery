@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::local_data;
+use crate::local_files;
 
 /// What such a file can hold.
 pub trait Keep: Default + Serialize + DeserializeOwned {
@@ -40,7 +40,7 @@ impl<T: Keep> Kept<T> {
             bail!("{} are not kept: {problem}", T::WHAT);
         }
         let text = serde_json::to_vec_pretty(&self.now)?;
-        local_data::write(&self.path, &text).with_context(|| format!("{} are not kept", T::WHAT))
+        local_files::write(&self.path, &text).with_context(|| format!("{} are not kept", T::WHAT))
     }
 }
 

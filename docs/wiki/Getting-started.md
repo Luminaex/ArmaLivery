@@ -37,6 +37,31 @@ Models that are painted together are one line with an arrow, such as all HEMTTs 
 The star at the end of a line makes it a favourite. Favourites and what you painted last are at the top of the list, as long as
 nothing is typed in the search field.
 
+## Open your own model
+
+For mod makers: **Open your own model...**, on the start screen and in the File menu, opens a `.p3d` from your disk. You can also
+drop it onto the window. **Only use it on models that you made or have permission to use.**
+
+It reads models as Object Builder and the Object Builder add-on for Blender save them (MLOD), and binarised ones (ODOL, versions
+73 to 75). A file that is encrypted, damaged or of another version is not opened, and the message says why.
+
+A window then lists the textures of the model. Selections whose names start with `camo` come first, each as one slot, because
+those are what a config usually lets a script change. Everything else has a slot for each texture that the model names. For each:
+
+- The tick says whether you want to paint it. What is not ticked is only shown.
+- The button says what lies under the paint: a `.paa` or `.png` of yours, whose sides must be powers of two, or a blank canvas in the
+  size you choose. If the model names one of the game's own textures, that can be used as well.
+
+ArmaLivery looks for the textures in the folders above the model, as the model names them. It takes a `.png` where there is no
+`.paa`. If you choose a file for one that is missing, others that lie in the same folder are found too.
+
+**Model and textures...**, in the Slots tab, opens that window again. It also reads the model anew, so use it after you changed
+the model. Paint on a slot that is gone is kept in the project.
+
+A project remembers where the model and the textures are, but does not hold them. If a texture is gone, the window comes up to
+choose another; if the model is gone, the message says where it was. [Exporting](Exporting.md#your-own-model) says how to get
+the textures into your addon.
+
 ## Move around
 
 | In | Do | To |
@@ -57,7 +82,7 @@ nothing is typed in the search field.
 ## Save your work
 
 **Ctrl+S** saves a project (`.armalivery`), **Ctrl+O** opens one. A project holds your layers only; the texture under them
-comes from the game each time. The start screen lists the projects you used last, as far as their files are still there. You can
+comes from the game each time, or from your own files. The start screen lists the projects you used last, as far as their files are still there. You can
 also drop a project onto the window to open it; if there is unsaved work, it asks first.
 
 Unsaved work is also copied in the background, and offered again after a crash.

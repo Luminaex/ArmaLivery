@@ -12,7 +12,7 @@ The left button paints: in the 3D view across every texture slot under the brush
 | **S** | Clone: **Alt**+click where to copy from, then paint |
 | **G** | Fill: a whole UV island, or the part of it with a similar colour |
 | **I** | Eyedropper (or **Alt**+click with any tool but Clone) |
-| **M** | Select by rectangle, lasso, UV island or colour. **Shift** adds, **Alt** subtracts, **Ctrl+Shift+I** inverts, **Ctrl+D** clears |
+| **M** | Select by rectangle, lasso, UV island or colour. **Shift** adds, **Alt** subtracts, **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layer |
 | **T** | Transform: move, scale, turn or flip. **Enter** puts it down, **Esc** cancels |
 | **X** | Text: write it at the top, then click where it should go |
 | **P** | Picture: a PNG, placed in the same way |
@@ -55,6 +55,9 @@ One stack covers all slots. Each layer has an opacity and a blend mode.
 
 - **Ctrl+Shift+N** adds one, **Ctrl+J** duplicates, **Ctrl+E** merges down, **Delete** deletes. Double click to rename, drag
   to move. A right click on a layer has all of this too, and **Clear**, which takes everything off it.
+- While something is selected, **Delete** only takes the selected paint off the chosen layer, on all slots at once. The button
+  then says **Delete selected**, and **Clear** in the right click menu becomes **Delete selected paint**; **Delete layer** is
+  still there. A text or picture has to be turned into paint first, with **To paint**.
 - **Alt**+click on a layer's tick shows only that layer. The same again brings back those that were shown before. If you change
   a tick by hand in between, that counts from then on.
 - Deleting the only layer asks first: its paint goes and an empty layer takes its place. Undo brings it back.

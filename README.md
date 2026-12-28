@@ -18,6 +18,9 @@ straight onto the model. A stroke runs over every panel and texture under the br
 There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. **Send to game** shows the
 result in the running game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 
+Mod makers can also [open their own model](docs/wiki/Getting-started.md#open-your-own-model), a `.p3d` from their disk, and paint
+textures for it. Please only do this with models that you made or have permission to use.
+
 The [guide](docs/wiki/Home.md) explains all of it, including [what it cannot do](docs/wiki/Limits-and-questions.md).
 
 ---

@@ -298,7 +298,11 @@ impl Panels {
         {
             let class = &open.vehicle.mesh.slots[slot].origin.class;
             let name = self.catalogue.object(class).map_or(class, |object| &object.name);
-            self.notice = Some(format!("That was on a part of {name} ({class}), which this variant does not have."));
+            self.notice = Some(if open.vehicle.is_own() {
+                "That was on a texture that the model does not have any more.".into()
+            } else {
+                format!("That was on a part of {name} ({class}), which this variant does not have.")
+            });
         }
     }
 }

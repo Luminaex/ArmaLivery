@@ -3,7 +3,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use a3_formats::paa::Image;
 use anyhow::{Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui::PaintCallbackInfo;
@@ -243,12 +242,11 @@ impl Gpu {
         ViewBinding { globals, group }
     }
 
-    /// `images`: a texture and its smaller versions.
-    pub fn texture(&self, images: &[Image]) -> Texture {
-        let texture =
-            create_texture(&self.device, [images[0].width, images[0].height], images.len() as u32, TEXTURE_FORMAT);
-        for (level, image) in images.iter().enumerate() {
-            texture.write(&self.queue, level as u32, [0, 0], [image.width, image.height], &image.rgba);
+    /// `levels`: a texture and its smaller versions, as RGBA.
+    pub fn texture(&self, levels: &[(&[u8], [u32; 2])]) -> Texture {
+        let texture = create_texture(&self.device, levels[0].1, levels.len() as u32, TEXTURE_FORMAT);
+        for (level, (rgba, size)) in levels.iter().enumerate() {
+            texture.write(&self.queue, level as u32, [0, 0], *size, rgba);
         }
         texture
     }

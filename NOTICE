@@ -6,6 +6,10 @@ The layout of binarised (ODOL) models in crates/a3-formats/src/odol.rs was learn
 BIS.P3D.ODOL in github.com/habitualdev/IntelPackage (armaformats/p3d/odol), itself a port of T_D's C# BIS.P3D. No code
 was copied.
 
+The layout of unbinarised (MLOD) models in crates/a3-formats/src/mlod.rs was learned from the page "P3D File Format - MLOD" of
+the Bohemia Interactive Community Wiki, and from the MIT-licensed IntelPackage named above (armaformats/p3d/mlod). No code
+was copied.
+
 The blend mode formulas in crates/paint-core/src/blend.rs are adapted from PhotoCraft (crates/color/src/blend.rs),
 Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors, licensed under MIT OR Apache-2.0.
 

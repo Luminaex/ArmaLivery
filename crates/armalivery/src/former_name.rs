@@ -57,6 +57,7 @@ mod tests {
     use crate::autosave::Orphan;
     use crate::kept::Kept;
     use crate::settings::Settings;
+    use crate::tasks::PROJECT;
 
     /// A stand-in for `%LOCALAPPDATA%` with what ArmaPaint left in it.
     fn root(test: &str) -> PathBuf {
@@ -77,7 +78,7 @@ mod tests {
         let new = root.join("ArmaLivery");
         assert_eq!(Kept::<Settings>::load(new.join("settings.json")).now.arma_folder, Some("C:/Games/Arma 3".into()));
         assert_eq!(fs::read(new.join("brushes/tips/star.png")).unwrap(), b"a tip");
-        let (orphans, problems) = Orphan::find(&new.join("autosave")).unwrap();
+        let (orphans, problems) = Orphan::find(PROJECT, &new.join("autosave")).unwrap();
         assert!(problems.is_empty());
         let [orphan] = &orphans[..] else { panic!("not one autosave") };
         assert_eq!(fs::read(orphan.project()).unwrap(), b"painting");

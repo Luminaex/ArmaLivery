@@ -570,4 +570,46 @@ mod tests {
         assert_eq!(document.version(), version, "nothing is selected there");
         assert!(document.layers()[0].slots[0].get(1).is_none());
     }
+
+    #[test]
+    fn selected_paint_is_deleted_on_all_slots_in_one_step() {
+        let slot = || Slot::new("slot".into(), [256; 2], vec![GREY; 256 * 256]).unwrap();
+        let mut document = Document::new(vec![slot(), slot(), slot()]);
+        let paint = |document: &mut Document, layer| {
+            for slot in 0..3 {
+                document.replace_tile(layer, slot, 0, Some(Arc::new(vec![RED; TILE_PIXELS])));
+            }
+            document.commit();
+        };
+        paint(&mut document, 0);
+        document.add_layer();
+        paint(&mut document, 1);
+        assert!(!document.delete_selected(), "nothing is selected");
+
+        // all of the first slot, some of the second with a half selected texel, nothing of the third
+        let mut some = vec![0; TILE_PIXELS];
+        (some[5], some[6]) = (255, 128);
+        let mask = |tile: Vec<u8>| Mask { size: [256; 2], tiles: vec![Some(Arc::new(tile))] };
+        let nothing = Mask { size: [256; 2], tiles: vec![None] };
+        document.select(Some(Selection { slots: vec![mask(vec![255; TILE_PIXELS]), mask(some), nothing] }));
+        let alphas = |document: &Document, slot: usize| {
+            let layer = &document.layers()[1];
+            layer.slots[slot].get(0).map(|tile| [4, 5, 6, 7].map(|texel| tile[texel][3]))
+        };
+        assert!(document.delete_selected());
+        assert_eq!([0, 1, 2].map(|slot| alphas(&document, slot)), [None, Some([255, 0, 127, 255]), Some([255; 4])]);
+        assert!(document.selection().is_some() && document.layers()[0].slots[0].get(0).is_some());
+        document.undo();
+        assert_eq!([0, 1, 2].map(|slot| alphas(&document, slot)), [Some([255; 4]); 3]);
+        assert!(document.selection().is_some(), "it is a single step");
+        document.redo();
+        assert_eq!(alphas(&document, 0), None);
+        document.undo();
+
+        // where the layer has no paint there is nothing to delete, and no step
+        document.add_layer();
+        let version = document.version();
+        assert!(!document.delete_selected());
+        assert_eq!(document.version(), version);
+    }
 }

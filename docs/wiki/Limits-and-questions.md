@@ -2,7 +2,10 @@
 
 ## What it cannot do
 
-- **Mods and Creator DLC**: only the official game and Bohemia's own DLC are read.
+- **Mods and Creator DLC**: only the official game and Bohemia's own DLC are listed. Mod makers can open
+  [a model of their own](Getting-started.md#open-your-own-model).
+- **Models of your own** are shown as they are saved, in their most detailed view from outside. Their doors do not move, and nothing
+  that a config or an `.rvmat` says is taken into account.
 - **Vests, helmets and other gear** whose textures a script cannot replace. The same goes for some slots; the Slots tab says
   why. The patches on a soldier's shoulders (`insignia` and the squad's logo) are set in other ways.
 - **The game's shading**: the 3D view shows the colour textures with simple lighting, without bumps or reflections. It cannot
@@ -30,6 +33,9 @@ folder.
 **The left side changes when I paint the right.** Both use the same place on the texture. **Shared** shows where.
 
 **Nothing changes in the game after Send to game.** See [Exporting](Exporting.md).
+
+**Can I open a model from a mod?** Only do so if you made it or have permission to use it. ArmaLivery does not look into mods, and
+does not open files that are encrypted.
 
 **Does it send anything over the internet?** Only the question whether there is a newer version, to GitHub, at every start.
 [Settings](Settings.md#updates) can turn that off.

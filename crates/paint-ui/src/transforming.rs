@@ -192,7 +192,7 @@ impl Placement {
             (Target::Texture(shown), Some(slot)) => {
                 let (min, max) = (min - 1.0, max + 1.0); // smooth edges
                 let radius = min.length().max(max.length()) * self.scale;
-                let densities = vec![1.0 / self.scale; scene.vehicle.slots.len()];
+                let densities = vec![1.0 / self.scale; scene.model.slots.len()];
                 let triangles = [2 * shown, 2 * shown + 1];
                 spots(textures, &triangles, self.there(centre), radius, &densities, 1, |place, _, _| {
                     let from = self.from + back * (place - self.to);
@@ -207,11 +207,11 @@ impl Placement {
                 let (min, max) = (min - beside, max + beside);
                 let middle = self.there(centre + axes * ((min + max) / 2.0));
                 let radius = min.distance(max) / 2.0 * self.scale;
-                let density = |slot: &crate::vehicle::SlotLayout| slot.density.unwrap_or(0.0) / self.scale;
-                let densities: Vec<_> = scene.vehicle.slots.iter().map(density).collect();
+                let density = |slot: &crate::model::SlotLayout| slot.density.unwrap_or(0.0) / self.scale;
+                let densities: Vec<_> = scene.model.slots.iter().map(density).collect();
                 let triangles = scene.triangles(middle, radius);
                 let size = (max - min).truncate() * self.scale;
-                let densest = scene.vehicle.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max);
+                let densest = scene.model.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max);
                 let texels = size.element_product() * densest * densest;
                 let side = match texels / QUICK_TEXELS {
                     _ if exact => 1,
@@ -506,7 +506,7 @@ impl Transforming {
 
 impl OnModel {
     fn find(scene: &Scene<'_>, cutout: &Cutout, eye: Vec3) -> Self {
-        /// Metres; further than any vehicle is long.
+        /// Metres; further than any model is long.
         const TURNED_AWAY: f32 = 1000.0;
         /// When the directions have less than this in common on average, the paint is all around the model.
         const ALL_AROUND: f32 = 0.2;

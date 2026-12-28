@@ -10,7 +10,7 @@ use paint_core::{
 
 use crate::bvh::Ray;
 use crate::canvas::{Kind, Place, Target, Tool};
-use crate::vehicle::{Display, Vehicle};
+use crate::model::{Display, Model};
 
 /// Metres. What is on the other side of the model may be this far from where it would be if both were alike.
 const UNLIKE_SIDES: f32 = 0.05;
@@ -19,7 +19,7 @@ const CLOSE: f32 = 0.003;
 
 /// What strokes are painted on.
 pub struct Scene<'a> {
-    pub vehicle: &'a Vehicle,
+    pub model: &'a Model,
     pub display: &'a Display,
     pub surface: &'a Surface,
     /// The surface's number for each triangle of the mesh, and the other way round.
@@ -141,19 +141,19 @@ impl Cloning {
 
 impl Scene<'_> {
     pub fn shows(&self, number: usize) -> bool {
-        self.display.shows(self.vehicle.mesh.group_of(self.mesh_numbers[number]))
+        self.display.shows(self.model.mesh.group_of(self.mesh_numbers[number]))
     }
 
     /// The surface's triangles around a place on the model.
     pub fn triangles(&self, centre: Vec3, reach: f32) -> Vec<usize> {
-        let near = self.vehicle.paintable_within(centre, reach, self.display);
+        let near = self.model.paintable_within(centre, reach, self.display);
         near.into_iter().filter_map(|triangle| self.numbers[triangle]).collect()
     }
 
     /// The direction that the surface around a place faces on the whole, so that a rivet does not count for much.
     pub fn leaning(&self, place: Vec3, normal: Vec3, radius: f32) -> Vec3 {
-        let mesh = &self.vehicle.mesh;
-        let near = self.vehicle.paintable_within(place, radius, self.display).into_iter();
+        let mesh = &self.model.mesh;
+        let near = self.model.paintable_within(place, radius, self.display).into_iter();
         let sum: Vec3 = near
             .filter(|&triangle| mesh.normal(triangle).dot(normal) > 0.5)
             .map(|triangle| {
@@ -168,16 +168,16 @@ impl Scene<'_> {
     /// The point of the surface under or over a place beside it, and the direction it faces. `reach`: how far it is.
     pub fn drop_onto(&self, place: Vec3, normal: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
         let ray = Ray { origin: place + normal * reach, direction: -normal };
-        let hit = self.vehicle.pick(ray, self.display).filter(|hit| hit.distance <= 2.0 * reach)?;
-        let faces = self.vehicle.mesh.normal(hit.triangle);
+        let hit = self.model.pick(ray, self.display).filter(|hit| hit.distance <= 2.0 * reach)?;
+        let faces = self.model.mesh.normal(hit.triangle);
         (faces.dot(normal) > 0.0).then_some((ray.origin + ray.direction * hit.distance, faces))
     }
 
     /// The slot and the texel on the surface next to a place that faces a direction; `None` where the surface has ended
     /// or has no texture of its own.
     pub fn texel_near(&self, place: Vec3, normal: Vec3, limit: f32, guess: &mut usize) -> Option<(usize, Vec2)> {
-        let mesh = &self.vehicle.mesh;
-        let found = self.vehicle.nearest(place, normal, limit, *guess, self.display)?;
+        let mesh = &self.model.mesh;
+        let found = self.model.nearest(place, normal, limit, *guess, self.display)?;
         *guess = found.triangle;
         // straight above or below the part, not beside it; bends of up to 120 degrees have no gap
         let height = (place - found.point).dot(mesh.normal(found.triangle)).abs();
@@ -187,17 +187,17 @@ impl Scene<'_> {
         let slot = mesh.group_of(found.triangle).slot?;
         let uvs = mesh.corner_uvs(found.triangle).into_iter().zip(found.weights);
         let uv: Vec2 = uvs.map(|(uv, weight)| uv * weight).sum();
-        let [width, height] = self.vehicle.slots[slot].size;
+        let [width, height] = self.model.slots[slot].size;
         Some((slot, uv.fract_gl() * Vec2::new(width as f32, height as f32)))
     }
 }
 
 impl ActiveStroke {
-    pub fn new(vehicle: &Vehicle, document: &Document, tool: &Tool, target: Target, radius: f32, seed: u64) -> Self {
+    pub fn new(model: &Model, document: &Document, tool: &Tool, target: Target, radius: f32, seed: u64) -> Self {
         let brush = &tool.brush;
         let least_step = match target {
             Target::Model => {
-                let densest = vehicle.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max);
+                let densest = model.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max);
                 if densest > 0.0 { 0.5 / densest } else { radius }
             }
             Target::Texture(_) => 0.5,
@@ -307,7 +307,7 @@ impl ActiveStroke {
                 add(Ink::Copy(here), Ink::Copy(there));
             }
             Some((Target::Texture(painted), Way::Texture { slot, offset })) => {
-                let [width, height] = scene.vehicle.slots[slot].size;
+                let [width, height] = scene.model.slots[slot].size;
                 let size = Vec2::new(width as f32, height as f32);
                 let colour = |texel: Vec2| {
                     let from = texel + offset;

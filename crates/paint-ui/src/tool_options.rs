@@ -1,0 +1,407 @@
+//! The row with the settings of the tool in hand.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use eframe::egui;
+use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text};
+
+use crate::canvas::{Canvas, Kind, Tool};
+use crate::controls::BRUSH_DRAG;
+use crate::editor::{Editor, Wish};
+use crate::lettering::{Fonts, read_png};
+use crate::model::Opened;
+use crate::palettes::{Colour, Palettes};
+use crate::placing::SIZES;
+use crate::selecting::Shape;
+use crate::shortcuts::Action;
+use crate::transforming::{Placement, SCALES};
+use crate::widgets::percent_slider;
+
+impl<V: Opened> Editor<'_, V> {
+    /// The row with the settings of the tool in hand.
+    pub fn tool_options(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().slider_width = 64.0;
+            let tool = &mut *self.tool;
+            if matches!(tool.kind, Kind::Brush | Kind::Fill | Kind::Eyedropper) {
+                ui.label("Colour");
+                self.palettes.button(ui, self.recent, &mut tool.colour);
+                ui.separator();
+            }
+            match tool.kind {
+                Kind::Brush | Kind::Eraser | Kind::Clone => {
+                    if let Err(error) = self.brushes.menu(ui, tool) {
+                        *self.error = Some(format!("{error:#}"));
+                    }
+                    let brush = &mut tool.brush;
+                    let mut centimetres = brush.size * 100.0;
+                    let range = Tool::SIZES.start() * 100.0..=Tool::SIZES.end() * 100.0;
+                    let slider = egui::Slider::new(&mut centimetres, range).logarithmic(true).suffix(" cm");
+                    ui.label("Size");
+                    let shortcuts = self.shortcuts;
+                    let hint = shortcuts.hint("Diameter on the model. Smaller", Action::SmallerBrush);
+                    let hint = shortcuts.hint(&format!("{hint}, larger"), Action::LargerBrush);
+                    let hint = format!("{hint}. {BRUSH_DRAG}");
+                    if ui.add(slider).on_hover_text(hint).changed() {
+                        brush.size = centimetres / 100.0;
+                    }
+                    if tool.tip_image.is_none() {
+                        let hardness = "How much of the brush is painted in full before it fades";
+                        percent_slider(ui, "Hardness", &mut brush.hardness, 0.0, hardness);
+                    }
+                    let opacity = "The most that one stroke covers, however often it crosses itself";
+                    percent_slider(ui, "Opacity", &mut brush.opacity, 1.0, opacity);
+                    ui.label("Smoothing");
+                    ui.add(egui::Slider::new(&mut tool.smoothing, 0.0..=100.0).fixed_decimals(0)).on_hover_text(
+                        "The brush follows the pointer on a rope of this length on the screen, which steadies the line",
+                    );
+                    let hint = "Paint the same on the other side of the model, left and right";
+                    ui.toggle_value(&mut tool.mirror, "Mirror").on_hover_text(shortcuts.hint(hint, Action::Mirror));
+                    let has_source = self.open.as_deref().is_none_or(|open| open.canvas.has_clone_source());
+                    if tool.kind == Kind::Clone && !has_source {
+                        ui.weak("Alt+click the place to copy from");
+                    }
+                }
+                Kind::Fill => {
+                    let opacity = "How much the fill covers what is under it";
+                    percent_slider(ui, "Opacity", &mut tool.fill_opacity, 1.0, opacity);
+                    ui.separator();
+                    ui.selectable_value(&mut tool.fill_similar, false, "Whole island")
+                        .on_hover_text("Everything that hangs together on the texture with the place you click");
+                    ui.selectable_value(&mut tool.fill_similar, true, "Similar colour").on_hover_text(
+                        "From where you click as far as the colour stays much the same, within the island",
+                    );
+                    ui.add_enabled_ui(tool.fill_similar, |ui| {
+                        let hint = "How different a colour may be from the one you click; all layers count";
+                        percent_slider(ui, "Tolerance", &mut tool.tolerance, 0.0, hint);
+                    });
+                }
+                Kind::Eyedropper => drop(ui.weak("Click or drag over the model or its texture")),
+                Kind::Select => self.select_options(ui),
+                Kind::Transform | Kind::Text | Kind::Picture => {
+                    let object = self.open.as_deref().and_then(|open| open.canvas.edited(self.tool)).cloned();
+                    if self.tool.kind == Kind::Transform && object.is_none() {
+                        self.transform_options(ui);
+                    } else {
+                        self.object_options(ui, object.as_deref());
+                    }
+                }
+            }
+            let has_selection = self.open.as_deref().is_some_and(|open| open.canvas.document.selection().is_some());
+            if has_selection && matches!(self.tool.kind, Kind::Brush | Kind::Eraser | Kind::Clone | Kind::Fill) {
+                ui.separator();
+                self.clear_selection_button(ui);
+            }
+        });
+    }
+
+    fn clear_selection_button(&mut self, ui: &mut egui::Ui) {
+        let hint = "Only what is selected is painted now; this selects nothing, so that everything can be";
+        if ui.button("Clear selection").on_hover_text(self.shortcuts.hint(hint, Action::ClearSelection)).clicked() {
+            self.step(|document| document.select(None));
+        }
+    }
+
+    fn select_options(&mut self, ui: &mut egui::Ui) {
+        let select = &mut self.tool.select;
+        for (shape, label, hint) in [
+            (Shape::Rectangle, "Rectangle", "Drag over what you see of the model, or over the texture"),
+            (Shape::Lasso, "Lasso", "Draw around it"),
+            (Shape::Island, "Island", "Click: everything that hangs together on the texture with that place"),
+            (Shape::Colour, "Colour", "Click: what has much the same colour, all layers together"),
+        ] {
+            ui.selectable_value(&mut select.shape, shape, label).on_hover_text(hint);
+        }
+        ui.separator();
+        for (combine, label, hint) in [
+            (Combine::Replace, "New", "Selects this and nothing else"),
+            (Combine::Add, "Add", "Selects this too (or hold Shift)"),
+            (Combine::Subtract, "Subtract", "Takes this out of the selection (or hold Alt)"),
+        ] {
+            ui.selectable_value(&mut select.combine, combine, label).on_hover_text(hint);
+        }
+        if select.shape == Shape::Colour {
+            ui.separator();
+            let hint = "How different a colour may be from the one you click";
+            percent_slider(ui, "Tolerance", &mut select.tolerance, 0.0, hint);
+            ui.toggle_value(&mut select.everywhere, "Everywhere").on_hover_text(
+                "On the whole model, in every slot; off, only as far as the colour hangs together with where you click",
+            );
+        }
+        ui.separator();
+        let canvas = self.open.as_deref().map(|open| &open.canvas);
+        let has_selection = canvas.is_some_and(|canvas| canvas.document.selection().is_some());
+        let has_copy = canvas.is_some_and(Canvas::has_copy);
+        ui.add_enabled_ui(has_selection, |ui| {
+            let hint = self.shortcuts.hint("Select everything else", Action::InvertSelection);
+            if ui.button("Invert").on_hover_text(hint).clicked() {
+                self.invert_selection();
+            }
+            self.clear_selection_button(ui);
+            let hint = self.shortcuts.hint("The selected paint of the chosen layer", Action::CopyPaint);
+            if ui.button("Copy").on_hover_text(hint).clicked() {
+                self.copy(ui.ctx());
+            }
+        });
+        let paste = ui.add_enabled(has_copy, egui::Button::new("Paste"));
+        let hint = self.shortcuts.hint("On a new layer, where it was, ready to be moved", Action::PastePaint);
+        if paste.on_hover_text(hint).clicked() {
+            self.paste();
+        }
+    }
+
+    fn transform_options(&mut self, ui: &mut egui::Ui) {
+        let Some(canvas) = self.open.as_deref().map(|open| &open.canvas) else { return };
+        if !canvas.has_transformable_paint() {
+            ui.weak("There is no paint on the chosen layer within the selection");
+            return;
+        }
+        let now = canvas.placement();
+        let (mut turn, mut scale, mut flips) =
+            now.map_or((0.0, 1.0, [false; 2]), |now| (now.turn, now.scale, now.flips));
+        let mut is_changed = false;
+        for (on_texture, label, hint) in [
+            (false, "On the model", "Along the surface, from one texture to another, in the size it has there"),
+            (true, "On the texture", "Flat in the UV view, by whole pixels"),
+        ] {
+            let button = ui.selectable_value(&mut self.tool.transform_on_texture, on_texture, label);
+            is_changed |= button.on_hover_text(hint).changed() && now.is_some();
+        }
+        ui.separator();
+        is_changed |= turn_field(ui, &mut turn);
+        ui.label("Scale");
+        let mut percent = scale * 100.0;
+        let range = SCALES.start() * 100.0..=SCALES.end() * 100.0;
+        let field = egui::DragValue::new(&mut percent).range(range).max_decimals(1).suffix("%");
+        if ui.add(field).on_hover_text("The corners of the box scale it too").changed() {
+            (scale, is_changed) = (percent / 100.0, true);
+        }
+        is_changed |= flip_buttons(ui, &mut flips);
+        ui.separator();
+        ui.add_enabled_ui(now.is_some(), |ui| {
+            let hint = self.shortcuts.hint("Leave it there. Choosing another tool does the same", Action::Apply);
+            if ui.button("Apply").on_hover_text(hint).clicked() {
+                self.end_transform(Canvas::apply_transform);
+            }
+            if ui
+                .button("Cancel")
+                .on_hover_text(self.shortcuts.hint("Put it back where it was", Action::Cancel))
+                .clicked()
+            {
+                self.end_transform(Canvas::cancel_transform);
+            }
+        });
+        if now.is_none() {
+            ui.weak("Drag the box, or click where it should go");
+        }
+        if let Some(open) = self.open.as_deref_mut().filter(|_| is_changed) {
+            let (slot, canvas) = (open.slot, &mut open.canvas);
+            let change = |placement: &mut Placement| {
+                (placement.turn, placement.scale, placement.flips) = (turn, scale, flips);
+            };
+            let result = canvas.change_transform(&open.vehicle, self.display, self.tool, slot, change);
+            *self.error = result.err().map(|error| format!("{error:#}"));
+        }
+    }
+
+    /// For the text or picture on the chosen layer, or for the next one if there is none to change.
+    fn object_options(&mut self, ui: &mut egui::Ui, object: Option<&Placed>) {
+        let open = self.open.as_deref();
+        if open.is_some_and(|open| open.canvas.is_shown_otherwise(self.tool, self.display)) {
+            return self.other_view_options(ui, object);
+        }
+        let settings = &mut self.tool.placing;
+        let is_text = object.map_or(self.tool.kind == Kind::Text, |object| matches!(object.content, Content::Text(_)));
+        // what is shown, and changed below
+        let mut content = object.map(|object| object.content.clone());
+        let mut lie = object.map(|object| object.lie);
+        let mut is_changed = false;
+        if is_text {
+            let text = match &mut content {
+                Some(Content::Text(text)) => text,
+                _ => &mut settings.text,
+            };
+            is_changed |= text_fields(ui, text, &mut settings.fonts, self.palettes, self.recent);
+            settings.text = text.clone(); // the next one is like it
+        } else {
+            let current = match &content {
+                Some(Content::Picture(picture)) => Some(picture),
+                _ => settings.picture.as_ref(),
+            };
+            let mut chosen = self.decals.menu(ui, current);
+            let label = current.map_or("Choose a PNG...".to_owned(), |picture| format!("{}...", picture.name));
+            let button = ui.add(egui::Button::new(label).truncate());
+            if button.on_hover_text("Choose the picture: a PNG, which may be see-through").clicked() {
+                match choose_picture() {
+                    Ok(picture) => chosen = picture,
+                    Err(error) => *self.error = Some(format!("{error:#}")),
+                }
+            }
+            if let Some(picture) = chosen {
+                settings.picture = Some(picture.clone());
+                if let Some(content) = &mut content {
+                    (*content, is_changed) = (Content::Picture(picture), true);
+                }
+            }
+        }
+        ui.separator();
+        ui.label(if is_text { "Letters" } else { "Height" });
+        let hint = "The height of a capital letter, or of the whole picture. The corners of the box scale it too";
+        match &mut lie {
+            Some(Lie { slot: Some(_), size, .. }) => {
+                let field = egui::DragValue::new(size).range(1.0..=8192.0).max_decimals(1).suffix(" px");
+                is_changed |= ui.add(field).on_hover_text(hint).changed();
+            }
+            lie => {
+                let next = if is_text { &mut settings.text_size } else { &mut settings.picture_size };
+                let size = lie.as_mut().map_or(next, |lie| &mut lie.size);
+                let mut centimetres = *size * 100.0;
+                let range = SIZES.start() * 100.0..=SIZES.end() * 100.0;
+                let field = egui::DragValue::new(&mut centimetres).range(range).max_decimals(1).suffix(" cm");
+                if ui.add(field.speed(0.2)).on_hover_text(hint).changed() {
+                    (*size, is_changed) = (centimetres / 100.0, true);
+                }
+            }
+        }
+        if let Some(lie) = &mut lie {
+            is_changed |= turn_field(ui, &mut lie.turn);
+            is_changed |= flip_buttons(ui, &mut lie.flips);
+        }
+        if lie.is_none_or(|lie| lie.slot.is_none()) {
+            let both_sides = lie.as_mut().map_or(&mut settings.both_sides, |lie| &mut lie.both_sides);
+            let button = ui.toggle_value(both_sides, "Both sides");
+            is_changed |= button.on_hover_text("On the left and the right of the model, readable on both").changed();
+        }
+        ui.separator();
+        if self.tool.kind != Kind::Transform && (object.is_some() || settings.another) {
+            let hint = "The next click puts another one on the model, on a layer of its own";
+            ui.toggle_value(&mut settings.another, "Another").on_hover_text(hint);
+        }
+        let mut turn_into_paint = false;
+        if object.is_some() {
+            let hint = "Makes it ordinary paint: it can be painted on then, but no longer changed as a text or picture";
+            turn_into_paint = ui.button("To paint").on_hover_text(hint).clicked();
+        } else {
+            ui.weak("Click where it should go");
+        }
+
+        if let Some((content, lie)) = content.zip(lie).filter(|_| is_changed) {
+            self.change_object(ui.ctx(), |object| (object.content, object.lie) = (content, lie));
+        }
+        if turn_into_paint {
+            self.step(Document::turn_into_paint);
+        }
+    }
+
+    fn change_object(&mut self, ctx: &egui::Context, change: impl FnOnce(&mut Placed)) {
+        let Some(open) = self.open.as_deref_mut() else { return };
+        let result = open.canvas.change_object(&open.vehicle, self.display, self.tool, change);
+        *self.error = result.err().map(|error| format!("{error:#}"));
+        *self.unfinished = Some(ctx.input(|input| input.time));
+    }
+
+    /// Instead of the options of a text or picture that was placed while other parts of the model were shown.
+    fn other_view_options(&mut self, ui: &mut egui::Ui, object: Option<&Placed>) {
+        let model = object.and_then(|object| object.view["model"].as_str());
+        let is_elsewhere = model.is_some_and(|model| model != self.display.model);
+        if is_elsewhere {
+            ui.weak("This was placed on another variant of the model.");
+        } else {
+            ui.weak("Other parts of the model are shown than when this was placed.");
+        }
+        let hint = "Opens, closes, shows and hides parts and slots as they were then, on the variant that was open";
+        if ui.button("Show them as they were").on_hover_text(hint).clicked()
+            && let Some(object) = object
+        {
+            match model.filter(|_| is_elsewhere) {
+                Some(model) => *self.wish = Some(Wish::ShowModel(model.to_owned(), object.view.clone())),
+                None => *self.error = self.display.show_again(&object.view).err().map(|error| format!("{error:#}")),
+            }
+        }
+        let hint = "Lays it on what is shown now. What it had on parts that are hidden or elsewhere now is gone";
+        if ui.button("Use what is shown now").on_hover_text(hint).clicked()
+            && let Some(open) = self.open.as_deref_mut()
+        {
+            let result = open.canvas.use_view(&open.vehicle, self.display, self.tool);
+            *self.error = result.err().map(|error| format!("{error:#}"));
+            self.step(Document::commit);
+        }
+    }
+}
+
+/// The words, the font and the colour. Returns whether something was changed.
+fn text_fields(
+    ui: &mut egui::Ui,
+    text: &mut Text,
+    fonts: &mut Fonts,
+    palettes: &mut Palettes,
+    recent: &[Colour],
+) -> bool {
+    let rows = (text.text.matches('\n').count() + 1).min(4);
+    let field = egui::TextEdit::multiline(&mut text.text).desired_rows(rows).desired_width(140.0).hint_text("Text");
+    let mut is_changed = ui.add(field).on_hover_text("What it says. Enter starts another line").changed();
+    let search = ui.scope_id().with("font search");
+    let combo = egui::ComboBox::from_id_salt("font").width(110.0).height(400.0).selected_text(&text.font).truncate();
+    let combo = combo.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    combo.show_ui(ui, |ui| {
+        let mut wanted: String = ui.data(|data| data.get_temp(search)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut wanted).hint_text("Search"));
+        let words = wanted.to_lowercase();
+        for family in fonts.families().iter().filter(|family| family.to_lowercase().contains(&words)) {
+            if ui.selectable_label(*family == text.font, family).clicked() {
+                (text.font, is_changed) = (family.clone(), true);
+                ui.close();
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(search, wanted));
+    });
+    let styles = fonts.styles(&text.font);
+    for (has, value, label, hint) in
+        [(styles.bold, &mut text.bold, "B", "Bold"), (styles.italic, &mut text.italic, "I", "Italic")]
+    {
+        let button = ui.add_enabled(has, egui::Button::selectable(*value && has, label));
+        if button.on_hover_text(hint).on_disabled_hover_text("This font has no such letters").clicked() {
+            (*value, is_changed) = (!*value, true);
+        }
+    }
+    is_changed | palettes.button(ui, recent, &mut text.colour)
+}
+
+/// `None` when the user changed their mind.
+fn choose_picture() -> Result<Option<Picture>> {
+    rfd::FileDialog::new().add_filter("PNG", &["png"]).pick_file().map(|path| read_picture(&path)).transpose()
+}
+
+fn turn_field(ui: &mut egui::Ui, turn: &mut f32) -> bool {
+    ui.label("Turn");
+    let mut degrees = turn.to_degrees();
+    let field = egui::DragValue::new(&mut degrees).range(-180.0..=180.0).max_decimals(1).suffix("°");
+    let hint = "Clockwise. The round handle turns it too, with Shift in steps of 15°";
+    let is_changed = ui.add(field).on_hover_text(hint).changed();
+    if is_changed {
+        *turn = degrees.to_radians();
+    }
+    is_changed
+}
+
+fn flip_buttons(ui: &mut egui::Ui, flips: &mut [bool; 2]) -> bool {
+    let mut is_changed = false;
+    for (side, label, hint) in [(0, "Flip across", "Left and right"), (1, "Flip down", "Top and bottom")] {
+        if ui.button(label).on_hover_text(hint).clicked() {
+            flips[side] = !flips[side];
+            is_changed = true;
+        }
+    }
+    is_changed
+}
+
+/// The picture in a PNG file.
+pub fn read_picture(path: &Path) -> Result<Picture> {
+    let file = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    read_png(&file).with_context(|| format!("could not use {}", path.display()))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Ok(Picture { name, file: Arc::new(file) })
+}

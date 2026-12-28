@@ -8,20 +8,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use a3_formats::odol::{Animation, Effect};
 use glam::{Affine3A, Quat, Vec3};
-
-use serde::{Deserialize, Serialize};
+use paint_ui::mesh::Mesh as Shape;
 
 use crate::catalogue::hides;
-use crate::mesh::Mesh;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PartState {
-    Closed,
-    Open,
-    /// Neither seen nor painted, nor in the way.
-    Hidden,
-}
+use crate::mesh::{Mesh, PartState, PartUse};
 
 #[derive(Debug, Clone)]
 pub struct MovingPart {
@@ -47,14 +37,6 @@ pub enum PartKind {
     Side,
 }
 
-/// What a moving part does to a triangle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PartUse {
-    pub part: usize,
-    /// Whether the game hides the triangle while the part is closed, and while it is open.
-    pub hidden: [bool; 2],
-}
-
 /// How a model's bones move with its parts.
 #[derive(Default)]
 pub struct Rig {
@@ -64,6 +46,9 @@ pub struct Rig {
     moves: Vec<Vec<BoneMove>>,
     /// Per bone, with those of the bones it hangs off.
     uses: Vec<Vec<PartUse>>,
+    /// Places of the vertices as in the file, with all that moves at rest, and their bones; empty when nothing moves.
+    rest: Vec<Vec3>,
+    bones: Vec<Option<usize>>,
 }
 
 struct BoneMove {
@@ -210,7 +195,7 @@ impl Rig {
             out.sort_by_key(|used| used.part);
             out
         });
-        Self { uses: uses.collect(), parts, parents, moves }
+        Self { uses: uses.collect(), parts, parents, moves, rest: Vec::new(), bones: Vec::new() }
     }
 
     /// The parts that a bone belongs to: a hatch in a ramp belongs to both.
@@ -227,8 +212,25 @@ impl Rig {
         self.parts.iter().map(|part| part.start).collect()
     }
 
+    /// Takes note of a mesh at rest. `bones`: per vertex.
+    pub fn hang(&mut self, mesh: &Shape, bones: Vec<Option<usize>>) {
+        (self.rest, self.bones) = (mesh.positions.clone(), bones);
+    }
+
+    /// Moves the moving parts of the mesh.
+    pub fn pose(&self, mesh: &mut Shape, states: &[PartState]) {
+        let places = self.places(states);
+        for (vertex, bone) in self.bones.iter().enumerate() {
+            if let Some(bone) = bone {
+                mesh.positions[vertex] = places[*bone].transform_point3(self.rest[vertex]);
+            }
+        }
+        mesh.normals = mesh.smooth_normals();
+        (mesh.min, mesh.max) = mesh.bounds();
+    }
+
     /// Where each bone goes.
-    pub fn pose(&self, states: &[PartState]) -> Vec<Affine3A> {
+    fn places(&self, states: &[PartState]) -> Vec<Affine3A> {
         let own = |bone: usize| {
             let moves = self.moves[bone].iter().map(|step| step.to[usize::from(states[step.part] == PartState::Open)]);
             moves.fold(Affine3A::IDENTITY, |before, step| step * before)
@@ -400,9 +402,9 @@ mod tests {
     #[test]
     fn a_door_swings_outwards_and_takes_its_handle_along() {
         let rig = rig();
-        let closed = rig.pose(&[PartState::Closed; 2]);
+        let closed = rig.places(&[PartState::Closed; 2]);
         assert!(closed.iter().all(|bone| bone.abs_diff_eq(Affine3A::IDENTITY, 1e-6)));
-        let open = rig.pose(&[PartState::Open, PartState::Closed]);
+        let open = rig.places(&[PartState::Open, PartState::Closed]);
         // the file has +x on the left, the mesh on the right: this is the left side
         let end = open[1].transform_point3(Vec3::new(-1.0, 0.0, 1.0));
         assert!(end.abs_diff_eq(Vec3::new(-2.0, 0.0, 0.0), 1e-5), "{end}");

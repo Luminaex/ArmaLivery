@@ -105,16 +105,14 @@ version = "0.1.0"
 dependencies = [
  "a3-formats",
  "anyhow",
- "bytemuck",
- "cosmic-text",
  "eframe",
  "egui-phosphor",
  "egui_dock",
  "gif",
  "glam",
  "paint-core",
+ "paint-ui",
  "png",
- "pollster",
  "rayon",
  "rfd",
  "serde",
@@ -2100,6 +2098,25 @@ dependencies = [
  "serde",
  "serde_json",
  "zip",
+]
+
+[[package]]
+name = "paint-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cosmic-text",
+ "eframe",
+ "egui-phosphor",
+ "glam",
+ "paint-core",
+ "png",
+ "pollster",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

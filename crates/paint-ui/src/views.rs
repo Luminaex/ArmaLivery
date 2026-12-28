@@ -11,11 +11,11 @@ use paint_core::mirrored;
 
 use crate::camera::Camera;
 use crate::canvas::{Canvas, Kind, Move, Place, Target, Tool};
+use crate::controls::{Drag, Mouse};
 use crate::gpu::{Filter, Globals, Gpu, Pass, Picture, ViewBinding};
+use crate::model::{Display, Model, Opened, SharedTexels, Worn};
 use crate::selecting::{SelectionMarks, Sight};
-use crate::settings::{Drag, Settings};
 use crate::transforming::Handles;
-use crate::vehicle::{Display, SharedTexels, Vehicle, Worn, uvs_in_square};
 
 /// Of the UV view.
 const BACKGROUND: Color32 = Color32::from_rgb(27, 30, 34);
@@ -43,9 +43,9 @@ pub struct Hover {
     pub uv: Vec2,
 }
 
-/// What a view needs to show and paint a vehicle.
-pub struct Work<'a> {
-    pub vehicle: &'a Arc<Vehicle>,
+/// What a view needs to show and paint a model.
+pub struct Work<'a, V> {
+    pub model: &'a Arc<V>,
     pub canvas: &'a mut Canvas,
     pub tool: &'a mut Tool,
     pub display: &'a Display,
@@ -54,18 +54,20 @@ pub struct Work<'a> {
     /// To be marked, if wanted.
     pub shared: Option<&'a Arc<SharedTexels>>,
     pub selected: Option<&'a Arc<SelectionMarks>>,
-    /// Drawn on the soldier, and in the way of the pointer.
+    /// Drawn on the model, and in the way of the pointer.
     pub worn: Option<&'a Arc<Worn>>,
     /// Why nothing was painted.
     pub error: &'a mut Option<String>,
     /// A menu was open as the frame began, so a click beside it closes it and does nothing else.
     pub menu_open: bool,
-    pub settings: &'a Settings,
+    pub mouse: &'a Mouse,
+    /// Behind the model.
+    pub background: [u8; 3],
 }
 
-impl Work<'_> {
+impl<V: Opened> Work<'_, V> {
     fn paint(&mut self, target: Target, sight: &Sight<'_>, moves: &[Move]) {
-        let result = self.canvas.paint(self.vehicle, self.display, self.tool, target, sight, moves);
+        let result = self.canvas.paint(self.model, self.display, self.tool, target, sight, moves);
         if moves.iter().any(|step| matches!(step, Move::Begin { .. })) {
             *self.error = result.err().map(|error| format!("{error:#}"));
         }
@@ -92,7 +94,7 @@ impl Work<'_> {
     fn prepare(&mut self, ui: &egui::Ui, target: Target, sight: &Sight<'_>) {
         if self.tool.kind == Kind::Transform {
             let is_still = !ui.input(|input| input.pointer.any_down());
-            self.canvas.prepare_transform(self.vehicle, self.display, target, sight, is_still);
+            self.canvas.prepare_transform(self.model, self.display, target, sight, is_still);
         }
     }
 
@@ -120,16 +122,16 @@ pub struct ModelView {
 }
 
 impl ModelView {
-    pub fn new(gpu: &Arc<Gpu>, vehicle: &Vehicle) -> Self {
-        let camera = Camera::framing(vehicle.mesh.min, vehicle.mesh.max);
+    pub fn new(gpu: &Arc<Gpu>, model: &Model) -> Self {
+        let camera = Camera::framing(model.mesh.min, model.mesh.max);
         let binding = Arc::new(gpu.view_binding(Filter::Smooth));
         Self { gpu: gpu.clone(), binding, camera, trail: Trail::default() }
     }
 
     /// Returns what the pointer is on, and the view's response.
-    pub fn show(&mut self, ui: &mut egui::Ui, mut work: Work<'_>) -> (Option<Hover>, Response) {
-        let (vehicle, display, hover, worn) = (work.vehicle, work.display, work.hover, work.worn);
-        let mouse = &work.settings.mouse;
+    pub fn show<V: Opened>(&mut self, ui: &mut egui::Ui, mut work: Work<'_, V>) -> (Option<Hover>, Response) {
+        let (model, display, hover, worn) = (work.model, work.display, work.hover, work.worn);
+        let mouse = work.mouse;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let aspect = rect.width() / rect.height().max(1.0);
         let ray_at = |camera: &Camera, pos: Pos2| {
@@ -149,22 +151,22 @@ impl ModelView {
         let scroll = scroll_over(ui, &response);
         if let Some(pos) = response.hover_pos().filter(|_| scroll != 0.0) {
             let ray = ray_at(&self.camera, pos);
-            let hit = vehicle.pick(ray, display).map(|hit| hit.distance);
+            let hit = model.pick(ray, display).map(|hit| hit.distance);
             self.camera.zoom((-scroll * ZOOM_PER_POINT * mouse.zoom).exp(), ray, hit);
         }
 
         let camera = self.camera;
         let place_at = |pos: Pos2| {
             let ray = ray_at(&camera, pos);
-            let hit = vehicle.pick(ray, display)?;
+            let hit = model.pick(ray, display)?;
             if worn.is_some_and(|worn| worn.covers(ray, hit.distance)) {
                 return None;
             }
             let metres_per_point = (ray_at(&camera, pos + egui::vec2(1.0, 0.0)).direction - ray.direction).length();
-            let uvs = uvs_in_square(&vehicle.mesh, hit.triangle);
+            let uvs = model.mesh.uvs_in_square(hit.triangle);
             Some(Place {
                 at: ray.origin + ray.direction * hit.distance,
-                normal: vehicle.mesh.normal(hit.triangle),
+                normal: model.mesh.normal(hit.triangle),
                 jump: JUMP * metres_per_point * hit.distance,
                 uv: uvs.iter().zip(hit.weights).map(|(&uv, weight)| uv * weight).sum(),
                 triangle: Some(hit.triangle),
@@ -193,7 +195,7 @@ impl ModelView {
         });
         work.paint(Target::Model, &sight, &moves);
 
-        let (drawn, shown, shared, worn) = (vehicle.clone(), display.clone(), work.shared.cloned(), worn.cloned());
+        let (drawn, shown, shared, worn) = (model.clone(), display.clone(), work.shared.cloned(), worn.cloned());
         let selected = work.shown_selection();
         let globals = Globals {
             view_projection,
@@ -202,7 +204,7 @@ impl ModelView {
             light: self.camera.light_direction(),
             lit: if display.lit { 1.0 } else { 0.0 },
         };
-        let [red, green, blue] = work.settings.look.background;
+        let [red, green, blue] = work.background;
         ui.painter_at(rect).rect_filled(rect, 0.0, Color32::from_rgb(red, green, blue));
         paint(ui, rect, &self.gpu, &self.binding, globals, move |pass| {
             if let Some(worn) = &worn {
@@ -214,7 +216,7 @@ impl ModelView {
         let to_screen = |p: Vec3| sight.at(p).map(|at| rect.center() + egui::vec2(at.x, at.y));
         let pointer = sizing.or(pointer_over(&response));
         for &triangle in hover.iter().filter(|_| pointer.is_none()).flat_map(|hover| &hover.triangles) {
-            if let [Some(a), Some(b), Some(c)] = vehicle.mesh.corners(triangle).map(to_screen) {
+            if let [Some(a), Some(b), Some(c)] = model.mesh.corners(triangle).map(to_screen) {
                 highlight(ui, rect, [a, b, c]);
             }
         }
@@ -222,7 +224,7 @@ impl ModelView {
         let has_tip = shows_tip(ui, &response, work.tool) || sizing.is_some();
         let place = self.trail.draw_rope(ui, rect).or(pointer).and_then(place_at);
         if let Some(place) = &place
-            && let Some(radius) = work.tool.radius(vehicle, Target::Model).filter(|_| has_tip)
+            && let Some(radius) = work.tool.radius(model, Target::Model).filter(|_| has_tip)
         {
             let (side, up) = place.normal.any_orthonormal_pair();
             let around = |turn: Vec2| place.at + (side * turn.x + up * turn.y) * radius;
@@ -278,10 +280,10 @@ impl UvView {
     }
 
     /// As [`ModelView::show`], for one slot. Triangles that are switched off in the 3D view are not found.
-    pub fn show(&mut self, ui: &mut egui::Ui, mut work: Work<'_>, slot: usize) -> Option<Hover> {
-        let (vehicle, display, hover) = (work.vehicle, work.display, work.hover);
+    pub fn show<V: Opened>(&mut self, ui: &mut egui::Ui, mut work: Work<'_, V>, slot: usize) -> Option<Hover> {
+        let (model, display, hover) = (work.model, work.display, work.hover);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let layout = &vehicle.slots[slot];
+        let layout = &model.slots[slot];
         let sizing = self.trail.size_brush(ui, &response, &mut work);
         let is_dragged = response.dragged_by(PointerButton::Secondary) || response.dragged_by(PointerButton::Middle);
         if is_dragged && sizing.is_none() {
@@ -289,7 +291,7 @@ impl UvView {
         }
         let scroll = scroll_over(ui, &response);
         if let Some(pos) = response.hover_pos().filter(|_| scroll != 0.0) {
-            let zoom = (self.zoom * (scroll * ZOOM_PER_POINT * work.settings.mouse.zoom).exp()).clamp(0.2, 200.0);
+            let zoom = (self.zoom * (scroll * ZOOM_PER_POINT * work.mouse.zoom).exp()).clamp(0.2, 200.0);
             let from_middle = pos - rect.center();
             self.offset = from_middle - (from_middle - self.offset) * (zoom / self.zoom);
             self.zoom = zoom;
@@ -320,7 +322,7 @@ impl UvView {
 
         let globals =
             Globals { view_projection: projection, eye: Vec3::ZERO, line_offset: 0.0, light: Vec3::ZERO, lit: 0.0 };
-        let (drawn, wireframe, shared) = (vehicle.clone(), self.wireframe, work.shared.cloned());
+        let (drawn, wireframe, shared) = (model.clone(), self.wireframe, work.shared.cloned());
         let selected = work.shown_selection();
         ui.painter_at(rect).rect_filled(rect, 0.0, BACKGROUND);
         paint(ui, rect, &self.gpu, &self.binding, globals, move |pass| {
@@ -336,14 +338,14 @@ impl UvView {
         let to_screen = |uv: Vec2| square.min + egui::vec2(uv.x, uv.y) * square.size();
         let pointer = sizing.or(pointer_over(&response));
         if let Some(hover) = hover.filter(|_| pointer.is_none()) {
-            let in_slot = |&&t: &&usize| vehicle.mesh.group_of(t).slot == Some(slot);
+            let in_slot = |&&t: &&usize| model.mesh.group_of(t).slot == Some(slot);
             let mut found = hover.triangles.iter().filter(in_slot).peekable();
             if found.peek().is_some() {
                 // single triangles can be too small to spot
                 ui.painter_at(rect).add(Shape::circle_stroke(to_screen(hover.uv), 7.0, HIGHLIGHT_LINE));
             }
             for &triangle in found {
-                highlight(ui, rect, uvs_in_square(&vehicle.mesh, triangle).map(to_screen));
+                highlight(ui, rect, model.mesh.uvs_in_square(triangle).map(to_screen));
             }
         }
 
@@ -357,10 +359,10 @@ impl UvView {
         }
         work.draw_marks(ui, rect, Target::Texture(slot), &sight, self.trail.brush.is_some());
         let uv = uv?;
-        if let Some(radius) = work.tool.radius(vehicle, Target::Texture(slot)).filter(|_| has_tip) {
+        if let Some(radius) = work.tool.radius(model, Target::Texture(slot)).filter(|_| has_tip) {
             ring(ui, rect, Some(circle().map(|turn| to_screen(uv + turn * radius / texels)).collect()), RING);
         }
-        let triangles = vehicle.shown_at(slot, uv, display);
+        let triangles = model.shown_at(slot, uv, display);
         (!triangles.is_empty()).then_some(Hover { triangles, uv })
     }
 }
@@ -424,7 +426,7 @@ impl Stylus {
 impl Trail {
     /// Alt and a drag with the right button change the brush's size: larger to the right. Returns where the brush is
     /// shown meanwhile. The drag is only this if Alt was held as it began.
-    fn size_brush(&mut self, ui: &egui::Ui, response: &Response, work: &mut Work<'_>) -> Option<Pos2> {
+    fn size_brush<V>(&mut self, ui: &egui::Ui, response: &Response, work: &mut Work<'_, V>) -> Option<Pos2> {
         if response.drag_started_by(PointerButton::Secondary)
             && ui.input(|input| input.modifiers.alt)
             && work.tool.is_brush()
