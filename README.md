@@ -35,7 +35,8 @@ with them. Everybody who is to see the vehicle on a server needs the mod.
 
 ## Build it
 
-ArmaLivery's folder has to lie beside this one, under the name `ArmaPaint`. Then `cargo build --release`.
+This branch builds against ArmaLivery's shared code. Put ArmaLivery's `own-model-and-shared-ui` branch (`master` once that is merged)
+beside this folder, under the name `ArmaPaint`. Then `cargo build --release`.
 
 `cargo test` needs no game. `cargo test --release -- --ignored --test-threads=2` reads the installed game, and
 `packs_a_mod_for_trying` among those runs Workbench for some seconds, without a window.
