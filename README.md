@@ -23,6 +23,8 @@ textures for it. Please only do this with models that you made or have permissio
 
 The [guide](https://github.com/Luminaex/ArmaLivery/wiki) explains all of it, including [what it cannot do](https://github.com/Luminaex/ArmaLivery/wiki/Limits-and-questions).
 
+For Arma Reforger there is a sibling program, [ArmaLivery Reforger](https://github.com/Luminaex/ArmaLivery/wiki/Reforger).
+
 ---
 
 ### 🚀 Get started
