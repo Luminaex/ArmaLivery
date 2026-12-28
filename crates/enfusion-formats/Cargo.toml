@@ -1,0 +1,20 @@
+[package]
+name = "enfusion-formats"
+description = "Arma Reforger's files: archives, textures, models, materials and prefabs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bcdec_rs.workspace = true
+flate2.workspace = true
+glam.workspace = true
+intel_tex_2.workspace = true
+lz4_flex.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+png.workspace = true

@@ -1,0 +1,53 @@
+ArmaLivery Reforger
+Copyright (c) 2026 The ArmaLivery authors
+Licensed under MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+The readers for archives, textures, models and prefabs in crates/enfusion-formats are adapted from 3DHeat Reforger
+(github.com/Holdi601/3DHeat-Ext-Reforger), and the archive reader was checked against enfusion_tools
+(github.com/landaire/enfusion_tools). How layered materials are flattened in crates/armalivery-reforger/src/material.rs
+started from 3DHeat Reforger as well. Both are MIT licensed; their licences are below.
+
+The painting, its views and tools are the crates paint-core and paint-ui of ArmaLivery (github.com/Luminaex/ArmaLivery), and
+the search for the Steam folder is taken from it, under this project's licences. ArmaLivery's NOTICE applies to them.
+
+Textures are compressed with intel_tex_2 (github.com/Traverse-Research/intel-tex-rs-2, MIT OR Apache-2.0), which contains
+Intel's ISPC Texture Compressor (github.com/GameTechDev/ISPCTextureCompressor, MIT, Copyright (c) Intel Corporation).
+
+Arma Reforger is a trademark of Bohemia Interactive. This program is not made or endorsed by Bohemia Interactive. It
+contains no game files; it reads them from the user's own installation.
+
+--- 3DHeat Reforger ---
+
+MIT License
+
+Copyright (c) 2026 Holdi601
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- enfusion_tools ---
+
+The MIT License (MIT)
+
+Copyright (c) 2025 Lander Brandt
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

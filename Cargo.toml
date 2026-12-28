@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/enfusion-formats", "crates/armalivery-reforger"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+enfusion-formats = { path = "crates/enfusion-formats" }
+# the painting is ArmaLivery's: its folder has to lie beside this one
+paint-core = { path = "../ArmaPaint/crates/paint-core" }
+paint-ui = { path = "../ArmaPaint/crates/paint-ui" }
+anyhow = "1"
+bcdec_rs = "0.2"
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "wgpu"] }
+egui-phosphor = "0.15"
+egui_dock = "=0.23.0"
+flate2 = "1"
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+intel_tex_2 = "0.5"
+png = "0.18"
+rayon = "1.12"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+winreg = "0.56"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Dependencies are optimised in debug builds too: decoding textures is unusably slow otherwise.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
