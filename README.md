@@ -18,10 +18,10 @@ straight onto the model. A stroke runs over every panel and texture under the br
 There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. **Send to game** shows the
 result in the running game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 
-Mod makers can also [open their own model](docs/wiki/Getting-started.md#open-your-own-model), a `.p3d` from their disk, and paint
+Mod makers can also [open their own model](https://github.com/Luminaex/ArmaLivery/wiki/Getting-started#open-your-own-model), a `.p3d` from their disk, and paint
 textures for it. Please only do this with models that you made or have permission to use.
 
-The [guide](docs/wiki/Home.md) explains all of it, including [what it cannot do](docs/wiki/Limits-and-questions.md).
+The [guide](https://github.com/Luminaex/ArmaLivery/wiki) explains all of it, including [what it cannot do](https://github.com/Luminaex/ArmaLivery/wiki/Limits-and-questions).
 
 ---
 
@@ -32,10 +32,10 @@ You need 64-bit Windows and Arma 3 from Steam. No mods and no Arma 3 Tools.
 Download the zip from [Releases](https://github.com/Luminaex/ArmaLivery/releases), unpack it and start `armalivery.exe`.
 Windows may say that it protected your PC, because the program is not signed: choose **More info**, then **Run anyway**.
 It asks GitHub at every start whether a newer version is out, and can install that for you;
-[Settings](docs/wiki/Settings.md#updates) turns this off. Nothing else is sent.
-If you would rather not download it, [build it yourself](docs/wiki/Building.md).
+[Settings](https://github.com/Luminaex/ArmaLivery/wiki/Settings#updates) turns this off. Nothing else is sent.
+If you would rather not download it, [build it yourself](https://github.com/Luminaex/ArmaLivery/wiki/Building).
 
-Press **New**, pick something and paint. [Getting started](docs/wiki/Getting-started.md) has the rest.
+Press **New**, pick something and paint. [Getting started](https://github.com/Luminaex/ArmaLivery/wiki/Getting-started) has the rest.
 
 ---
 

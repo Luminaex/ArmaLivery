@@ -10,7 +10,7 @@ exceptions are the pictures of the program in `docs/media` and the helicopter in
 
 ## Code
 
-You need Windows, [Rust](https://rustup.rs) (stable) and the Visual Studio C++ build tools. The [wiki](docs/wiki/Building.md)
+You need Windows, [Rust](https://rustup.rs) (stable) and the Visual Studio C++ build tools. The [wiki](https://github.com/Luminaex/ArmaLivery/wiki/Building)
 says how to run the program and the tests. For anything large, open an issue first.
 
 Before a pull request:
