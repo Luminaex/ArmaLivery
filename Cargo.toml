@@ -11,9 +11,9 @@ publish = false
 
 [workspace.dependencies]
 enfusion-formats = { path = "crates/enfusion-formats" }
-# the painting is ArmaLivery's: its folder has to lie beside this one
-paint-core = { path = "../ArmaPaint/crates/paint-core" }
-paint-ui = { path = "../ArmaPaint/crates/paint-ui" }
+# the painting is ArmaLivery's; both have to name the same commit
+paint-core = { git = "https://github.com/Luminaex/ArmaLivery", rev = "9c58f57e6aa3b74029258a8a4b3880fbb03f9b82" }
+paint-ui = { git = "https://github.com/Luminaex/ArmaLivery", rev = "9c58f57e6aa3b74029258a8a4b3880fbb03f9b82" }
 anyhow = "1"
 bcdec_rs = "0.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "wgpu"] }

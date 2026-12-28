@@ -1,0 +1,18 @@
+ArmaLivery Reforger contains the work of others. This lists the crates it is built from with their licences, then the fonts,
+then the Rust standard library. NOTICE has the rest.
+
+{{#each overview}}
+{{{name}}}: {{count}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+
+{{/each}}

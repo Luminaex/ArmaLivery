@@ -1,47 +1,55 @@
-# ArmaLivery Reforger
+<div align="center">
 
-Paint the vehicles of Arma Reforger in 3D, and get a mod that puts the painted vehicle into the game beside the original.
+<img src="assets/logo/wide.png" alt="ArmaLivery" width="560">
 
-ArmaLivery Reforger is a Windows program that opens the vehicles in your own copy of the game. You paint on the model or on
-its flat texture, with layers, brushes, texts and pictures. It is a sibling of
-[ArmaLivery](https://github.com/Luminaex/ArmaLivery) for Arma 3, and is not finished.
+Paint Arma Reforger vehicles in 3D.
 
-## What you need
+<img src="docs/media/turntable.gif" alt="A painted van turning round" width="640">
 
-- 64-bit Windows and Arma Reforger from Steam.
-- Arma Reforger Tools, free on Steam, to try a mod in the game and to publish it. Painting and exporting work without.
+</div>
 
-## Try it in the game
+---
 
-**Try in game** packs the painted vehicle as it is now and starts Arma Reforger with it. Close Workbench and the game before.
-Then play **Game Master - Everon** or **Arland** from the scenarios, open the **Entity Browser** and search for the mod's name.
+### 🎨 What it does
 
-The game started this way has settings and saves of its own, in `%LOCALAPPDATA%\ArmaLiveryReforger\game`, and none of your mods
-from the Workshop. Your project and your exports stay as they are.
+ArmaLivery Reforger is a Windows program that opens the vehicles in your own copy of Arma Reforger, and lets you paint straight
+onto the model. A stroke runs over every panel and texture under the brush, with the flat texture beside it.
 
-## Publish it
+There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. **Export** writes a mod that puts
+the painted vehicle into the game beside the original, and **Try in game** starts the game with it.
 
-**File > Publish...** leads through it.
+It is the sibling of [ArmaLivery](https://github.com/Luminaex/ArmaLivery) for Arma 3, and an early version: it paints the
+vehicles of the game itself, not those of mods, and no uniforms.
 
-1. The first time, you publish the mod yourself: **Open in Workbench** opens it there, and the window lists the steps. Come back
-   afterwards and press **It is published**.
-2. From then on, write what changed and press **Publish update**. Workbench uploads the new version without a window, with the
-   account that you use there. This program never asks for your login.
+---
 
-The project's file keeps which version is on the Workshop.
+### 🚀 Get started
 
-**Your mod has to be free.** The licence of Arma Reforger Tools allows non-commercial use only, for the tools and for what is made
-with them. Everybody who is to see the vehicle on a server needs the mod.
+You need 64-bit Windows and Arma Reforger from Steam. To try a mod in the game or publish it you also need Arma Reforger Tools,
+free on Steam; painting and exporting work without.
 
-## Build it
+Download the `ArmaLiveryReforger` zip from [Releases](https://github.com/Luminaex/ArmaLivery/releases?q=Reforger), unpack it and
+start `armalivery-reforger.exe`. Windows may say that it protected your PC, because the program is not signed: choose
+**More info**, then **Run anyway**. It does not look for newer versions, so come back here for them.
+If you would rather not download it, [build it yourself](docs/Building.md).
 
-This branch builds against ArmaLivery's shared code. Put ArmaLivery's `own-model-and-shared-ui` branch (`master` once that is merged)
-beside this folder, under the name `ArmaPaint`. Then `cargo build --release`.
+Choose a vehicle and paint. [Into the game](docs/Into-the-game.md) says how to try it, export it and put it on the Workshop.
 
-`cargo test` needs no game. `cargo test --release -- --ignored --test-threads=2` reads the installed game, and
-`packs_a_mod_for_trying` among those runs Workbench for some seconds, without a window.
+---
 
-## Small print
+### 📸 See it work
 
-The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you prefer; [NOTICE](NOTICE) has the credits. This is a fan
-project, not made or endorsed by Bohemia Interactive. It contains no game files and never changes yours.
+<img src="docs/media/painting.png" alt="A van in the 3D view and its texture in the UV view" width="49%"> <img src="docs/media/texture.png" alt="The flat texture of a helicopter" width="49%">
+<img src="docs/media/helicopter.png" alt="A helicopter with a text and a stripe" width="49%">
+
+---
+
+### 📌 Small print
+
+- The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you prefer. [NOTICE](NOTICE) has the credits.
+- **Mods made with Arma Reforger Tools must be non-commercial.** That is the licence of the tools, which this program uses to pack
+  and publish.
+- The helicopter in the logo is the UH-80 Ghost Hawk icon from Arma 3. It belongs to Bohemia Interactive and is not covered by
+  this project's licences. The same goes for the models and textures seen in the pictures; the liveries are made up.
+- ArmaLivery Reforger is a fan project, not made, endorsed or supported by Bohemia Interactive. It contains no other game files
+  and never changes yours.

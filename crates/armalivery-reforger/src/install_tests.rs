@@ -1,5 +1,5 @@
 //! Tests that read the installed game. Run by hand:
-//! `cargo test --release -- --ignored --nocapture --test-threads=2`
+//! `cargo test --release -- --ignored --nocapture --test-threads=4`
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -8,13 +8,17 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use eframe::wgpu;
-use paint_core::{Document, Pixel};
+use paint_core::{BuiltIn, Document, Pixel, Text};
+use paint_ui::brushes::{BrushSettings, TipName};
+use paint_ui::camera::View;
 use paint_ui::canvas::{Canvas, Kind};
+use paint_ui::gpu::{Filter, Globals};
 use paint_ui::mesh::PartState;
+use paint_ui::model::Display;
 use paint_ui::open::Open;
 use paint_ui::testing::OffScreen;
 
-use crate::app::{App, Workspace};
+use crate::app::{App, BACKGROUND, Workspace};
 use crate::catalogue::{Catalogue, Entry, is_vehicle, short};
 use crate::export::{self, Exported};
 use crate::identity::{Identity, Version};
@@ -26,6 +30,8 @@ use crate::tasks::{self, Dialog, Next};
 use crate::vehicle::{INSIDE, OUTSIDE, Vehicle, is_inside};
 
 const UAZ: &str = "Prefabs/Vehicles/Wheeled/UAZ469/UAZ469_covered_CIV_blue.et";
+const VAN: &str = "Prefabs/Vehicles/Wheeled/S1203/S1203_cargo_white.et";
+const HELICOPTER: &str = "Prefabs/Vehicles/Helicopters/UH1H/UH1H_civ_livery_v1.et";
 const SIZE: [u32; 2] = [1600, 900];
 /// The button in the bar with the list of vehicles.
 const LIST: Pos2 = pos2(200.0, 13.0);
@@ -403,6 +409,65 @@ fn draws_a_vehicle() {
     window.save_picture("list");
 }
 
+/// Pictures for `docs/media`, drawn off screen with made-up liveries. They go to `%TEMP%\ArmaLiveryReforgerScratch\media`: look at
+/// each before it is copied. The numbered pictures are the frames of a GIF, for a program such as ffmpeg.
+#[test]
+#[ignore = "reads the installed game"]
+fn draws_the_pictures_for_the_readme() {
+    const PICTURE: [u32; 2] = [1440, 810];
+    let folder = std::env::temp_dir().join("ArmaLiveryReforgerScratch").join("media");
+    if folder.exists() {
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    fs::create_dir_all(folder.join("turntable")).unwrap();
+    let mut window = Window::start(Some(VAN), folder.clone(), PICTURE);
+    window.wait_for(|workspace| workspace.open.is_some());
+    let ctx = window.ctx.clone();
+    let line = |y: f32, wave: f32| -> Vec<Pos2> {
+        let share = |i| i as f32 / 59.0;
+        (0..60).map(|i| pos2(90.0 + 790.0 * share(i), y + wave * (share(i) * 6.0).sin())).collect()
+    };
+    let (white, navy, orange) = ([240, 240, 235], [20, 45, 90], [235, 120, 20]);
+
+    window.look_from(View::Right, 1.4);
+    window.brush("White", white, 2.4, TipName::Round);
+    for y in [330.0, 400.0, 470.0, 540.0] {
+        window.drag_along(&line(y, 0.0));
+    }
+    window.brush("Navy wave", navy, 0.35, TipName::Round);
+    window.drag_along(&line(490.0, 18.0));
+    window.brush("Chalk line", orange, 0.08, TipName::BuiltIn(BuiltIn::Chalk));
+    window.drag_along(&line(455.0, 18.0));
+    window.write("HARBOUR BAKERY", navy, 0.17, pos2(500.0, 552.0));
+    window.look_from(View::FrontCorner, 1.25);
+    window.key(Key::B, Modifiers::NONE);
+    window.frame(vec![Event::PointerGone]);
+    window.save_picture("painting");
+    window.film_a_turn(&folder.join("turntable"));
+
+    window.workspace().open = None;
+    window.workspace().request(&ctx, Next::OpenVehicle(HELICOPTER.into()));
+    window.wait();
+    window.look_from(View::Right, 2.4);
+    window.brush("White", white, 2.5, TipName::Round);
+    for y in [400.0, 460.0, 520.0] {
+        window.drag_along(&line(y, 0.0));
+    }
+    window.brush("Navy", navy, 1.0, TipName::Round);
+    window.drag_along(&line(560.0, 0.0));
+    window.write("SKYLINE AIR", white, 0.25, pos2(440.0, 536.0));
+    window.key(Key::B, Modifiers::NONE);
+    window.frame(vec![Event::PointerGone]);
+    window.save_picture("helicopter");
+    window.look_from(View::FrontCorner, 1.8);
+    // the edges of the flat texture, to make it larger
+    window.drag(pos2(920.0, 300.0), pos2(420.0, 300.0));
+    window.drag(pos2(900.0, 504.0), pos2(900.0, 700.0));
+    window.click_label("Wireframe");
+    window.click_label("Fit");
+    window.save_picture("texture");
+}
+
 /// Searches the list and opens a vehicle by its row.
 #[test]
 #[ignore = "reads the installed game"]
@@ -518,6 +583,85 @@ impl Window {
         }
         self.frame(vec![button(to, false)]);
         self.frame(vec![]);
+    }
+
+    fn drag_along(&mut self, path: &[Pos2]) {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(path[0])]);
+        self.frame(vec![button(path[0], true)]);
+        path.iter().for_each(|pos| self.frame(vec![Event::PointerMoved(*pos)]));
+        self.frame(vec![button(path[path.len() - 1], false)]);
+        self.frame(vec![]);
+    }
+
+    /// From this side, and closer the larger `zoom` is.
+    fn look_from(&mut self, view: View, zoom: f32) {
+        let open = self.workspace().open.as_mut().unwrap();
+        let (min, max) = (open.vehicle.mesh.min, open.vehicle.mesh.max);
+        open.model_view.camera.look_from(view);
+        let (middle, half) = ((min + max) / 2.0, (max - min) / 2.0 / zoom);
+        open.model_view.camera.frame(middle - half, middle + half);
+        self.frame(vec![]);
+    }
+
+    /// Takes up a brush that paints both sides, on a new layer.
+    fn brush(&mut self, layer: &str, colour: [u8; 3], size: f32, tip: TipName) {
+        self.key(Key::B, Modifiers::NONE);
+        let workspace = self.workspace();
+        let settings = BrushSettings { tip, size, ..BrushSettings::default() };
+        workspace.brushes.take(&mut workspace.tool, settings).unwrap();
+        (workspace.tool.colour, workspace.tool.mirror) = (colour, true);
+        workspace.editor().step(|document| {
+            document.add_layer();
+            document.change_layer(document.active(), |changed| changed.name = layer.into());
+            document.commit();
+        });
+    }
+
+    /// Puts a text on both sides.
+    fn write(&mut self, text: &str, colour: [u8; 3], size: f32, at: Pos2) {
+        self.key(Key::X, Modifiers::NONE);
+        let placing = &mut self.workspace().tool.placing;
+        placing.text = Text { text: text.into(), font: "Arial".into(), bold: true, italic: true, colour };
+        (placing.text_size, placing.both_sides) = (size, true);
+        self.click(at);
+        assert_eq!(self.workspace().error, None);
+    }
+
+    /// Saves pictures of the vehicle alone as it turns round once.
+    fn film_a_turn(&mut self, folder: &Path) {
+        const PICTURE: [u32; 2] = [800, 500];
+        const FRAMES: usize = 90;
+        let workspace = self.workspace();
+        let (gpu, display) = (&workspace.gpu, &Display { grid: false, ..workspace.display.clone() });
+        let open = workspace.open.as_ref().unwrap();
+        let aspect = PICTURE[0] as f32 / PICTURE[1] as f32;
+        let first = open.model_view.camera.fitted_to_turn(&open.vehicle.shown_points(display), aspect, FRAMES);
+        let (screen, view) = (gpu.off_screen(PICTURE).unwrap(), gpu.view_binding(Filter::Smooth));
+        for frame in 0..FRAMES {
+            let camera = first.turned(frame as f32 / FRAMES as f32);
+            let globals = Globals {
+                view_projection: camera.view_projection(aspect),
+                eye: camera.eye(),
+                line_offset: 0.0,
+                light: camera.light_direction(),
+                lit: 1.0,
+            };
+            let picture = gpu
+                .draw_off_screen(&screen, &view, &globals, BACKGROUND, |pass| {
+                    open.vehicle.draw(pass, display, None, None)
+                })
+                .unwrap();
+            let file = fs::File::create(folder.join(format!("{frame:03}.png"))).unwrap();
+            let mut encoder = png::Encoder::new(file, PICTURE[0], PICTURE[1]);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header().unwrap().write_image_data(picture.as_flattened()).unwrap();
+        }
     }
 
     fn frame(&mut self, events: Vec<Event>) {

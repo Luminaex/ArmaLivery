@@ -42,7 +42,7 @@ const LONGEST_NAME: usize = 32;
 /// Between two autosaves, at least.
 const AUTOSAVE: Duration = Duration::from_secs(20);
 /// Behind the model.
-const BACKGROUND: [u8; 3] = [27, 30, 34];
+pub const BACKGROUND: [u8; 3] = [27, 30, 34];
 
 pub struct App {
     gpu: Arc<Gpu>,
