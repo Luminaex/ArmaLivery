@@ -8,9 +8,9 @@ use eframe::egui::color_picker::{Alpha, color_picker_color32};
 use eframe::egui::{self, Button, Color32, Id, Popup, PopupCloseBehavior, Sense, StrokeKind};
 use serde::{Deserialize, Serialize};
 
-use crate::app::delete_button;
 use crate::community::{self, Share, free_slug, is_in};
-use crate::local_data;
+use crate::local_files;
+use crate::widgets::delete_button;
 
 const MOST_COLOURS: usize = 64;
 /// Letters of a name.
@@ -94,7 +94,7 @@ impl Palettes {
         let built_in = |(stem, text): &community::File| Palette::read(text).with_context(|| format!("palette {stem}"));
         let community = community::PALETTES.iter().filter_map(|file| keep(built_in(file))).collect();
         let mut own = Vec::new();
-        match local_data::files(&folder, "json") {
+        match local_files::files(&folder, "json") {
             Ok(files) => own.extend(files.into_iter().filter_map(|file| Some((file.clone(), keep(read(&file))?)))),
             Err(error) => problems.push(error),
         }
@@ -195,7 +195,7 @@ impl Palettes {
         let palette = Palette { name: name.into(), colours: vec![Colour(colour)] };
         let stem = free_slug(name, |stem| self.folder.join(format!("{stem}.json")).exists());
         let file = self.folder.join(format!("{stem}.json"));
-        local_data::write(&file, &palette.text()?)?;
+        local_files::write(&file, &palette.text()?)?;
         self.own.push((file, palette));
         self.own.sort_by(|(a, _), (b, _)| a.cmp(b)); // as they are read the next time
         Ok(())
@@ -206,7 +206,7 @@ impl Palettes {
         let (file, palette) = &mut self.own[number];
         let mut changed = palette.clone();
         change(&mut changed);
-        local_data::write(file, &changed.text()?)?;
+        local_files::write(file, &changed.text()?)?;
         *palette = changed;
         Ok(())
     }

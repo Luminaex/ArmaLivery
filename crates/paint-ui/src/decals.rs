@@ -8,11 +8,11 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Button, ColorImage, Popup, PopupCloseBehavior, TextureHandle, TextureOptions, Vec2};
 use paint_core::Picture;
 
-use crate::app::delete_button;
 use crate::community::{self, Share, free_slug, is_in, label, picture_to_share};
 use crate::lettering::read_png;
-use crate::local_data;
+use crate::local_files;
 use crate::palettes::SHARE_HINT;
+use crate::widgets::delete_button;
 
 /// Longer side of the pictures in the menu, in points and pixels.
 const SIDE: u32 = 64;
@@ -147,7 +147,7 @@ impl Loaded {
         let community =
             community::DECALS.iter().map(|(stem, file)| Decal::new(ctx, format!("{stem}.png"), file.to_vec()));
         let community = community.filter_map(|decal| decal.map_err(|error| problems.push(error)).ok()).collect();
-        let files = local_data::files(folder, "png").unwrap_or_else(|error| {
+        let files = local_files::files(folder, "png").unwrap_or_else(|error| {
             problems.push(error);
             Vec::new()
         });
@@ -164,7 +164,7 @@ fn keep_picture(ctx: &egui::Context, folder: &Path, picture: &Picture) -> Result
     let name = |stem: &str| format!("{stem}.png");
     let stem = free_slug(stem(&picture.name), |stem| folder.join(name(stem)).exists());
     let decal = Decal::new(ctx, name(&stem), picture.file.to_vec())?;
-    local_data::write(&folder.join(name(&stem)), &picture.file)?;
+    local_files::write(&folder.join(name(&stem)), &picture.file)?;
     Ok(decal)
 }
 

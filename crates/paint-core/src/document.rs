@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::blend::{Blend, composite, over};
-use crate::cutout::Cutout;
+use crate::cutout::{Cutout, faded, has_paint};
 use crate::effects::{Effects, Under};
 use crate::placed::{Placed, Rendered};
 use crate::selection::Selection;
@@ -59,7 +59,7 @@ pub struct Slot {
 pub struct Origin {
     /// The same for all classes that have the texture, and different for all slots of a document.
     pub key: String,
-    /// The first class that was open with it, and its number there.
+    /// The first class that was open with it, and its number there. For a model of the user's own, what lies under the paint.
     pub class: String,
     pub number: usize,
 }
@@ -444,6 +444,11 @@ impl Document {
         self.stack.layers.iter().any(|layer| layer.is_shown() && layer.seen_tiles().any(|(on, _)| on == slot))
     }
 
+    /// Whether any layer has paint on the slot, seen or not.
+    pub fn has_paint(&self, slot: usize) -> bool {
+        self.stack.layers.iter().any(|layer| layer.tiles().any(|(on, ..)| on == slot))
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
         self.pending.is_some() || self.saved_version != Some(self.version)
     }
@@ -645,6 +650,32 @@ impl Document {
         let Layer { slots, .. } = Layer::empty(String::new(), &self.slots);
         self.change_layer(self.active(), |layer| (layer.slots, layer.object) = (slots, None));
         self.commit();
+    }
+
+    /// Takes the selected paint off the active layer, on all slots; half of it where half is selected. Returns whether there
+    /// was any: without a selection there is none.
+    pub fn delete_selected(&mut self) -> bool {
+        self.commit();
+        let Some(selection) = self.selection().cloned() else { return false };
+        let layer = self.stack.layers[self.stack.active].clone();
+        assert!(layer.object.is_none(), "a text or a picture is no paint");
+        let painted: Vec<_> = layer.tiles().collect();
+        let left = painted.into_par_iter().filter_map(|(slot, number, tile)| {
+            let mask = selection.tile((slot, number))?;
+            let rest = |(pixel, &amount): (&Pixel, &u8)| faded(*pixel, 1.0 - f32::from(amount) / 255.0);
+            let rest: Tile = Arc::new(tile.iter().zip(mask).map(rest).collect());
+            (rest != *tile).then_some((slot, number, rest))
+        });
+        let left: Vec<_> = left.collect();
+        let is_any = !left.is_empty();
+        self.change_layer(self.active(), |layer| {
+            for (slot, number, rest) in left {
+                // a tile without paint is no tile, so that the slot can count as unpainted
+                layer.slots[slot].replace(number, has_paint(&rest).then_some(rest));
+            }
+        });
+        self.commit();
+        is_any
     }
 
     /// Shows or hides a layer. What was visible before one was shown alone does not come back then.

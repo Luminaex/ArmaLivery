@@ -4,80 +4,40 @@
 //! only x changes sign and nothing is mirrored on screen. UVs run from the top left of the texture.
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 
 use a3_formats::odol::{self, Lod};
 use anyhow::{Context, Result, bail};
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 use paint_core::Origin;
+use paint_ui::mesh::Mesh as Shape;
+pub use paint_ui::mesh::{Group, Hidden, Kind, PartState, PartUse, Slot};
 
 use crate::catalogue::{Catalogue, Category, Object, Subject, hidden_bones, is_image};
-use crate::moving::{PartState, PartUse, Rig};
+use crate::moving::Rig;
 use crate::parts::Parts;
 
+/// The model of a class, and what is known about it beyond its shape.
 pub struct Mesh {
-    pub positions: Vec<Vec3>,
-    pub normals: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
-    pub triangles: Vec<[u32; 3]>,
-    /// Consecutive runs of `triangles`.
-    pub groups: Vec<Group>,
-    pub slots: Vec<Slot>,
+    pub shape: Shape,
     /// Whether the model has plates for a squad's logo that are not one of the class's own slots.
     pub has_logo_plates: bool,
-    /// Box of the triangles shown at first.
-    pub min: Vec3,
-    pub max: Vec3,
     pub parts: Parts,
     pub rig: Rig,
-    /// As in the file, with all that moves at rest.
-    rest: Vec<Vec3>,
-    /// Per vertex; empty when nothing moves.
-    bones: Vec<Option<usize>>,
 }
 
-/// Triangles that are drawn and switched on or off together.
-pub struct Group {
-    pub triangles: std::ops::Range<usize>,
-    pub slot: Option<usize>,
-    pub kind: Kind,
-    /// Game path or procedural colour; empty when the group has none.
-    pub texture: String,
-    pub material: String,
-    pub hidden: Hidden,
-    /// The moving parts it belongs to.
-    pub parts: Vec<PartUse>,
+impl Deref for Mesh {
+    type Target = Shape;
+
+    fn deref(&self) -> &Shape {
+        &self.shape
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Textured,
-    Glass,
-}
-
-/// Why a group is not shown at first, or ever.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hidden {
-    No,
-    /// Hidden on a freshly spawned vehicle, or by an empty slot texture.
-    InGame,
-    /// Never shown: blur discs, muzzle flashes, the squad logo plate and faces without a texture.
-    Helper,
-}
-
-/// One of the class's `hiddenSelections`, or the plates for the squad's logo.
-#[derive(Clone)]
-pub struct Slot {
-    pub origin: Origin,
-    /// Its number in the class; `None` when only another variant of the model has it, whose slot this is then.
-    pub number: Option<usize>,
-    pub selection: String,
-    pub texture: String,
-    /// The class gives this slot an empty texture, which hides it in game.
-    pub empty_in_game: bool,
-    /// Those that can be painted.
-    pub triangles: usize,
-    /// Why nothing can be painted here, if so.
-    pub unpaintable: Option<&'static str>,
+impl DerefMut for Mesh {
+    fn deref_mut(&mut self) -> &mut Shape {
+        &mut self.shape
+    }
 }
 
 /// The selection of the plates that show the squad's logo. The class does not name it among its slots, so it has no number,
@@ -145,7 +105,7 @@ impl Mesh {
         mesh.rig = rig;
         Rig::finish(&mut mesh);
         if !mesh.rig.parts.is_empty() {
-            mesh.bones = lod.main_bones;
+            mesh.rig.hang(&mesh.shape, lod.main_bones);
             mesh.pose(&mesh.rig.start());
         }
         Ok(mesh)
@@ -153,14 +113,7 @@ impl Mesh {
 
     /// Moves the moving parts.
     pub fn pose(&mut self, states: &[PartState]) {
-        let bones = self.rig.pose(states);
-        for (vertex, bone) in self.bones.iter().enumerate() {
-            if let Some(bone) = bone {
-                self.positions[vertex] = bones[*bone].transform_point3(self.rest[vertex]);
-            }
-        }
-        self.normals = self.smooth_normals();
-        (self.min, self.max) = self.bounds();
+        self.rig.pose(&mut self.shape, states);
     }
 
     /// `centre`: where the LOD's origin lies. The parts are not named yet.
@@ -195,20 +148,15 @@ impl Mesh {
         });
         let positions = lod.positions.iter().map(|&position| Vec3::from(position) + centre);
         let positions: Vec<_> = positions.map(|p| Vec3::new(-p.x, p.y, p.z)).collect();
-        let mut mesh = Self {
-            rest: positions.clone(),
+        let mut mesh = Shape {
             positions,
             normals: Vec::new(),
             uvs: lod.uvs.iter().map(|&uv| uv.into()).collect(),
             triangles: Vec::new(),
             groups: Vec::new(),
             slots: slots.collect(),
-            has_logo_plates: false,
             min: Vec3::ZERO,
             max: Vec3::ZERO,
-            parts: Parts::default(),
-            rig: Rig::default(),
-            bones: Vec::new(),
         };
         let uses_of = |v: u32| lod.main_bones.get(v as usize).copied().flatten().map_or(&[][..], |bone| rig.uses(bone));
 
@@ -278,56 +226,7 @@ impl Mesh {
         }
         mesh.normals = mesh.smooth_normals();
         (mesh.min, mesh.max) = mesh.bounds();
-        Ok(mesh)
-    }
-
-    pub fn corners(&self, triangle: usize) -> [Vec3; 3] {
-        self.triangles[triangle].map(|v| self.positions[v as usize])
-    }
-
-    pub fn corner_uvs(&self, triangle: usize) -> [Vec2; 3] {
-        self.triangles[triangle].map(|v| self.uvs[v as usize])
-    }
-
-    pub fn normal(&self, triangle: usize) -> Vec3 {
-        self.doubled_area(self.triangles[triangle]).normalize()
-    }
-
-    pub fn group_of(&self, triangle: usize) -> &Group {
-        &self.groups[self.groups.partition_point(|group| group.triangles.end <= triangle)]
-    }
-
-    /// Normal of a triangle, as long as twice its area.
-    fn doubled_area(&self, triangle: [u32; 3]) -> Vec3 {
-        let [a, b, c] = triangle.map(|v| self.positions[v as usize]);
-        (b - a).cross(c - a)
-    }
-
-    /// The model splits its vertices at hard edges, so averaging per vertex keeps those edges.
-    fn smooth_normals(&self) -> Vec<Vec3> {
-        let mut normals = vec![Vec3::ZERO; self.positions.len()];
-        for &triangle in &self.triangles {
-            let normal = self.doubled_area(triangle);
-            for v in triangle {
-                normals[v as usize] += normal;
-            }
-        }
-        // a surface drawn from both sides on the same vertices cancels out: either side will do, as the view turns normals
-        for &triangle in &self.triangles {
-            for v in triangle.map(|v| v as usize) {
-                if normals[v].try_normalize().is_none() {
-                    normals[v] = self.doubled_area(triangle);
-                }
-            }
-        }
-        normals.into_iter().map(Vec3::normalize_or_zero).collect()
-    }
-
-    fn bounds(&self) -> (Vec3, Vec3) {
-        let any_shown = self.groups.iter().any(|group| group.hidden == Hidden::No);
-        let groups = self.groups.iter().filter(|group| !any_shown || group.hidden == Hidden::No);
-        let corners = groups.flat_map(|group| group.triangles.clone()).flat_map(|t| self.corners(t));
-        corners.fold((Vec3::MAX, Vec3::MIN), |(min, max), p| (min.min(p), max.max(p)))
+        Ok(Self { shape: mesh, has_logo_plates: false, parts: Parts::default(), rig: Rig::default() })
     }
 }
 
@@ -343,7 +242,7 @@ fn has_logo_plates(lod: &Lod, slots: &[String]) -> bool {
 
 /// Whether a face only marks where the game attaches something, such as the head, a weapon or a backpack. The game never
 /// draws these. They are always right-angled, with legs of 1 m and 2 m.
-fn is_proxy([a, b, c]: [Vec3; 3]) -> bool {
+pub fn is_proxy([a, b, c]: [Vec3; 3]) -> bool {
     const SLACK: f32 = 0.02;
     let mut sides = [a.distance(b), b.distance(c), c.distance(a)];
     sides.sort_by(f32::total_cmp);

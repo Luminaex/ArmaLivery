@@ -1,11 +1,15 @@
 [package]
 name = "a3-formats"
-description = "Readers for Arma 3 files: PBO, rapified config, stringtables, PAA and ODOL models"
+description = "Readers for Arma 3 files: PBO, rapified config, stringtables, PAA, and ODOL and MLOD models"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# writes models for tests
+testing = []
 
 [dependencies]
 rust-lzo1x.workspace = true

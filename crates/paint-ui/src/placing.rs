@@ -9,10 +9,10 @@ use paint_core::{Content, Document, Image, Lie, Picture, Placed, Rendered, Surfa
 use crate::bvh::Ray;
 use crate::canvas::{Kind, Target};
 use crate::lettering::Fonts;
+use crate::model::Model;
 use crate::selecting::Sight;
 use crate::strokes::Scene;
 use crate::transforming::{Handles, Held};
-use crate::vehicle::Vehicle;
 
 /// Metres; the height of a capital letter or of a whole picture.
 pub const SIZES: std::ops::RangeInclusive<f32> = 0.005..=10.0;
@@ -87,13 +87,13 @@ impl PlacedBox {
     }
 
     /// The same on another target, as large as before. It still has to be moved there.
-    pub fn on(&self, vehicle: &Vehicle, target: Target) -> Result<Self> {
+    pub fn on(&self, model: &Model, target: Target) -> Result<Self> {
         if self.target() == target {
             return Ok(*self);
         }
         let density = |slot: Option<usize>| match slot {
             None => Ok(1.0),
-            Some(slot) => vehicle.slots[slot].density.context("No part of the model uses this texture"),
+            Some(slot) => model.slots[slot].density.context("No part of the model uses this texture"),
         };
         let slot = if let Target::Texture(slot) = target { Some(slot) } else { None };
         let size = self.lie.size / density(self.lie.slot)? * density(slot)?;
@@ -171,7 +171,7 @@ impl Placer {
     ) -> Result<Rendered> {
         let densest = match object.lie.slot {
             Some(_) => 1.0,
-            None => scene.vehicle.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max),
+            None => scene.model.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max),
         };
         // in steps, so that not every change of the size needs another image
         let unit = (object.lie.size * densest * PIXELS_PER_TEXEL).clamp(16.0, 4096.0);
@@ -197,7 +197,7 @@ impl Placer {
         let depth = DEPTH.0.max(object.extent.length() * object.lie.size * DEPTH.1);
         let is_lit = |lie: &Lie, place: Vec3, height: f32| {
             let ray = Ray { origin: place + lie.facing * NOT_HIDING, direction: lie.facing };
-            let hit = scene.vehicle.pick(ray, scene.display);
+            let hit = scene.model.pick(ray, scene.display);
             hit.is_none_or(|hit| hit.distance > depth - height)
         };
         let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);

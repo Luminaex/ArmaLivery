@@ -13,7 +13,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::gpu::Gpu;
-use crate::local_data::{self, Places};
+use crate::local_data::Places;
+use crate::local_files;
 use crate::{crash, log};
 
 const FILE: &str = "ArmaLivery_report.zip";
@@ -178,7 +179,7 @@ impl Report {
             zip.write_all(text.as_bytes())?;
         }
         let path = self.folder.join(FILE);
-        local_data::write(&path, zip.finish()?.get_ref())?;
+        local_files::write(&path, zip.finish()?.get_ref())?;
         Ok(path)
     }
 
@@ -247,7 +248,7 @@ impl Report {
         ui.horizontal(|ui| {
             ui.label("2.");
             if ui.button("Open folder").on_hover_text(path.display().to_string()).clicked() {
-                self.problem = local_data::show_folder(&self.folder).err().map(|error| format!("{error:#}"));
+                self.problem = local_files::show_folder(&self.folder).err().map(|error| format!("{error:#}"));
             }
             ui.label(format!("and drag {FILE} from it into the form's field for it."));
         });

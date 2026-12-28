@@ -4,14 +4,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use eframe::egui::{self, Button, PointerButton, Slider};
+use eframe::egui::{self, Button};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{Panels, search_field};
+use crate::app::Panels;
+use crate::controls::Mouse;
 use crate::kept::Keep;
 use crate::live::Profile;
 use crate::shortcuts::{Action, GROUPS, Shortcut, Shortcuts};
 use crate::tasks::Next;
+use crate::widgets::search_field;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,31 +37,6 @@ pub struct Updates {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Mouse {
-    pub buttons: Buttons,
-    /// Shares of the usual speed.
-    pub orbit: f32,
-    pub pan: f32,
-    pub zoom: f32,
-}
-
-/// What moves the 3D view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Buttons {
-    RightOrbits,
-    MiddleOrbits,
-    Blender,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Drag {
-    Orbit,
-    Pan,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Look {
     /// Size of everything in the window, as a share of what Windows suggests.
     pub scale: f32,
@@ -69,18 +46,8 @@ pub struct Look {
     pub autosave: u64,
 }
 
-/// The same whatever moves the view.
-pub const BRUSH_DRAG: &str = "Alt and a drag with the right button to the side change the brush's size, in both views";
-
-const SPEEDS: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 const SCALES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 const AUTOSAVES: std::ops::RangeInclusive<u64> = 5..=600;
-
-impl Default for Mouse {
-    fn default() -> Self {
-        Self { buttons: Buttons::RightOrbits, orbit: 1.0, pan: 1.0, zoom: 1.0 }
-    }
-}
 
 impl Default for Updates {
     fn default() -> Self {
@@ -100,38 +67,12 @@ impl Look {
     }
 }
 
-impl Buttons {
-    const ALL: [Self; 3] = [Self::RightOrbits, Self::MiddleOrbits, Self::Blender];
-
-    /// What a drag does to the 3D view.
-    pub fn drag(self, button: PointerButton, shift: bool) -> Option<Drag> {
-        match (self, button) {
-            (Self::RightOrbits, PointerButton::Secondary) => Some(Drag::Orbit),
-            (Self::RightOrbits, PointerButton::Middle) => Some(Drag::Pan),
-            (Self::MiddleOrbits, PointerButton::Middle) => Some(Drag::Orbit),
-            (Self::MiddleOrbits, PointerButton::Secondary) => Some(Drag::Pan),
-            (Self::Blender, PointerButton::Middle) => Some(if shift { Drag::Pan } else { Drag::Orbit }),
-            _ => None,
-        }
-    }
-
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::RightOrbits => "Right drag: orbit. Middle drag: pan",
-            Self::MiddleOrbits => "Middle drag: orbit. Right drag: pan",
-            Self::Blender => "Middle drag: orbit. Shift+middle drag: pan",
-        }
-    }
-}
-
 impl Keep for Settings {
     const WHAT: &str = "the settings";
 
     fn is_usable(&self) -> bool {
         let Self { mouse, look, .. } = self;
-        [mouse.orbit, mouse.pan, mouse.zoom].iter().all(|speed| SPEEDS.contains(speed))
-            && SCALES.contains(&look.scale)
-            && AUTOSAVES.contains(&look.autosave)
+        mouse.is_usable() && SCALES.contains(&look.scale) && AUTOSAVES.contains(&look.autosave)
     }
 }
 
@@ -247,7 +188,7 @@ impl Panels {
                 self.shortcut_settings(ui, if is_key { search } else { "" });
             }
             Page::Game => self.game_settings(ui),
-            Page::Mouse => mouse_settings(ui, &mut self.settings.now.mouse),
+            Page::Mouse => self.settings.now.mouse.settings(ui),
             Page::Look => self.look_settings(ui),
             Page::Updates => self.update_settings(ui),
         }
@@ -380,34 +321,6 @@ impl Panels {
     }
 }
 
-fn mouse_settings(ui: &mut egui::Ui, mouse: &mut Mouse) {
-    ui.strong("In the 3D view");
-    for buttons in Buttons::ALL {
-        let name = if buttons == Buttons::Blender { "As in Blender. " } else { "" };
-        ui.radio_value(&mut mouse.buttons, buttons, format!("{name}{}", buttons.describe()));
-    }
-    ui.weak("The left button paints. In the UV view the right and the middle button both pan.");
-    ui.weak(BRUSH_DRAG);
-    ui.add_space(10.0);
-    egui::Grid::new("speeds").num_columns(2).show(ui, |ui| {
-        for (label, speed) in
-            [("Orbit speed", &mut mouse.orbit), ("Pan speed", &mut mouse.pan), ("Zoom speed", &mut mouse.zoom)]
-        {
-            ui.label(label);
-            let mut percent = *speed * 100.0;
-            let range = SPEEDS.start() * 100.0..=SPEEDS.end() * 100.0;
-            if ui.add(Slider::new(&mut percent, range).logarithmic(true).fixed_decimals(0).suffix("%")).changed() {
-                *speed = percent / 100.0;
-            }
-            ui.end_row();
-        }
-    });
-    ui.separator();
-    if ui.button("Reset").clicked() {
-        *mouse = Mouse::default();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -421,7 +334,7 @@ mod tests {
         let path = folder.join("settings.json");
         let mut kept = Kept::<Settings>::load(path.clone());
         assert!(kept.problem.is_none() && kept.now == Settings::default() && !folder.exists());
-        (kept.now.mouse.buttons, kept.now.look.autosave) = (Buttons::Blender, 60);
+        (kept.now.mouse.buttons, kept.now.look.autosave) = (crate::controls::Buttons::Blender, 60);
         kept.save().unwrap();
         assert_eq!(Kept::<Settings>::load(path.clone()).now, kept.now);
 
@@ -449,17 +362,5 @@ mod tests {
         assert_eq!(found("undo"), ["Shortcuts"]);
         assert_eq!(found("zoom speed"), ["Mouse and camera"]);
         assert!(found("nonsense").is_empty());
-    }
-
-    #[test]
-    fn buttons_move_the_view_as_described() {
-        use PointerButton::{Middle, Primary, Secondary};
-        for buttons in Buttons::ALL {
-            assert_eq!(buttons.drag(Primary, false), None, "the left button paints");
-            let all = [(Secondary, false), (Middle, false), (Middle, true)].map(|(b, shift)| buttons.drag(b, shift));
-            assert!(all.contains(&Some(Drag::Orbit)) && all.contains(&Some(Drag::Pan)), "{buttons:?}");
-        }
-        assert_eq!(Buttons::Blender.drag(Middle, true), Some(Drag::Pan));
-        assert_eq!(Buttons::Blender.drag(Secondary, false), None);
     }
 }

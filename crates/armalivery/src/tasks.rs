@@ -1,33 +1,32 @@
 //! Opening, saving and exporting: work on another thread behind a waiting window, and the questions that come before
 //! anything that would lose painting.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use eframe::egui::{self, Id, Modal};
-use paint_core::project::{self, Project};
-use paint_core::{Document, Picture};
+use paint_core::Document;
+use paint_core::project::{self, Format, Project};
+use paint_ui::tool_options::read_picture;
 use serde_json::Value;
 
-use crate::app::{OpenVehicle, Panels};
-use crate::autosave::{About, Autosave, Orphan};
-use crate::canvas::Kind;
+use crate::app::{OpenVehicle, Panels, describe_slots, first_used, refit};
+use crate::autosave::{Autosave, Orphan, Recovery, RecoveryAnswer};
 use crate::catalogue::{Catalogue, Object, Subject};
-use crate::community::Share;
+use crate::community::{Share, Sharing};
 use crate::export::{Code, Export, Variant};
 use crate::family;
 use crate::former_name::FORMER_ENDING;
 use crate::gpu::Gpu;
-use crate::lettering::read_png;
+use crate::job::Job;
 use crate::live::{self, Profile};
-use crate::local_data;
+use crate::local_files;
 use crate::mesh::{Mesh, SQUAD_LOGO, Slot};
+use crate::own_model::{self, Answer, Purpose, Setup};
 use crate::report::Report;
 use crate::turntable::Turntable;
 use crate::update::{self, Release};
@@ -35,36 +34,7 @@ use crate::vehicle::{Base, Vehicle};
 use crate::whole_file;
 
 pub const PROJECT_ENDING: &str = "armalivery";
-
-/// Work on another thread. The window is repainted when it is done.
-pub struct Job<T>(Receiver<Result<T>>);
-
-impl<T: Send + 'static> Job<T> {
-    pub fn start(ctx: &egui::Context, work: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            // the receiver is gone when the window was closed: then nobody wants the result
-            let _ = sender.send(work());
-            ctx.request_repaint();
-        });
-        Self(receiver)
-    }
-
-    /// The result, once.
-    pub fn finished(&self) -> Option<Result<T>> {
-        match self.0.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("the work stopped unexpectedly (a bug)"))),
-        }
-    }
-
-    /// Blocks until it is done.
-    pub fn wait(self) -> Result<T> {
-        self.0.recv().context("the work stopped unexpectedly (a bug)")?
-    }
-}
+pub const PROJECT: Format = Format { program: "ArmaLivery", former: Some("ArmaPaint"), ending: PROJECT_ENDING };
 
 /// Work that everything else waits for, so that nothing can be painted that it would miss or throw away.
 pub struct Busy {
@@ -78,6 +48,8 @@ pub struct Busy {
 
 pub enum Done {
     Opened(Box<OpenVehicle>),
+    /// A model of the user's own was read, and its textures are to be chosen.
+    Asks(Box<Setup>),
     /// The same painting on another variant, or with the squad logo or without it. What is to be shown of it, as it was kept
     /// with a text or a picture.
     Refitted(Box<(Vehicle, Document, Option<Value>)>),
@@ -95,6 +67,8 @@ pub enum Done {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     OpenClass(String),
+    /// One of the user's own.
+    OpenModel(PathBuf),
     OpenProject(PathBuf),
     Recover(Orphan),
     PickArmaFolder,
@@ -109,10 +83,12 @@ pub enum Dialog {
     /// Some of the files exist already.
     Overwrite(Export, Vec<String>),
     Exported(Export),
+    /// The textures of a model of the user's own.
+    OwnModel(Box<Setup>),
     /// Which profile the live test goes to.
     Profile(Vec<Profile>),
-    /// Autosaves that a crash left behind. The number is the one that a click has asked to delete.
-    Recover(Vec<Orphan>, Option<usize>),
+    /// Autosaves that a crash left behind.
+    Recover(Recovery),
     /// What was written to be shared.
     Share(Sharing),
     /// The chosen layer is the only one.
@@ -126,44 +102,62 @@ pub enum Dialog {
     Report(Box<Report>, bool),
 }
 
-pub struct Sharing {
-    what: String,
-    /// It holds the folder `community`.
-    folder: PathBuf,
-    /// The user has said that it is their own work.
-    is_own: bool,
-}
-
-fn open(catalogue: &Catalogue, gpu: &Arc<Gpu>, autosaves: &Path, wanted: &Next) -> Result<OpenVehicle> {
-    let read = |path: &Path| -> Result<_> {
-        let project = Project::open(BufReader::new(File::open(path)?))?;
-        let logo = project.slot_size(SQUAD_LOGO).map(|[side, _]| side);
-        let (vehicle, slots) = Vehicle::open(catalogue, gpu, project.class(), logo, &project.known_slots())?;
-        let mut document = project.into_document(slots)?;
-        document.note_model(&vehicle.model);
-        Ok((vehicle, document))
+/// `setup`: the textures of a model of the user's own, once they are chosen.
+fn open(
+    catalogue: &Catalogue,
+    gpu: &Arc<Gpu>,
+    autosaves: &Path,
+    wanted: &Next,
+    setup: Option<Box<Setup>>,
+) -> Result<Done> {
+    let files = &catalogue.files;
+    let opened = |vehicle: Vehicle, document, autosave| {
+        let slot = first_used(&vehicle);
+        OpenVehicle::new(gpu, vehicle, document, slot, autosave)
     };
-    match wanted {
+    let done = |opened| Ok(Done::Opened(Box::new(opened)));
+    let path = match wanted {
         Next::OpenClass(class) => {
             let (vehicle, slots) = Vehicle::open(catalogue, gpu, class, None, &[])?;
-            Ok(OpenVehicle::new(gpu, vehicle, Document::new(slots), Autosave::new(autosaves)))
+            return done(opened(vehicle, Document::new(slots), Autosave::new(PROJECT, autosaves)));
         }
-        Next::OpenProject(path) => {
-            let (vehicle, document) = read(path)?;
-            let mut opened = OpenVehicle::new(gpu, vehicle, document, Autosave::new(autosaves));
-            opened.project = Some(path.clone());
-            Ok(opened)
+        Next::OpenModel(path) => {
+            let Some(setup) = setup else {
+                return Ok(Done::Asks(Box::new(Setup::look(files, path, &[], Purpose::New)?)));
+            };
+            let (vehicle, slots) = setup.open(files, gpu)?;
+            return done(opened(vehicle, Document::new(slots), Autosave::new(PROJECT, autosaves)));
         }
-        Next::Recover(orphan) => {
-            let (vehicle, mut document) = read(&orphan.project())?;
-            document.mark_unsaved();
-            let autosave = Autosave::adopt(orphan, &document)?;
-            let mut opened = OpenVehicle::new(gpu, vehicle, document, autosave);
-            opened.recovered_from = orphan.about.project.clone();
-            Ok(opened)
-        }
+        Next::OpenProject(path) => path.clone(),
+        Next::Recover(orphan) => orphan.project(),
         Next::PickArmaFolder | Next::Update(_) | Next::Quit => unreachable!("these open nothing"),
+    };
+    let project = Project::open(PROJECT, BufReader::new(File::open(&path)?))?;
+    let (vehicle, slots) = if own_model::is_path(project.class()) {
+        let setup = match setup {
+            Some(setup) => setup,
+            None => Box::new(Setup::of_project(files, Path::new(project.class()), project.known_slots(), wanted)?),
+        };
+        if !setup.is_ready() {
+            return Ok(Done::Asks(setup));
+        }
+        setup.open(files, gpu)?
+    } else {
+        let logo = project.slot_size(SQUAD_LOGO).map(|[side, _]| side);
+        Vehicle::open(catalogue, gpu, project.class(), logo, &project.known_slots())?
+    };
+    let mut document = project.into_document(slots)?;
+    document.note_model(&vehicle.model);
+    if let Next::Recover(orphan) = wanted {
+        document.mark_unsaved();
+        let autosave = Autosave::adopt(orphan, &document)?;
+        let mut opened = opened(vehicle, document, autosave);
+        opened.recovered_from = orphan.about.project.clone();
+        return done(opened);
     }
+    let mut opened = opened(vehicle, document, Autosave::new(PROJECT, autosaves));
+    opened.project = Some(path);
+    done(opened)
 }
 
 impl Panels {
@@ -186,9 +180,13 @@ impl Panels {
     }
 
     fn perform(&mut self, ctx: &egui::Context, next: Next) {
+        self.perform_with(ctx, next, None);
+    }
+
+    fn perform_with(&mut self, ctx: &egui::Context, next: Next, setup: Option<Box<Setup>>) {
         let what = match &next {
             Next::OpenClass(class) => class.clone(),
-            Next::OpenProject(path) => path.display().to_string(),
+            Next::OpenProject(path) | Next::OpenModel(path) => path.display().to_string(),
             Next::Recover(orphan) => format!("the autosave of {}", orphan.about.name),
             Next::PickArmaFolder => {
                 self.pick_arma_folder = true;
@@ -202,18 +200,54 @@ impl Panels {
             }
         };
         let (catalogue, gpu, autosaves) = (self.catalogue.clone(), self.gpu.clone(), self.places.autosaves());
-        self.start(ctx, format!("Opening {what}"), None, move || {
-            Ok(Done::Opened(Box::new(open(&catalogue, &gpu, &autosaves, &next)?)))
+        self.start(ctx, format!("Opening {what}"), None, move || open(&catalogue, &gpu, &autosaves, &next, setup));
+    }
+
+    pub fn choose_model(&mut self, ctx: &egui::Context) {
+        if let Some(path) = own_model::pick() {
+            self.request(ctx, Next::OpenModel(path));
+        }
+    }
+
+    /// Reads the user's own model again and offers its textures, for those that are to be changed.
+    pub fn change_model(&mut self, ctx: &egui::Context) {
+        let Some(open) = &mut self.open else { return };
+        open.canvas.settle();
+        let (catalogue, path) = (self.catalogue.clone(), PathBuf::from(&open.vehicle.model));
+        let document = open.canvas.document.clone();
+        self.start(ctx, format!("Reading {}", path.display()), None, move || {
+            Ok(Done::Asks(Box::new(Setup::of_document(&catalogue.files, &path, &document)?)))
         });
+    }
+
+    /// Goes on once the textures of a model are chosen.
+    fn use_setup(&mut self, ctx: &egui::Context, setup: Box<Setup>) {
+        match setup.purpose.clone() {
+            Purpose::New => {
+                let next = Next::OpenModel(setup.path().to_owned());
+                self.perform_with(ctx, next, Some(setup));
+            }
+            Purpose::Open(next) => self.perform_with(ctx, next, Some(setup)),
+            Purpose::Change => {
+                let Some(open) = &self.open else { return };
+                let (mut document, catalogue, gpu) =
+                    (open.canvas.document.clone(), self.catalogue.clone(), self.gpu.clone());
+                self.start(ctx, "Changing the textures".into(), None, move || {
+                    let (vehicle, slots) = setup.open(&catalogue.files, &gpu)?;
+                    document.set_slots(slots);
+                    Ok(Done::Refitted(Box::new((vehicle, document, None))))
+                });
+            }
+        }
     }
 
     /// Asks about autosaves that a crash left behind, or only offers to report it.
     pub fn offer_recovery(&mut self) {
-        match Orphan::find(&self.places.autosaves()) {
+        match Orphan::find(PROJECT, &self.places.autosaves()) {
             Ok((orphans, problems)) => {
                 self.error = problems.first().map(|problem| format!("{problem:#}"));
                 self.dialog = if !orphans.is_empty() {
-                    Some(Dialog::Recover(orphans, None))
+                    Some(Dialog::Recover(Recovery::new(orphans)))
                 } else {
                     std::mem::take(&mut self.has_crashed).then_some(Dialog::Crashed)
                 };
@@ -279,7 +313,7 @@ impl Panels {
         match result {
             Ok(Done::Opened(opened)) => {
                 self.display.switched_off_slots.clear();
-                self.display.parts = opened.vehicle.mesh.rig.start();
+                self.display.parts = opened.vehicle.rig.start();
                 self.display.model = opened.vehicle.model.clone();
                 self.give_up_document();
                 let subject = opened.vehicle.category.subject();
@@ -288,25 +322,28 @@ impl Panels {
                 }
                 self.subject = subject;
                 self.unfolded = self.catalogue.object(&opened.vehicle.class).ok().map(|object| object.family);
-                self.log.write(&format!("Opened {}: {}", opened.vehicle.class, opened.describe_slots()));
+                self.log.write(&format!("Opened {}: {}", opened.vehicle.class, describe_slots(&opened)));
                 if let Some(path) = &opened.project {
                     self.remember_project(path);
                 }
-                self.open = Some(*opened);
+                let is_own = opened.vehicle.is_own();
+                let open = self.open.insert(*opened);
+                open.is_remembered |= is_own; // the list of what was painted has the game's classes only
             }
+            Ok(Done::Asks(setup)) => self.dialog = Some(Dialog::OwnModel(setup)),
             Ok(Done::Refitted(refitted)) => {
                 let (vehicle, document, view) = *refitted;
                 let is_another = self.open.as_ref().is_some_and(|open| open.vehicle.class != vehicle.class);
                 if let Some(open) = &mut self.open {
                     if is_another {
-                        self.display.parts = vehicle.mesh.rig.start();
+                        self.display.parts = vehicle.rig.start();
                         self.display.model = vehicle.model.clone();
                         if vehicle.category.subject() == Subject::Backpack {
                             self.backpack.choose(&vehicle.class);
                         }
                     }
                     let before = open.vehicle.clone();
-                    open.refit(&self.gpu, vehicle, document);
+                    refit(open, &self.gpu, vehicle, document);
                     // the same ones, whatever their numbers are now
                     let is_off = |slot: &Slot| {
                         let was = before.mesh.slots.iter().position(|old| old.origin.key == slot.origin.key);
@@ -388,7 +425,7 @@ impl Panels {
                 let before = open.recovered_from.as_ref().and_then(|path| Some((path.parent()?, path.file_name()?)));
                 let dialog = match before {
                     Some((folder, name)) => dialog.set_directory(folder).set_file_name(name.to_string_lossy()),
-                    None => dialog.set_file_name(format!("{}.{PROJECT_ENDING}", open.vehicle.class)),
+                    None => dialog.set_file_name(format!("{}.{PROJECT_ENDING}", open.vehicle.file_name())),
                 };
                 dialog.save_file()
             }
@@ -403,7 +440,7 @@ impl Panels {
         open.canvas.settle();
         let (document, class) = (open.canvas.document.clone(), open.vehicle.class.clone());
         self.start(ctx, format!("Saving {}", path.display()), then, move || {
-            whole_file::write(&path, |file| project::save(&document, &class, file))?;
+            whole_file::write(&path, |file| project::save(PROJECT, &document, &class, file))?;
             Ok(Done::Saved { path, version: document.version() })
         });
     }
@@ -417,6 +454,9 @@ impl Panels {
     pub fn export_to(&mut self, ctx: &egui::Context, folder: &Path) {
         let Some(open) = &mut self.open else { return };
         open.canvas.settle();
+        if open.vehicle.is_own() {
+            return self.export_own_to(ctx, folder);
+        }
         let (document, catalogue) = (&open.canvas.document, &self.catalogue);
         let known: Vec<_> = document.slots().iter().map(|slot| slot.origin.key.as_str()).collect();
         let variant = |object: &Object| Variant {
@@ -439,6 +479,27 @@ impl Panels {
         let colour = &family.colours[object.colour].name;
         let colour = (family.colour_count() > 1 && !colour.is_empty()).then(|| colour.clone());
         let export = Export::plan(folder.to_owned(), object.category, document, &variants, number, colour);
+        self.offer_export(ctx, export);
+    }
+
+    fn export_own_to(&mut self, ctx: &egui::Context, folder: &Path) {
+        let Some(open) = &self.open else { return };
+        let document = &open.canvas.document;
+        let export = Export::of_own(folder.to_owned(), document, own_model::export_names(&open.vehicle, document));
+        if let Some(file) = own_model::painted_on(document, folder, &export.files()) {
+            self.error = Some(format!(
+                "{} lies under your paint, and an export there would write over it. Choose another folder",
+                file.display()
+            ));
+        } else if export.is_elsewhere() {
+            self.error = Some("The paint is only on textures that the model does not have any more".into());
+        } else {
+            self.offer_export(ctx, export);
+        }
+    }
+
+    /// Asks before it writes over anything.
+    fn offer_export(&mut self, ctx: &egui::Context, export: Export) {
         let existing = export.existing();
         if export.is_elsewhere() {
             self.error = Some(
@@ -471,6 +532,10 @@ impl Panels {
     /// Asks for the profile when there are several and none of them is in the settings.
     pub fn send_to_game(&mut self, ctx: &egui::Context) {
         self.error = None;
+        if self.open.as_ref().is_some_and(|open| open.vehicle.is_own()) {
+            self.error = Some(live::NOT_OWN.into());
+            return;
+        }
         match self.places.profiles() {
             Ok(profiles) => {
                 let wanted = self.settings.now.profile.as_ref();
@@ -489,7 +554,7 @@ impl Panels {
         open.canvas.settle();
         let (document, vehicle) = (open.canvas.document.clone(), open.vehicle.clone());
         self.start(ctx, "Sending it to the game".into(), None, move || {
-            live::send(&profile, &vehicle.class, vehicle.category, vehicle.mesh.has_logo_plates, &document)?;
+            live::send(&profile, &vehicle.class, vehicle.category, vehicle.has_logo_plates, &document)?;
             Ok(Done::Sent)
         });
     }
@@ -497,7 +562,7 @@ impl Panels {
     pub fn choose_gif(&mut self, ctx: &egui::Context) {
         let Some(open) = &self.open else { return };
         let dialog = rfd::FileDialog::new().add_filter("GIF", &["gif"]);
-        if let Some(path) = dialog.set_file_name(format!("{}.gif", open.vehicle.class)).save_file() {
+        if let Some(path) = dialog.set_file_name(format!("{}.gif", open.vehicle.file_name())).save_file() {
             self.gif_to(ctx, path);
         }
     }
@@ -546,9 +611,10 @@ impl Panels {
         }
         let Some(dialog) = self.dialog.take() else { return };
         let mut dialog = match dialog {
-            Dialog::Recover(orphans, deleting) => return self.show_recovery(ctx, orphans, deleting),
+            Dialog::Recover(recovery) => return self.show_recovery(ctx, recovery),
             Dialog::Profile(profiles) => return self.show_profiles(ctx, profiles),
             Dialog::Share(sharing) => return self.show_sharing(ctx, sharing),
+            Dialog::OwnModel(setup) => return self.show_setup(ctx, setup),
             Dialog::Report(mut report, from_recovery) => {
                 if report.show(ctx) {
                     self.dialog = Some(Dialog::Report(report, from_recovery));
@@ -579,25 +645,27 @@ impl Panels {
                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                         export.files().iter().for_each(|file| drop(ui.monospace(file)));
                     });
-                    ui.add_space(8.0);
-                    if export.codes.len() > 1 {
-                        ui.horizontal(|ui| {
-                            ui.label("Code for");
-                            let title = |code: &Code| format!("{} ({})", code.name, code.class);
-                            let shown = title(&export.codes[export.chosen]);
-                            egui::ComboBox::from_id_salt("variant").width(320.0).selected_text(shown).show_ui(
-                                ui,
-                                |ui| {
-                                    for (number, code) in export.codes.iter().enumerate() {
-                                        ui.selectable_value(&mut export.chosen, number, title(code));
-                                    }
-                                },
-                            );
-                        });
-                        ui.weak("The text file has it for all of them.");
+                    if !export.codes.is_empty() {
+                        ui.add_space(8.0);
+                        if export.codes.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.label("Code for");
+                                let title = |code: &Code| format!("{} ({})", code.name, code.class);
+                                let shown = title(&export.codes[export.chosen]);
+                                egui::ComboBox::from_id_salt("variant").width(320.0).selected_text(shown).show_ui(
+                                    ui,
+                                    |ui| {
+                                        for (number, code) in export.codes.iter().enumerate() {
+                                            ui.selectable_value(&mut export.chosen, number, title(code));
+                                        }
+                                    },
+                                );
+                            });
+                            ui.weak("The text file has it for all of them.");
+                        }
+                        ui.label(export.instructions());
+                        ui.add(egui::Label::new(egui::RichText::new(export.snippet()).monospace()).extend());
                     }
-                    ui.label(export.instructions());
-                    ui.add(egui::Label::new(egui::RichText::new(export.snippet()).monospace()).extend());
                     for note in export.notes() {
                         ui.add_space(8.0);
                         ui.label(note);
@@ -618,7 +686,11 @@ impl Panels {
                     ui.heading("ArmaLivery closed by itself last time");
                     ui.label("If you report it, it can be mended. A report is put together for you to look at first.");
                 }
-                Dialog::Recover(..) | Dialog::Profile(_) | Dialog::Share(_) | Dialog::Report(..) => {
+                Dialog::Recover(..)
+                | Dialog::Profile(_)
+                | Dialog::Share(_)
+                | Dialog::OwnModel(_)
+                | Dialog::Report(..) => {
                     unreachable!("they have windows of their own")
                 }
             }
@@ -626,12 +698,17 @@ impl Panels {
             let labels: &[&str] = match &dialog {
                 Dialog::Unsaved(_) => &["Save", "Don't save", "Cancel"],
                 Dialog::Overwrite(..) => &["Replace", "Cancel"],
+                Dialog::Exported(export) if export.codes.is_empty() => &["Open folder", "Close"],
                 Dialog::Exported(_) => &["Copy the code", "Open folder", "Close"],
                 Dialog::DeleteLastLayer => &["Delete", "Cancel"],
                 Dialog::MadeGif(_) => &["Open folder", "Close"],
                 Dialog::Update(_) => &["Update", "Not now"],
                 Dialog::Crashed => &["Report a problem...", "Not now"],
-                Dialog::Recover(..) | Dialog::Profile(_) | Dialog::Share(_) | Dialog::Report(..) => {
+                Dialog::Recover(..)
+                | Dialog::Profile(_)
+                | Dialog::Share(_)
+                | Dialog::OwnModel(_)
+                | Dialog::Report(..) => {
                     unreachable!("they have windows of their own")
                 }
             };
@@ -665,7 +742,7 @@ impl Panels {
     }
 
     fn show_folder(&mut self, folder: &Path) {
-        self.error = local_data::show_folder(folder).err().map(|error| format!("{error:#}"));
+        self.error = local_files::show_folder(folder).err().map(|error| format!("{error:#}"));
     }
 
     /// Puts a report together and shows it.
@@ -683,34 +760,24 @@ impl Panels {
         let path = match dropped.as_slice() {
             [] => return,
             [path] => path,
-            _ => return self.error = Some("Drop one file at a time: a project or a PNG".into()),
+            _ => return self.error = Some("Drop one file at a time: a project, a model or a PNG".into()),
         };
         self.log.write(&format!("Dropped {}", path.display()));
         let is_a = |ending: &&str| path.extension().is_some_and(|other| other.eq_ignore_ascii_case(ending));
         if [PROJECT_ENDING, FORMER_ENDING].iter().any(is_a) {
             self.request(ctx, Next::OpenProject(path.clone()));
+        } else if is_a(&own_model::ENDING) {
+            self.request(ctx, Next::OpenModel(path.clone()));
         } else if !is_a(&"png") {
-            self.error = Some(format!("{} is neither a project nor a PNG", path.display()));
+            self.error = Some(format!("{} is neither a project, a model nor a PNG", path.display()));
         } else if self.open.is_none() {
             self.error = Some("Open what you want to paint first, then drop the picture onto it".into());
         } else {
             match read_picture(path) {
-                Ok(picture) => self.take_picture(picture),
+                Ok(picture) => self.editor().take_picture(picture),
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
         }
-    }
-
-    /// The next click puts it on the model.
-    fn take_picture(&mut self, picture: Picture) {
-        self.error = None;
-        self.tool.kind = Kind::Picture;
-        self.tool.placing.picture = Some(picture);
-        // the one on the chosen layer stays what it is
-        self.tool.placing.another = self.open.as_ref().is_some_and(|open| {
-            let document = &open.canvas.document;
-            document.layers()[document.active()].object().is_some()
-        });
     }
 
     fn show_profiles(&mut self, ctx: &egui::Context, profiles: Vec<Profile>) {
@@ -741,142 +808,42 @@ impl Panels {
 
     /// Writes it and says how it gets to GitHub.
     pub fn offer_to_share(&mut self, share: &Share) {
-        match share.write(&self.places.shared()) {
-            Ok(folder) => {
-                self.dialog = Some(Dialog::Share(Sharing { what: share.what.clone(), folder, is_own: false }));
-            }
-            Err(error) => self.error = Some(format!("{} could not be shared: {error:#}", share.what)),
+        match Sharing::begin(share, &self.places.shared()) {
+            Ok(sharing) => self.dialog = Some(Dialog::Share(sharing)),
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn show_setup(&mut self, ctx: &egui::Context, mut setup: Box<Setup>) {
+        match setup.show(ctx, &self.catalogue.files) {
+            Some(Answer::Open) => self.use_setup(ctx, setup),
+            Some(Answer::Cancel) => {}
+            None => self.dialog = Some(Dialog::OwnModel(setup)),
         }
     }
 
     fn show_sharing(&mut self, ctx: &egui::Context, mut sharing: Sharing) {
-        let mut close = false;
-        let shown = Modal::new(Id::unique("sharing")).show(ctx, |ui| {
-            ui.set_max_width(560.0);
-            ui.heading(format!("Share \"{}\"", sharing.what));
-            ui.label(
-                "Anybody can offer brushes, palettes and decals for the next version of ArmaLivery. Nothing from Arma or \
-                 another game, no real logos, crests or insignia, and no fonts, please.",
-            );
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut sharing.is_own,
-                "I made it myself, and anybody may use it for anything without naming me (CC0 1.0)",
-            );
-            ui.add_space(6.0);
-            ui.add_enabled_ui(sharing.is_own, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("1.");
-                    if ui.button("Open GitHub").on_hover_text(Share::page()).clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(Share::page()));
-                    }
-                    ui.label("and choose Create fork, or your own copy if you have one. You need an account there.");
-                });
-                ui.label("2. In your copy choose Add file, then Upload files.");
-                ui.horizontal(|ui| {
-                    ui.label("3.");
-                    if ui.button("Open folder").on_hover_text(sharing.folder.display().to_string()).clicked() {
-                        self.show_folder(&sharing.folder);
-                    }
-                    ui.label("and drag \"community\" from it onto that page. Then choose Commit changes.");
-                });
-                ui.label("4. Choose Contribute, then Open pull request.");
-            });
-            ui.add_space(8.0);
-            close = ui.button("Close").clicked();
-        });
-        if !(close || shown.should_close()) {
+        if sharing.show(ctx, &mut self.error) {
             self.dialog = Some(Dialog::Share(sharing));
         }
     }
 
-    fn show_recovery(&mut self, ctx: &egui::Context, mut orphans: Vec<Orphan>, mut deleting: Option<usize>) {
-        let (mut recover, mut delete, mut later, mut report) = (None, None, false, false);
-        let shown = Modal::new(Id::unique("recovery")).show(ctx, |ui| {
-            ui.set_max_width(640.0);
-            ui.heading("Recover unsaved painting?");
-            ui.label("ArmaLivery did not close properly last time. It had saved a copy of:");
-            for (index, orphan) in orphans.iter().enumerate() {
-                ui.separator();
-                let About { class, name, project } = &orphan.about;
-                ui.strong(format!("{name} ({class}), {}", ago(orphan.written)));
-                ui.small(match project {
-                    Some(path) => path.display().to_string(),
-                    None => "never saved as a project".into(),
-                });
-                if orphan.is_older_than_project() {
-                    ui.small("The project was saved after this copy, so it probably holds the same or more.");
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Recover").clicked() {
-                        recover = Some(index);
-                    }
-                    if deleting == Some(index) {
-                        if ui.button("Delete for good").clicked() {
-                            delete = Some(index);
-                        }
-                    } else if ui.button("Delete...").clicked() {
-                        deleting = Some(index);
-                    }
-                });
+    fn show_recovery(&mut self, ctx: &egui::Context, mut recovery: Recovery) {
+        let report = "Puts together what helps to mend it. This question comes again after that";
+        match recovery.show(ctx, PROJECT.program, self.has_crashed.then_some(report)) {
+            Some(RecoveryAnswer::Report) => {
+                self.has_crashed = false;
+                self.report_problem(true);
             }
-            ui.separator();
-            ui.label("Whatever you leave here is offered again the next time ArmaLivery starts.");
-            ui.horizontal(|ui| {
-                later = ui.button("Later").clicked();
-                if self.has_crashed {
-                    let hint = "Puts together what helps to mend it. This question comes again after that";
-                    report = ui.button("Report a problem...").on_hover_text(hint).clicked();
+            Some(RecoveryAnswer::Recover(orphan)) => self.request(ctx, Next::Recover(orphan)),
+            Some(RecoveryAnswer::Later) => {}
+            Some(RecoveryAnswer::Failed(error)) => {
+                self.error = Some(format!("{error:#}"));
+                if !recovery.orphans.is_empty() {
+                    self.dialog = Some(Dialog::Recover(recovery));
                 }
-            });
-        });
-        if report {
-            self.has_crashed = false;
-            return self.report_problem(true);
+            }
+            None => self.dialog = Some(Dialog::Recover(recovery)),
         }
-        if let Some(index) = recover {
-            self.request(ctx, Next::Recover(orphans.swap_remove(index)));
-            return;
-        }
-        if let Some(index) = delete {
-            self.error = orphans.remove(index).delete().err().map(|error| format!("{error:#}"));
-            deleting = None;
-        }
-        if !(later || shown.should_close() || orphans.is_empty()) {
-            self.dialog = Some(Dialog::Recover(orphans, deleting));
-        }
-    }
-}
-
-pub fn read_picture(path: &Path) -> Result<Picture> {
-    let file = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    read_png(&file).with_context(|| format!("could not use {}", path.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    Ok(Picture { name, file: Arc::new(file) })
-}
-
-/// A clock that was set back since then counts as no time at all.
-fn ago(time: SystemTime) -> String {
-    let minutes = time.elapsed().unwrap_or_default().as_secs() / 60;
-    let count = |number: u64, unit| format!("{number} {unit}{} ago", if number == 1 { "" } else { "s" });
-    match minutes {
-        0 => "less than a minute ago".into(),
-        1..60 => count(minutes, "minute"),
-        60..1440 => count(minutes / 60, "hour"),
-        _ => count(minutes / 1440, "day"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn times_are_told_in_words() {
-        let told = |seconds| ago(SystemTime::now() - Duration::from_secs(seconds));
-        assert_eq!([told(5), told(61), told(7300)], ["less than a minute ago", "1 minute ago", "2 hours ago"]);
-        assert_eq!(told(3 * 86_400 + 5), "3 days ago");
     }
 }

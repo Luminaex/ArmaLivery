@@ -1,55 +1,40 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod autosave;
-mod brushes;
-mod bvh;
-mod camera;
-mod canvas;
 mod catalogue;
-mod community;
 mod crash;
-mod decals;
 mod export;
 mod family;
 mod former_name;
 mod game_files;
-mod gpu;
 #[cfg(test)]
 mod install_tests;
-mod kept;
-mod layers;
 mod layouts;
-mod lettering;
 mod live;
 mod local_data;
 mod log;
 mod mesh;
 mod moving;
-mod palettes;
+mod own_model;
 mod parts;
-mod placing;
 mod remembered;
 mod report;
-mod selecting;
 mod settings;
-mod shortcuts;
 mod steam;
-mod strokes;
 mod tasks;
 mod textures;
-mod theme;
-mod transforming;
 mod turntable;
 mod update;
 mod vehicle;
-mod views;
-mod whole_file;
 
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
+use paint_ui::{
+    autosave, brushes, camera, canvas, community, controls, decals, editor, gpu, job, kept, local_files, model, open,
+    palettes, shortcuts, theme, views, whole_file, widgets,
+};
 
 /// `armalivery [class]`: opens that vehicle at start.
 fn main() -> ExitCode {

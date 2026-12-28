@@ -115,6 +115,20 @@ impl Export {
         Self { folder, category, textures, codes, chosen: 0, colour, left_out, name: first.class.to_lowercase() }
     }
 
+    /// The painted slots of a model of the user's own, without code: how the game gets to them is up to the user's addon.
+    /// `names`: that of the file of each slot, unless the model does not have it any more.
+    pub fn of_own(folder: PathBuf, document: &Document, names: Vec<Option<String>>) -> Self {
+        let (mut textures, mut left_out) = (Vec::new(), 0);
+        for (slot, name) in names.into_iter().enumerate().filter(|&(slot, _)| document.is_painted(slot)) {
+            match name {
+                Some(name) => textures.push(Exported { slot, base: String::new(), from: None, name }),
+                None => left_out += 1,
+            }
+        }
+        let (codes, name) = Default::default();
+        Self { folder, category: Category::Own, textures, codes, chosen: 0, colour: None, left_out, name }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.textures.is_empty()
     }
@@ -128,12 +142,16 @@ impl Export {
     pub fn files(&self) -> Vec<String> {
         let textures =
             self.textures.iter().flat_map(|Exported { name, .. }| [format!("{name}.paa"), format!("{name}.png")]);
-        textures.chain([self.snippet_file()]).collect()
+        textures.chain(self.has_code().then(|| self.snippet_file())).collect()
     }
 
     /// Those of its files that are in the folder already.
     pub fn existing(&self) -> Vec<String> {
         self.files().into_iter().filter(|file| self.folder.join(file).exists()).collect()
+    }
+
+    fn has_code(&self) -> bool {
+        !self.codes.is_empty()
     }
 
     fn snippet_file(&self) -> String {
@@ -166,7 +184,12 @@ impl Export {
         }
         if self.left_out > 0 {
             let are = if self.left_out == 1 { "1 painted texture is" } else { "Some painted textures are" };
-            notes.push(format!("{are} not in this export, because only other colours have them."));
+            let why = if self.category == Category::Own {
+                "the model does not have them any more"
+            } else {
+                "only other colours have them"
+            };
+            notes.push(format!("{are} not in this export, because {why}."));
         }
         if self.codes.iter().flat_map(|code| &code.lines).any(|(selector, _)| *selector == logo_selector()) {
             notes.push(
@@ -241,6 +264,9 @@ impl Export {
             whole_file::write(&path, |file| write_png(file, &chain[0].0, size))?;
             let texture = paa(chain).with_context(|| format!("could not make {name}.paa"))?;
             whole_file::write(&self.folder.join(format!("{name}.paa")), |file| Ok(file.write_all(&texture)?))?;
+        }
+        if !self.has_code() {
+            return Ok(());
         }
         whole_file::write(
             &self.folder.join(self.snippet_file()),

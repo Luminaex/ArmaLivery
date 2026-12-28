@@ -1,7 +1,12 @@
 //! Textures as the game names them: a file, or a procedural colour such as `#(argb,8,8,3)color(1,0,0,1)`.
 
+use std::fs;
+use std::path::Path;
+
 use a3_formats::paa::{Image, Paa};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use paint_core::mips;
+use paint_ui::lettering::read_png;
 
 use crate::game_files::GameFiles;
 
@@ -41,6 +46,38 @@ pub fn load(files: &GameFiles, path: &str, wanted: Use) -> Result<Texture> {
     let data = files.read(&found)?;
     let images = decode(&data, has_transparency(&found), wanted);
     images.map(Texture::Image).with_context(|| format!("could not read {found}"))
+}
+
+/// A texture of the user's own, a `.paa` or `.png`: the image and, for [`Use::Context`], its smaller versions.
+pub fn load_file(path: &Path, wanted: Use) -> Result<Vec<Image>> {
+    let read = || -> Result<_> {
+        let data = fs::read(path)?;
+        if has_ending(path, "paa") {
+            return decode(&data, has_transparency(&path.to_string_lossy().to_lowercase()), wanted);
+        }
+        ensure!(has_ending(path, "png"), "only .paa and .png files can be used");
+        let (pixels, size) = read_png(&data)?;
+        ensure!(
+            size.iter().all(|side| side.is_power_of_two() && *side <= SLOT_SIZE),
+            "it is {} x {}; the sides of a texture must be powers of two up to {SLOT_SIZE}, such as 2048",
+            size[0],
+            size[1]
+        );
+        let image =
+            |(pixels, [width, height]): (Vec<_>, [u32; 2])| Image { width, height, rgba: pixels.into_flattened() };
+        Ok(match wanted {
+            Use::Slot => vec![image((pixels, size))],
+            Use::Context => {
+                let fits = |(_, size): &(Vec<_>, [u32; 2])| size[0].max(size[1]) <= CONTEXT_SIZE;
+                mips::chain(pixels, size).into_iter().filter(fits).map(image).collect()
+            }
+        })
+    };
+    read().with_context(|| format!("could not use {}", path.display()))
+}
+
+fn has_ending(path: &Path, ending: &str) -> bool {
+    path.extension().is_some_and(|other| other.eq_ignore_ascii_case(ending))
 }
 
 fn decode(data: &[u8], keep_alpha: bool, wanted: Use) -> Result<Vec<Image>> {

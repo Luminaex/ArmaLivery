@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/a3-formats", "crates/paint-core", "crates/armalivery"]
+members = ["crates/a3-formats", "crates/paint-core", "crates/paint-ui", "crates/armalivery"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ repository = "https://github.com/Luminaex/ArmaLivery"
 [workspace.dependencies]
 a3-formats = { path = "crates/a3-formats" }
 paint-core = { path = "crates/paint-core" }
+paint-ui = { path = "crates/paint-ui" }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 eframe = { version = "=0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu"] }
 egui_dock = "=0.23.0"

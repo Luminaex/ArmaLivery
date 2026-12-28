@@ -15,9 +15,27 @@ use crate::effects::Effects;
 use crate::placed::{Content, Placed};
 use crate::tiles::{Pixel, TILE_PIXELS, tile_count};
 
-const FORMAT: &str = "ArmaLivery project";
-/// What projects said before the program was given its name.
-const FORMER_FORMAT: &str = "ArmaPaint project";
+/// Whose projects they are. Each program has its own, as they say nothing to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format {
+    /// The program's name, which is in the file.
+    pub program: &'static str,
+    /// What the program was called before, if projects from then can still be read.
+    pub former: Option<&'static str>,
+    /// Of the files' names, without the dot.
+    pub ending: &'static str,
+}
+
+impl Format {
+    fn mark(self) -> String {
+        format!("{} project", self.program)
+    }
+
+    fn is_mark(self, text: &str) -> bool {
+        text == self.mark() || self.former.is_some_and(|former| text == format!("{former} project"))
+    }
+}
+
 const VERSION: u32 = 5;
 /// The oldest version that can still be read. It had one layer, without a blend mode, that could not be hidden. Version 2
 /// had no effects, texts and pictures, before version 4 all slots were those of one class, and
@@ -87,7 +105,7 @@ fn picture_name(layer: usize) -> String {
 }
 
 /// `class`: what is open with the document.
-pub fn save(document: &Document, class: &str, to: impl Write + Seek) -> Result<()> {
+pub fn save(format: Format, document: &Document, class: &str, to: impl Write + Seek) -> Result<()> {
     let slot = |slot: &Slot| {
         let ([width, height], origin) = (slot.size(), Some(slot.origin.clone()));
         SlotDescription { name: slot.name.clone(), width, height, origin }
@@ -102,7 +120,7 @@ pub fn save(document: &Document, class: &str, to: impl Write + Seek) -> Result<(
         tiles: layer.tiles().map(|(slot, tile, _)| (slot, tile)).collect(),
     };
     let description = Description {
-        format: FORMAT.into(),
+        format: format.mark(),
         version: VERSION,
         class: class.into(),
         slots: document.slots().iter().map(slot).collect(),
@@ -142,17 +160,18 @@ pub struct Project<R> {
 }
 
 impl<R: Read + Seek> Project<R> {
-    pub fn open(from: R) -> Result<Self> {
-        let mut zip = ZipArchive::new(from).context("this is not an ArmaLivery project, or it is damaged")?;
-        let description: Description =
-            read_description(zip.by_name(DESCRIPTION).context("this is not an ArmaLivery project")?)
-                .context("the project's description is damaged")?;
-        ensure!([FORMAT, FORMER_FORMAT].contains(&description.format.as_str()), "this is not an ArmaLivery project");
+    pub fn open(format: Format, from: R) -> Result<Self> {
+        let is_none = format!("this is not an {}", format.mark());
+        let mut zip = ZipArchive::new(from).with_context(|| format!("{is_none}, or it is damaged"))?;
+        let description: Description = read_description(zip.by_name(DESCRIPTION).with_context(|| is_none.clone())?)
+            .context("the project's description is damaged")?;
+        ensure!(format.is_mark(&description.format), "{is_none}");
         let version = description.version;
         ensure!(
             (OLDEST_VERSION..=VERSION).contains(&version),
-            "the project was made by another version of ArmaLivery (its format is {version}; this one reads \
-             {OLDEST_VERSION} to {VERSION})"
+            "the project was made by another version of {} (its format is {version}; this one reads {OLDEST_VERSION} to \
+             {VERSION})",
+            format.program
         );
         Ok(Self { zip, description })
     }
@@ -241,6 +260,7 @@ mod tests {
     use super::*;
     use crate::{Brush, Dab, Ink, Stroke, Surface, Tip};
 
+    const FORMAT: Format = Format { program: "ArmaLivery", former: Some("ArmaPaint"), ending: "armalivery" };
     const SIZES: [[u32; 2]; 2] = [[1024, 512], [128, 128]];
 
     fn slots(base: Pixel) -> Vec<Slot> {
@@ -267,14 +287,14 @@ mod tests {
 
     fn saved(document: &Document) -> Vec<u8> {
         let mut file = Cursor::new(Vec::new());
-        save(document, "C_Test_F", &mut file).unwrap();
+        save(FORMAT, document, "C_Test_F", &mut file).unwrap();
         file.into_inner()
     }
 
     #[test]
     fn a_project_comes_back_as_it_was_saved() {
         let document = painted();
-        let project = Project::open(Cursor::new(saved(&document))).unwrap();
+        let project = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap();
         assert_eq!(project.class(), "C_Test_F");
         assert_eq!((project.slot_size("camo1"), project.slot_size("clan")), (Some(SIZES[1]), None));
         let opened = project.into_document(slots([50, 60, 70, 255])).unwrap();
@@ -294,7 +314,7 @@ mod tests {
         document.add_layer();
         document.select_layer(1);
         document.commit();
-        let opened = Project::open(Cursor::new(saved(&document))).unwrap();
+        let opened = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap();
         let mut opened = opened.into_document(slots([50, 60, 70, 255])).unwrap();
         let settings = |document: &Document| {
             let layers = document.layers().iter();
@@ -321,7 +341,7 @@ mod tests {
         let mut document = painted();
         document.set_slots(of(slots([50, 60, 70, 255]), ["camo0", "camo1"]));
         let file = saved(&document);
-        let open = || Project::open(Cursor::new(file.clone())).unwrap();
+        let open = || Project::open(FORMAT, Cursor::new(file.clone())).unwrap();
         let known = open().known_slots();
         assert_eq!(
             known.iter().map(|(origin, size)| (origin.key.as_str(), origin.number, *size)).collect::<Vec<_>>(),
@@ -362,7 +382,7 @@ mod tests {
                 .to_vec()
         };
         let file = saved(&document);
-        let mut opened = Project::open(Cursor::new(file.clone())).unwrap().into_document(slots()).unwrap();
+        let mut opened = Project::open(FORMAT, Cursor::new(file.clone())).unwrap().into_document(slots()).unwrap();
         opened.set_surface(Arc::new(a_box()));
         assert!((0..3).all(|slot| opened.flatten(slot) == document.flatten(slot)));
         for (a, b) in opened.layers().iter().zip(document.layers()) {
@@ -374,7 +394,7 @@ mod tests {
         let mut older = crate::Placed::clone(document.layers()[1].object().unwrap());
         older.view = serde_json::json!({ "helpers": false, "glass": true });
         document.change_object(1, older, crate::Rendered { tiles: Vec::new(), is_shared: false });
-        let opened = Project::open(Cursor::new(saved(&document))).unwrap().into_document(slots()).unwrap();
+        let opened = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap().into_document(slots()).unwrap();
         assert_eq!(opened.layers()[1].object().unwrap().view, serde_json::json!({ "glass": true }));
 
         // one that lies on a slot the class does not have
@@ -383,7 +403,7 @@ mod tests {
         nowhere.lie.slot = Some(7);
         let nothing = crate::Rendered { tiles: Vec::new(), is_shared: false };
         document.change_object(1, nowhere, nothing);
-        let error = Project::open(Cursor::new(saved(&document))).unwrap().into_document(slots()).err().unwrap();
+        let error = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap().into_document(slots()).err().unwrap();
         assert!(format!("{error:#}").contains("Crest"), "{error:#}");
     }
 
@@ -391,9 +411,12 @@ mod tests {
     #[test]
     fn a_project_from_phase_2_still_opens() {
         let file = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/phase2.armapaint"));
-        let project = Project::open(Cursor::new(file.as_slice())).unwrap();
+        let project = Project::open(FORMAT, Cursor::new(file.as_slice())).unwrap();
         let description = &project.description;
-        assert_eq!((description.version, description.format.as_str(), project.class()), (1, FORMER_FORMAT, "C_Test_F"));
+        assert_eq!(
+            (description.version, description.format.as_str(), project.class()),
+            (1, "ArmaPaint project", "C_Test_F")
+        );
         let opened = project.into_document(slots([50, 60, 70, 255])).unwrap();
         let expected = painted();
         assert!((0..2).all(|slot| opened.is_painted(slot) && opened.flatten(slot) == expected.flatten(slot)));
@@ -406,10 +429,17 @@ mod tests {
     fn the_game_texture_is_not_in_the_file() {
         // over another texture the unpainted part shows that one
         let file = saved(&painted());
-        let opened = Project::open(Cursor::new(file)).unwrap().into_document(slots([1, 2, 3, 255])).unwrap();
+        let opened = Project::open(FORMAT, Cursor::new(file)).unwrap().into_document(slots([1, 2, 3, 255])).unwrap();
         assert_eq!(opened.flatten(0)[0], [1, 2, 3, 255]);
         let tiles = opened.layers()[0].slots.iter().map(|tiles| tiles.existing().count()).collect::<Vec<_>>();
         assert_eq!(tiles, [2, 1]);
+    }
+
+    #[test]
+    fn a_program_only_opens_its_own() {
+        let other = Format { program: "Other", former: None, ending: "other" };
+        let error = Project::open(other, Cursor::new(saved(&painted()))).err().unwrap();
+        assert_eq!(error.to_string(), "this is not an Other project");
     }
 
     #[test]
@@ -421,7 +451,7 @@ mod tests {
     #[test]
     fn other_textures_and_damaged_files_are_errors() {
         let file = saved(&painted());
-        let open = |file: &[u8]| Project::open(Cursor::new(file.to_vec()));
+        let open = |file: &[u8]| Project::open(FORMAT, Cursor::new(file.to_vec()));
         let mut fewer = slots([0; 4]);
         fewer.pop();
         assert!(open(&file).unwrap().into_document(fewer).err().unwrap().to_string().contains("textures"));

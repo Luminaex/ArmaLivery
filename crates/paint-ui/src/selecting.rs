@@ -9,8 +9,8 @@ use rayon::prelude::*;
 
 use crate::bvh::Ray;
 use crate::gpu::{Gpu, Material};
+use crate::model::{Model, Worn};
 use crate::strokes::Scene;
-use crate::vehicle::{Vehicle, Worn};
 
 /// Over what is selected, while the select tool is in hand: sRGB and alpha. The edge is always marked.
 const TINT: [f32; 4] = [0.25, 0.6, 1.0, 0.22];
@@ -76,10 +76,10 @@ impl Sight<'_> {
         if self.worn.is_some_and(|worn| worn.covers(ray, near)) {
             return false;
         }
-        let Some(hit) = scene.vehicle.pick(ray, scene.display) else { return true };
+        let Some(hit) = scene.model.pick(ray, scene.display) else { return true };
         let normal = scene.surface.normal(triangle);
         // the back of a sheet is seen where it has no other side of its own
-        let is_side_seen = normal.dot(ray.direction) < 0.0 || scene.vehicle.mesh.normal(hit.triangle).dot(normal) > 0.0;
+        let is_side_seen = normal.dot(ray.direction) < 0.0 || scene.model.mesh.normal(hit.triangle).dot(normal) > 0.0;
         hit.distance >= near && is_side_seen
     }
 }
@@ -132,7 +132,7 @@ pub struct SelectionMarks {
 }
 
 impl SelectionMarks {
-    pub fn new(gpu: &Gpu, vehicle: &Vehicle, selection: &Arc<Selection>) -> Self {
+    pub fn new(gpu: &Gpu, model: &Model, selection: &Arc<Selection>) -> Self {
         let slot = |slot| {
             selection.is_on(slot).then(|| {
                 let mask = gpu.mask(&selection.levels(slot));
@@ -140,7 +140,7 @@ impl SelectionMarks {
                 [[r, g, b, 0.0], TINT].map(|colour| gpu.material(Some(&mask), colour, 0.0))
             })
         };
-        Self { selection: selection.clone(), slots: (0..vehicle.slots.len()).map(slot).collect() }
+        Self { selection: selection.clone(), slots: (0..model.slots.len()).map(slot).collect() }
     }
 
     /// `tinted`: not only the edge.

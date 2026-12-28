@@ -1,7 +1,6 @@
 //! Tests that read the installed game. Run by hand:
 //! `cargo test --release -- --ignored --nocapture`
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -14,7 +13,7 @@ use anyhow::{Result, ensure};
 use eframe::egui::{
     self, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, pos2, vec2,
 };
-use eframe::{egui_wgpu, wgpu};
+use eframe::wgpu;
 use glam::Vec3;
 use paint_core::{Blend, BuiltIn, Content, Document, OutlineEffect, Picture, Pixel, Placed, ShadowEffect, Text};
 use rayon::prelude::*;
@@ -24,21 +23,23 @@ use crate::brushes::{BrushSettings, TipName};
 use crate::camera::View;
 use crate::canvas::{Canvas, Kind};
 use crate::catalogue::{Catalogue, Category, Subject};
+use crate::controls::Buttons;
 use crate::game_files::GameFiles;
-use crate::gpu::{DEPTH_BITS, Gpu, SAMPLES};
 use crate::kept::Kept;
 use crate::local_data::Places;
-use crate::mesh::{Hidden, Mesh, SQUAD_LOGO};
-use crate::moving::PartState;
-use crate::selecting::Shape;
-use crate::settings::{Buttons, Settings};
+use crate::mesh::{Hidden, Mesh, PartState, SQUAD_LOGO};
+use crate::model::Display;
+use crate::own_model::{self, Purpose, Setup};
+use crate::settings::Settings;
 use crate::tasks::{Dialog, Next};
 use crate::textures::{Texture, Use};
-use crate::transforming::Placement;
 use crate::update::tests::Fake;
 use crate::update::{Release, Releases};
-use crate::vehicle::{Display, Vehicle};
+use crate::vehicle::Vehicle;
 use crate::{family, layouts, live, steam, textures, turntable};
+use paint_ui::selecting::Shape;
+use paint_ui::testing::OffScreen;
+use paint_ui::transforming::Placement;
 
 fn catalogue() -> Catalogue {
     Catalogue::load(GameFiles::index(&steam::find_arma().unwrap(), index()).unwrap()).unwrap()
@@ -88,7 +89,7 @@ fn every_class_can_be_read() {
 fn every_vehicle_model_can_be_opened() {
     let catalogue = catalogue();
     let screen = OffScreen::new(SIZE);
-    let gpu = Gpu::new(screen.state.device.clone(), screen.state.queue.clone(), screen.state.target_format).unwrap();
+    let gpu = screen.gpu();
     let mut models = BTreeSet::new();
     let listed =
         catalogue.objects.iter().filter(|object| object.is_listed && object.category.subject() == Subject::Vehicle);
@@ -120,7 +121,7 @@ fn every_uniform_and_backpack_can_be_opened() {
     let twice: Vec<_> = catalogue.objects.iter().filter(|o| !names.insert(o.class.to_lowercase())).collect();
     assert!(twice.is_empty(), "{} names two things", twice[0].class);
     let screen = OffScreen::new(SIZE);
-    let gpu = Gpu::new(screen.state.device.clone(), screen.state.queue.clone(), screen.state.target_format).unwrap();
+    let gpu = screen.gpu();
     let start = Instant::now();
     let mut failed = Vec::new();
     for subject in [Subject::Uniform, Subject::Backpack] {
@@ -140,7 +141,7 @@ fn every_uniform_and_backpack_can_be_opened() {
                 for problem in &vehicle.problems {
                     println!("  {}: {problem}", object.class);
                 }
-                if subject == Subject::Uniform { stands_properly(&vehicle.mesh) } else { is_on_the_back(&vehicle.mesh) }
+                if subject == Subject::Uniform { stands_properly(&vehicle) } else { is_on_the_back(&vehicle.mesh) }
             });
             if let Err(error) = opened {
                 failed.push(format!("{}: {error:#}", object.class));
@@ -155,12 +156,13 @@ fn every_uniform_and_backpack_can_be_opened() {
     assert!(failed.is_empty());
 }
 
-fn stands_properly(mesh: &Mesh) -> Result<()> {
+fn stands_properly(vehicle: &Vehicle) -> Result<()> {
+    let mesh = &vehicle.mesh;
     let size = mesh.max - mesh.min;
     ensure!((1.2..2.2).contains(&size.y) && size.x < 2.0 && size.z < 1.0, "is {size} m large");
     let bounds = |part: &str| {
         let of_part =
-            (0..mesh.triangles.len()).filter(|&t| mesh.parts.name(t).is_some_and(|name| name.starts_with(part)));
+            (0..mesh.triangles.len()).filter(|&t| vehicle.parts.name(t).is_some_and(|name| name.starts_with(part)));
         of_part.flat_map(|t| mesh.corners(t)).fold((Vec3::MAX, Vec3::MIN), |(min, max), p| (min.min(p), max.max(p)))
     };
     for (side, sign) in [("left", -1.0), ("right", 1.0)] {
@@ -176,7 +178,7 @@ fn stands_properly(mesh: &Mesh) -> Result<()> {
 }
 
 /// Models are made around the hips, and bags in the same space as the soldiers.
-fn is_on_the_back(mesh: &Mesh) -> Result<()> {
+fn is_on_the_back(mesh: &paint_ui::mesh::Mesh) -> Result<()> {
     let (size, middle) = (mesh.max - mesh.min, (mesh.max + mesh.min) / 2.0);
     ensure!(size.max_element() < 2.0, "is {size} m large");
     ensure!(middle.z > 0.0 && (-0.2..0.6).contains(&middle.y), "is at {middle}");
@@ -659,7 +661,7 @@ fn paints_the_squad_logo() {
     );
     let vehicle = window.opened().vehicle.clone();
     let document = &window.opened().canvas.document;
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.mesh.has_logo_plates, document).unwrap();
+    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
     drop(vehicle);
     let manifest = sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt");
     assert!(fs::read_to_string(manifest).unwrap().contains(r#"["clan","live\1_clan_ca.paa"]"#));
@@ -879,7 +881,9 @@ fn recovers_painting_after_a_crash() {
     drop(window);
 
     let mut window = Window::open_in("C_Hatchback_01_F", autosaves.parent().unwrap().to_owned());
-    let Some(Dialog::Recover(orphans, _)) = &window.panels().dialog else { panic!("nothing is offered") };
+    let Some(Dialog::Recover(paint_ui::autosave::Recovery { orphans, .. })) = &window.panels().dialog else {
+        panic!("nothing is offered")
+    };
     assert_eq!((orphans.len(), orphans[0].about.project.as_ref()), (1, Some(&project)));
     (0..30).for_each(|_| window.frame(vec![]));
     let picture = std::env::temp_dir().join("ArmaLiveryScratch").join("recovery.png");
@@ -922,7 +926,7 @@ fn every_moving_part_opens() {
         }
         moving += 1;
         println!("{}", object.class);
-        let bounds = |mesh: &Mesh, part: usize| {
+        let bounds = |mesh: &paint_ui::mesh::Mesh, part: usize| {
             let groups = mesh.groups.iter().filter(|group| group.parts.iter().any(|used| used.part == part));
             let corners = groups.flat_map(|group| group.triangles.clone()).flat_map(|t| mesh.corners(t));
             corners.fold((Vec3::MAX, Vec3::MIN), |(min, max), p| (min.min(p), max.max(p)))
@@ -999,10 +1003,11 @@ fn paints_what_the_doors_cover() {
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("parts");
     fs::create_dir_all(&folder).unwrap();
     let mesh = &window.opened().vehicle.mesh;
-    println!("{:?}", mesh.rig.parts.iter().map(|part| &part.name).collect::<Vec<_>>());
-    let door = mesh.rig.parts.iter().position(|part| part.name == "Right door").unwrap();
+    let parts = &window.opened().vehicle.rig.parts;
+    println!("{:?}", parts.iter().map(|part| &part.name).collect::<Vec<_>>());
+    let door = parts.iter().position(|part| part.name == "Right door").unwrap();
     // look straight at it
-    let in_door = |mesh: &Mesh, t: usize| mesh.group_of(t).parts.iter().any(|used| used.part == door);
+    let in_door = |mesh: &paint_ui::mesh::Mesh, t: usize| mesh.group_of(t).parts.iter().any(|used| used.part == door);
     let corners = (0..mesh.triangles.len()).filter(|&t| in_door(mesh, t)).flat_map(|t| mesh.corners(t));
     let (min, max) = corners.fold((Vec3::MAX, Vec3::MIN), |(min, max), p| (min.min(p), max.max(p)));
     let camera = &mut window.panels().open.as_mut().unwrap().model_view.camera;
@@ -1090,7 +1095,7 @@ fn mirrors_and_clones_on_a_real_vehicle() {
     };
     let colour = |window: &Window, at: Vec3, normal: Vec3| {
         let (opened, display) =
-            (window.opened(), Display { parts: window.opened().vehicle.mesh.rig.start(), ..Default::default() });
+            (window.opened(), Display { parts: window.opened().vehicle.rig.start(), ..Default::default() });
         let found = opened.vehicle.nearest(at, normal, 0.05, 0, &display);
         let found = found.unwrap_or_else(|| panic!("nothing at {at} that faces {normal}"));
         let uvs = opened.vehicle.mesh.corner_uvs(found.triangle);
@@ -1655,6 +1660,13 @@ fn puts_texts_and_pictures_on_real_vehicles() {
         window.key(Key::B, Modifiers::NONE);
         window.click(on);
         assert!(window.panels().error.as_ref().is_some_and(|error| error.contains("turn it into paint")));
+        window.panels().error = None;
+        window.key(Key::M, Modifiers::NONE);
+        window.drag(on - vec2(30.0, 30.0), on + vec2(30.0, 30.0));
+        window.key(Key::Delete, Modifiers::NONE);
+        assert!(window.panels().error.take().is_some_and(|error| error.contains("turn it into paint")));
+        window.change(|document| document.select(None));
+        window.key(Key::B, Modifiers::NONE);
         window.change(Document::turn_into_paint);
         assert!(flat(&window) == shown);
         look_from(&mut window, View::Left);
@@ -2012,12 +2024,43 @@ fn layers_are_shown_alone_and_have_a_menu() {
     window.key(Key::Enter, Modifiers::NONE);
     window.frame(vec![]);
     assert_eq!(names(&window), ["Layer 1", "Layer 2", "Stripes"]);
-    choose(&mut window, "Stripes", "Delete");
-    choose(&mut window, "Layer 2", "Delete");
+    choose(&mut window, "Stripes", "Delete layer");
+    choose(&mut window, "Layer 2", "Delete layer");
     assert_eq!(names(&window), ["Layer 1"]);
-    choose(&mut window, "Layer 1", "Delete");
+    choose(&mut window, "Layer 1", "Delete layer");
     assert!(matches!(window.panels().dialog, Some(Dialog::DeleteLastLayer)));
     assert_eq!(window.panels().error, None);
+    window.click_label("Cancel");
+
+    // with something selected, only the paint in it goes, and no layer
+    let painted = flat(&window);
+    let slot = window.opened().slot;
+    window.key(Key::M, Modifiers::NONE);
+    window.drag(door - vec2(20.0, 40.0), door + vec2(60.0, 60.0));
+    assert!(window.opened().canvas.document.selection().is_some());
+    window.key(Key::Delete, Modifiers::NONE);
+    window.frame(vec![]);
+    window.screen.save(&folder.join("deleted_selected.png"));
+    assert!(window.panels().dialog.is_none() && names(&window) == ["Layer 1"]);
+    assert!(window.opened().canvas.document.is_painted(slot), "the rest of the line stays");
+    let rest = flat(&window);
+    assert!(rest != painted);
+    window.change(Document::add_layer);
+    window.key(Key::Delete, Modifiers::NONE);
+    assert!(window.panels().error.take().unwrap().contains("no paint within the selection"));
+    (0..2).for_each(|_| window.key(Key::Z, Modifiers::COMMAND));
+    assert!(flat(&window) == painted);
+    choose(&mut window, "Layer 1", "Delete selected paint");
+    assert!(flat(&window) == rest && window.panels().error.is_none());
+    window.key(Key::Z, Modifiers::COMMAND);
+    window.click_label("Delete selected");
+    assert!(flat(&window) == rest);
+    choose(&mut window, "Layer 1", "Delete layer");
+    assert!(matches!(window.panels().dialog, Some(Dialog::DeleteLastLayer)));
+    window.click_label("Cancel");
+    window.key(Key::D, Modifiers::COMMAND);
+    window.key(Key::Delete, Modifiers::NONE);
+    assert!(matches!(window.panels().dialog, Some(Dialog::DeleteLastLayer)));
 }
 
 /// Alt and the right button change the brush in both views and do not move them.
@@ -2467,7 +2510,7 @@ fn draws_the_pictures_for_the_readme() {
 fn facings(window: &Window, before: &[Vec<Pixel>], after: &[Vec<Pixel>]) -> [usize; 3] {
     let mut out = [0; 3];
     let opened = window.opened();
-    let display = &Display { parts: opened.vehicle.mesh.rig.start(), ..Default::default() };
+    let display = &Display { parts: opened.vehicle.rig.start(), ..Default::default() };
     for (slot, (before, after)) in before.iter().zip(after).enumerate() {
         let [width, _] = opened.vehicle.slots[slot].size;
         let changed: Vec<_> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
@@ -2588,7 +2631,7 @@ fn classes_whose_first_texture_is_laid_out_alike_are_a_family() {
 }
 
 /// Where the places of a slot's texture are on the model, in a grid over the texture. A place can be on several.
-fn places_on_model(mesh: &Mesh, slot: usize) -> Vec<Vec<Vec3>> {
+fn places_on_model(mesh: &paint_ui::mesh::Mesh, slot: usize) -> Vec<Vec<Vec3>> {
     let mut places = vec![Vec::new(); GRID * GRID];
     let groups = mesh.groups.iter().filter(|group| group.slot == Some(slot));
     for triangle in groups.flat_map(|group| group.triangles.clone()) {
@@ -2800,7 +2843,7 @@ fn paint_goes_from_one_colour_to_another() {
     assert!(!code.contains("(B_Truck") && !code.contains("\\b_truck"), "files of one colour have names of their own");
     let sent = folder.join("profile");
     let (vehicle, document) = (window.opened().vehicle.clone(), &window.opened().canvas.document);
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.mesh.has_logo_plates, document).unwrap();
+    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
     let manifest = fs::read_to_string(sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt")).unwrap();
     assert!(manifest.contains(OLIVE) && manifest.contains(".paa"), "{manifest}");
 
@@ -2884,7 +2927,7 @@ fn as_version_4(from: &Path, to: &Path) {
 fn every_colour_can_follow_another() {
     let catalogue = catalogue();
     let screen = OffScreen::new(SIZE);
-    let gpu = Gpu::new(screen.state.device.clone(), screen.state.queue.clone(), screen.state.target_format).unwrap();
+    let gpu = screen.gpu();
     let mut count = 0;
     let mut resized = BTreeSet::new();
     for family in catalogue.families.iter().filter(|family| family.colour_count() > 1) {
@@ -3022,7 +3065,7 @@ fn variants_share_their_paint() {
     // the test mission gets what the open variant has
     let sent = folder.join("profile");
     let (vehicle, document) = (window.opened().vehicle.clone(), &window.opened().canvas.document);
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.mesh.has_logo_plates, document).unwrap();
+    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
     let manifest = fs::read_to_string(sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt")).unwrap();
     println!("{manifest}");
     assert!(manifest.contains(COVERED) && manifest.matches(".paa").count() == 2);
@@ -3140,6 +3183,204 @@ fn a_newer_version_is_offered_and_installed() {
     assert_eq!(fs::read(&program).unwrap(), b"new program");
 }
 
+/// A model that the test makes itself: chosen textures, paint, project, export, and what happens when files go or change.
+#[test]
+#[ignore = "reads the installed game"]
+fn paints_a_model_of_the_users_own() {
+    use own_model::tests::{van, write_png};
+    let base = std::env::temp_dir().join("ArmaLiveryScratch").join("own_model");
+    if base.exists() {
+        fs::remove_dir_all(&base).unwrap();
+    }
+    let addon = base.join("my").join("van");
+    let (model, body) = (addon.join("van.p3d"), addon.join("data").join("body_co.png"));
+    write_png(&body, [512, 256], [40, 90, 160, 255]);
+    fs::write(&model, van()).unwrap();
+    let mut window = Window::start(None, base.join("data"), SIZE);
+    while window.app.panels().is_none() {
+        window.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let settle = |window: &mut Window| (0..12).for_each(|_| window.frame(vec![]));
+    let has_text =
+        |window: &Window, wanted: &str| window.screen.texts.borrow().iter().any(|(text, _)| text.contains(wanted));
+    settle(&mut window);
+    window.screen.save(&base.join("0_start.png"));
+    window.drop_files(&[&model]);
+    window.wait();
+    settle(&mut window);
+    assert!(matches!(window.panels().dialog, Some(Dialog::OwnModel(_))));
+    assert!(has_text(&window, "body_co.png, 512 x 256") && has_text(&window, "roof.tga was not found"));
+    window.screen.save(&base.join("1_textures.png"));
+    window.click_label("Open");
+    window.wait();
+    settle(&mut window);
+    window.screen.save(&base.join("2_opened.png"));
+    let names = |window: &Window| -> Vec<_> {
+        window.opened().canvas.document.slots().iter().map(|slot| (slot.name.clone(), slot.size())).collect()
+    };
+    let blank = [2048; 2];
+    let expected = [("camo1, body_co.paa", [512, 256]), ("camo2", blank), ("camo10", blank), ("roof.tga", blank)];
+    assert_eq!(names(&window), expected.map(|(name, size)| (name.to_owned(), size)));
+
+    // on the 3D view, whatever is in its middle
+    window.drag(pos2(450.0, 500.0), pos2(560.0, 480.0));
+    let painted = |window: &Window| -> Vec<usize> {
+        let document = &window.opened().canvas.document;
+        (0..document.slots().len()).filter(|&slot| document.is_painted(slot)).collect()
+    };
+    let slots = painted(&window);
+    assert!(!slots.is_empty(), "nothing was painted");
+    // and on the texture of the sides
+    window.drag(pos2(1200.0, 330.0), pos2(1300.0, 330.0));
+    assert!(painted(&window).contains(&0), "{:?}", painted(&window));
+    window.screen.save(&base.join("3_painted.png"));
+    let ctx = window.ctx.clone();
+    window.panels().send_to_game(&ctx);
+    assert!(window.panels().error.take().unwrap().contains("in the game"));
+
+    let looks = flat(&window);
+    let project = base.join("van.armalivery");
+    window.panels().save_to(&ctx, project.clone(), None);
+    window.wait();
+    let own_folder = addon.join("data");
+    window.panels().export_to(&ctx, &own_folder);
+    assert!(window.panels().error.take().unwrap().contains("lies under your paint"));
+    let out = base.join("out");
+    fs::create_dir_all(&out).unwrap();
+    window.panels().export_to(&ctx, &out);
+    window.wait();
+    settle(&mut window);
+    window.screen.save(&base.join("4_exported.png"));
+    assert!(has_text(&window, "body_co.paa") && !has_text(&window, "Copy the code"));
+    let count = fs::read_dir(&out).unwrap().count();
+    assert_eq!(count, painted(&window).len() * 2, "a .paa and a .png for each, and nothing else");
+    let data = fs::read(out.join("body_co.paa")).unwrap();
+    let paa = Paa::parse(&data).unwrap().decode(0).unwrap();
+    assert_eq!([paa.width, paa.height], [512, 256]);
+    window.click_label("Close");
+
+    // the project opens again as it was
+    let open = |window: &mut Window| {
+        let ctx = window.ctx.clone();
+        window.panels().request(&ctx, Next::OpenProject(project.clone()));
+        while window.panels().busy.is_some() {
+            window.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle(window);
+    };
+    open(&mut window);
+    assert_eq!(window.panels().error, None);
+    assert!(window.panels().dialog.is_none() && flat(&window) == looks);
+
+    // without the texture it asks, without the model it says so
+    let moved = body.with_file_name("moved.png");
+    fs::rename(&body, &moved).unwrap();
+    open(&mut window);
+    assert!(matches!(&window.panels().dialog, Some(Dialog::OwnModel(setup)) if !setup.is_ready()));
+    assert!(has_text(&window, "body_co.png"));
+    window.screen.save(&base.join("5_missing.png"));
+    window.click_label("Cancel");
+    fs::rename(&moved, &body).unwrap();
+    let away = model.with_extension("away");
+    fs::rename(&model, &away).unwrap();
+    open(&mut window);
+    let error = window.panels().error.take().unwrap();
+    assert!(error.contains("could not open the model") && error.contains("van.p3d"), "{error}");
+
+    // the model was changed: its sides are called something else now, and their paint is kept
+    let mut data = van();
+    for at in 0..data.len() - 6 {
+        if data[at..].starts_with(b"Camo1\0") {
+            data[at..at + 5].copy_from_slice(b"Side1");
+        }
+    }
+    fs::write(&model, data).unwrap();
+    window.click_label("Slots");
+    window.click_label("Model and textures...");
+    window.wait();
+    settle(&mut window);
+    window.screen.save(&base.join("6_changed.png"));
+    assert!(has_text(&window, "The model does not have it any more"));
+    window.click_label("body_co.paa");
+    window.click_label("Apply");
+    window.wait();
+    settle(&mut window);
+    window.screen.save(&base.join("7_applied.png"));
+    let keys: Vec<_> = window.opened().canvas.document.slots().iter().map(|slot| slot.origin.key.clone()).collect();
+    assert_eq!((keys[0].as_str(), keys.last().unwrap().as_str()), ("camo1", r"my\van\data\body_co.paa"));
+    assert!(window.opened().canvas.document.is_painted(0) && window.opened().vehicle.mesh.slots[0].number.is_none());
+    assert!(flat(&window)[0] == looks[0]);
+}
+
+/// Every model that the game's classes have, read as if it were the user's own.
+#[test]
+#[ignore = "reads the installed game"]
+fn the_games_models_can_be_read_as_own_ones() {
+    let catalogue = catalogue();
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("own_binarised");
+    fs::create_dir_all(&folder).unwrap();
+    let models: BTreeSet<_> = catalogue.objects.iter().map(|object| object.model.as_str()).collect();
+    let failed: Vec<_> = models
+        .par_iter()
+        .filter_map(|model| {
+            let path = folder.join(model.replace('\\', "_"));
+            fs::write(&path, catalogue.files.read(model).unwrap()).unwrap();
+            let setup = Setup::look(&catalogue.files, &path, &[], Purpose::New);
+            fs::remove_file(&path).unwrap();
+            setup.err().map(|error| format!("{model}: {error:#}"))
+        })
+        .collect();
+    println!("{} models, {} failed: {failed:#?}", models.len(), failed.len());
+    assert!(failed.is_empty());
+
+    let screen = OffScreen::new(SIZE);
+    let path = folder.join("van.p3d");
+    let object = catalogue.object("B_GEN_Van_02_vehicle_F").unwrap();
+    fs::write(&path, catalogue.files.read(&object.model).unwrap()).unwrap();
+    let setup = Setup::look(&catalogue.files, &path, &[], Purpose::New).unwrap();
+    let (own, slots) = setup.open(&catalogue.files, &screen.gpu()).unwrap();
+    let (known, _) = Vehicle::open(&catalogue, &screen.gpu(), &object.class, None, &[]).unwrap();
+    println!("{:?}", slots.iter().map(|slot| (&slot.name, slot.size())).collect::<Vec<_>>());
+    println!("{:?}", own.problems);
+    let bounds = |mesh: &paint_ui::mesh::Mesh| (mesh.min, mesh.max);
+    println!("{:?} as its own, {:?} as the class", bounds(&own.mesh), bounds(&known.mesh));
+    assert!((own.mesh.max - own.mesh.min).distance(known.mesh.max - known.mesh.min) < 0.5);
+}
+
+/// Binarises a model of the test's own with Bohemia's program, and reads both.
+#[test]
+#[ignore = "needs Arma 3 Tools"]
+fn a_binarised_model_is_read_like_its_source() {
+    let tools = steam::find_arma().unwrap().with_file_name("Arma 3 Tools");
+    let binarize = tools.join("Binarize").join("binarize_x64.exe");
+    if !binarize.exists() {
+        println!("NOT TESTED: {} is not there", binarize.display());
+        return;
+    }
+    let base = std::env::temp_dir().join("ArmaLiveryScratch").join("binarised");
+    let (source, out) = (base.join("source"), base.join("out"));
+    for folder in [&source, &out] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(source.join("van.p3d"), own_model::tests::van()).unwrap();
+    let config = "class CfgSkeletons {};\nclass CfgModels { class van { skeletonName = \"\"; sectionsInherit = \"\"; \
+                  sections[] = {\"camo1\", \"camo2\", \"camo10\"}; }; };\n";
+    fs::write(source.join("model.cfg"), config).unwrap();
+    let mut run = std::process::Command::new(binarize);
+    let textures = format!("-textures={}", base.display());
+    let output = run.arg(textures).args([&source, &out]).arg("van.p3d").current_dir(&base).output().unwrap();
+    println!("{}", output.status);
+    let files = GameFiles::none();
+    let shapes = [&source, &out].map(|folder| {
+        let setup = Setup::look(&files, &folder.join("van.p3d"), &[], Purpose::New).unwrap();
+        setup.triangles_by_part()
+    });
+    assert_eq!(shapes[0].len(), 4);
+    assert_eq!(shapes[0], shapes[1]);
+}
+
 struct Window {
     ctx: egui::Context,
     screen: OffScreen,
@@ -3182,8 +3423,7 @@ impl Window {
 
     fn start_in(class: Option<&str>, data: PathBuf, size: [u32; 2], releases: Releases, program: PathBuf) -> Self {
         let (ctx, screen) = (egui::Context::default(), OffScreen::new(size));
-        let gpu =
-            Gpu::new(screen.state.device.clone(), screen.state.queue.clone(), screen.state.target_format).unwrap();
+        let gpu = screen.gpu();
         let documents = Some(data.with_extension("documents"));
         let places = Places { index: index().to_owned(), documents, data, program, releases };
         let app = App::new(&ctx, gpu, class.map(str::to_owned), places);
@@ -3224,7 +3464,7 @@ impl Window {
     }
 
     fn drop_files(&mut self, paths: &[&Path]) {
-        self.screen.dropped.replace(paths.iter().map(|path| Dropped(path.to_path_buf())).collect());
+        self.screen.drop_files(paths);
         self.frame(vec![]);
     }
 
@@ -3305,136 +3545,6 @@ impl Window {
 
     fn frame(&mut self, events: Vec<Event>) {
         self.app.work_in_background(&self.ctx);
-        self.screen.frame(&self.ctx, &mut self.app, events);
+        self.screen.frame(&self.ctx, |ui| self.app.show(ui), events);
     }
-}
-
-/// Stands in for the window's surface: the same renderer settings, drawing to a texture.
-struct OffScreen {
-    state: egui_wgpu::RenderState,
-    picture: wgpu::Texture,
-    size: [u32; 2],
-    /// What was written where in the last frame.
-    texts: RefCell<Vec<(String, Rect)>>,
-    /// Onto the window, in the next frame.
-    dropped: RefCell<Vec<Dropped>>,
-}
-
-#[derive(Debug)]
-struct Dropped(PathBuf);
-
-impl egui::DroppedFile for Dropped {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        fs::read(&self.0).map_err(|error| error.to_string())
-    }
-}
-
-impl OffScreen {
-    fn new(size: [u32; 2]) -> Self {
-        let config = egui_wgpu::WgpuConfiguration::default();
-        let instance = pollster::block_on(config.wgpu_setup.new_instance());
-        let options = egui_wgpu::RendererOptions {
-            msaa_samples: SAMPLES,
-            depth_stencil_format: egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0),
-            ..Default::default()
-        };
-        let state = pollster::block_on(egui_wgpu::RenderState::create(&config, &instance, None, options)).unwrap();
-        let picture = texture(&state, size, state.target_format, 1);
-        Self { state, picture, size, texts: RefCell::default(), dropped: RefCell::default() }
-    }
-
-    fn frame(&self, ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.size[0] as f32, self.size[1] as f32))),
-            events,
-            dropped_files: self.dropped.take().into_iter().map(|file| Arc::new(file) as _).collect(),
-            time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| app.show(ui));
-        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => {
-                let rect = text.visual_bounding_rect();
-                shape.clip_rect.intersects(rect).then(|| (text.galley.text().to_owned(), rect))
-            }
-            _ => None,
-        });
-        self.texts.replace(texts.collect());
-        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let screen =
-            egui_wgpu::ScreenDescriptor { size_in_pixels: self.size, pixels_per_point: output.pixels_per_point };
-
-        let (device, queue) = (&self.state.device, &self.state.queue);
-        let mut renderer = self.state.renderer.write();
-        for (id, deltas) in &output.textures_delta.set {
-            deltas.iter().for_each(|delta| renderer.update_texture(device, queue, *id, delta));
-        }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        assert!(extra.is_empty());
-        let colour =
-            texture(&self.state, self.size, self.state.target_format, SAMPLES).create_view(&Default::default());
-        let depth = texture(&self.state, self.size, wgpu::TextureFormat::Depth32Float, SAMPLES)
-            .create_view(&Default::default());
-        let picture = self.picture.create_view(&Default::default());
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &colour,
-                depth_slice: None,
-                resolve_target: Some(&picture),
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
-        queue.submit([encoder.finish()]);
-    }
-
-    fn save(&self, path: &Path) {
-        let row = (self.size[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(row * self.size[1]),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.state.device.create_command_encoder(&Default::default());
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
-        let target = wgpu::TexelCopyBufferInfo { buffer: &buffer, layout };
-        encoder.copy_texture_to_buffer(self.picture.as_image_copy(), target, self.picture.size());
-        self.state.queue.submit([encoder.finish()]);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
-        self.state.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-
-        assert_eq!(self.state.target_format, wgpu::TextureFormat::Rgba8Unorm);
-        let bytes = buffer.slice(..).get_mapped_range().unwrap();
-        let lines = bytes.chunks(row as usize).map(|line| &line[..self.size[0] as usize * 4]);
-        let rgb: Vec<u8> = lines.flat_map(|line| line.as_chunks::<4>().0).flat_map(|&[r, g, b, _]| [r, g, b]).collect();
-        let mut png = png::Encoder::new(std::fs::File::create(path).unwrap(), self.size[0], self.size[1]);
-        png.set_color(png::ColorType::Rgb);
-        png.write_header().unwrap().write_image_data(&rgb).unwrap();
-    }
-}
-
-fn texture(state: &egui_wgpu::RenderState, size: [u32; 2], format: wgpu::TextureFormat, samples: u32) -> wgpu::Texture {
-    state.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: samples,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | if samples == 1 { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
-        view_formats: &[],
-    })
 }

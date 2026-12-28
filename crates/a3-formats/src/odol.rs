@@ -24,6 +24,8 @@ pub struct Model<'a> {
     /// as soldiers and backpacks, were made in the same space.
     pub centre: [f32; 3],
     pub animations: Vec<Animation>,
+    /// What each LOD is for: below 1000 the lower the more detailed; the others serve another purpose.
+    pub resolutions: Vec<f32>,
     lods: Vec<Range<usize>>,
 }
 
@@ -123,7 +125,7 @@ impl<'a> Model<'a> {
         r.skip(4)?; // app id
         r.latin1()?; // muzzle flash
         let lod_count = r.count()?;
-        r.skip(lod_count.saturating_mul(4))?; // resolutions
+        let resolutions = (0..lod_count).map(|_| r.f32()).collect::<Result<Vec<_>>>()?;
         let mut o = Odol { data, r };
         let (bones, centre) = o.model_info(lod_count)?;
         let animations = if o.r.bool()? { o.animations()? } else { Vec::new() };
@@ -133,7 +135,7 @@ impl<'a> Model<'a> {
         if let Some(bad) = animations.iter().find(|a| a.bone >= bones.len()) {
             return Err(Error::new(format!("animation {} moves a bone that does not exist", bad.name)));
         }
-        Ok(Self { data, version, bones, centre, animations, lods })
+        Ok(Self { data, version, bones, centre, animations, resolutions, lods })
     }
 
     /// LOD 0 is the most detailed one.
@@ -581,6 +583,7 @@ mod tests {
         assert_eq!(supported_version(&data[..8]), Some(73));
         let model = Model::parse(&data).unwrap();
         assert_eq!((model.bones[1].parent.as_str(), model.centre), ("body", [0.0, 1.5, -0.25]));
+        assert_eq!(model.resolutions, [1.0]);
         assert_eq!(model.animations.iter().map(|animation| animation.bone).collect::<Vec<_>>(), [1, 1]);
         assert_eq!(model.animations[0].effect, Effect::Hide { hide_value: 0.5, unhide_value: -1.0 });
         let (centre, axis) = ([1.0, 2.0, 3.0], [0.0, 1.0, 0.0]);

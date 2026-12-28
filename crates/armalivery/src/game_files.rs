@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::local_data;
+use crate::local_files;
 
 /// The base game and Bohemia's own DLC, in load order. Creator DLC (`.ebo`) is encrypted; Argo is another game.
 const OFFICIAL_FOLDERS: [&str; 12] =
@@ -69,7 +69,7 @@ impl GameFiles {
             })
             .collect::<Result<Vec<_>>>()?;
         if changed {
-            local_data::write(index, &serde_json::to_vec(&pbos)?)?;
+            local_files::write(index, &serde_json::to_vec(&pbos)?)?;
         }
         Ok(Self::from_index(pbos))
     }
@@ -91,6 +91,12 @@ impl GameFiles {
             out.pbos.push((indexed.path, indexed.size));
         }
         out
+    }
+
+    /// As if the game had none.
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self::from_index(Vec::new())
     }
 
     /// The path as this index knows it, for a config value that may leave out the extension.

@@ -10,7 +10,8 @@ use rayon::prelude::*;
 
 use crate::camera::Camera;
 use crate::gpu::{Filter, Globals, Gpu};
-use crate::vehicle::{Display, Vehicle, Worn};
+use crate::model::{Display, Worn};
+use crate::vehicle::Vehicle;
 use crate::whole_file;
 
 pub const SIZE: [u32; 2] = [800, 500];

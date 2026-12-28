@@ -3,12 +3,12 @@
 use eframe::egui::{self, Align2, Key, Sense, Stroke, TextStyle};
 use paint_core::{Blend, Content, Document, Effects, Layer};
 
-use crate::app::{Panels, percent_slider};
-use crate::kept::Kept;
+use crate::editor::{Editor, Wish};
+use crate::model::Opened;
+use crate::open::Open;
 use crate::palettes::{Colour, Palettes};
-use crate::settings::Settings;
-use crate::shortcuts::Action;
-use crate::tasks::Dialog;
+use crate::shortcuts::{Action, Shortcuts};
+use crate::widgets::percent_slider;
 
 /// The menu behind the right button.
 #[derive(Clone, Copy)]
@@ -16,6 +16,7 @@ enum Command {
     Duplicate,
     MergeDown,
     Clear,
+    DeleteSelected,
     Delete,
     Rename,
 }
@@ -23,17 +24,18 @@ enum Command {
 /// What is dragged when a layer is moved: its number.
 struct Dragged(usize);
 
-impl Panels {
+impl<V: Opened> Editor<'_, V> {
     pub fn layers(&mut self, ui: &mut egui::Ui) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = self.open.as_deref() else { return };
         let can_merge = open.canvas.document.can_merge_down();
-        let hint = |settings: &Kept<Settings>, text, action| settings.now.shortcuts.hint(text, action);
+        let has_selection = open.canvas.document.selection().is_some();
+        let hint = |shortcuts: &Shortcuts, text, action| shortcuts.hint(text, action);
         ui.horizontal_wrapped(|ui| {
-            let new = hint(&self.settings, "An empty layer above the chosen one", Action::NewLayer);
+            let new = hint(self.shortcuts, "An empty layer above the chosen one", Action::NewLayer);
             if ui.button("New").on_hover_text(new).clicked() {
                 self.step(Document::add_layer);
             }
-            let duplicate = hint(&self.settings, "A copy of this layer above it", Action::DuplicateLayer);
+            let duplicate = hint(self.shortcuts, "A copy of this layer above it", Action::DuplicateLayer);
             if ui.button("Duplicate").on_hover_text(duplicate).clicked() {
                 self.step(Document::duplicate_layer);
             }
@@ -43,25 +45,31 @@ impl Panels {
             );
             let text = "Make this layer and the one below it a single one. A blend mode of this layer then no longer \
                         changes the game's texture or layers further down. Texts, pictures and effects become paint";
-            if merge.on_hover_text(hint(&self.settings, text, Action::MergeDown)).clicked() {
+            if merge.on_hover_text(hint(self.shortcuts, text, Action::MergeDown)).clicked() {
                 self.merge_down();
             }
-            let delete = hint(&self.settings, "Delete this layer", Action::DeleteLayer);
-            if ui.button("Delete").on_hover_text(delete).clicked() {
-                self.delete_layer();
+            let (label, text) = if has_selection {
+                let text = "Delete the selected paint on this layer. For the whole layer, clear the selection first or \
+                            right click the layer";
+                ("Delete selected", text)
+            } else {
+                ("Delete", "Delete this layer")
+            };
+            if ui.button(label).on_hover_text(hint(self.shortcuts, text, Action::DeleteLayer)).clicked() {
+                self.delete();
             }
         });
         self.active_layer_settings(ui);
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let count = self.open.as_ref().map_or(0, |open| open.canvas.document.layers().len());
+            let count = self.open.as_deref().map_or(0, |open| open.canvas.document.layers().len());
             // the top layer is the first in the list; a change ends it, as the numbers may not be right any more
             for number in (0..count).rev() {
                 if self.layer_row(ui, number) {
                     break;
                 }
             }
-            ui.weak("The game's texture lies under all layers.");
+            ui.weak("The original texture lies under all layers.");
         });
     }
 
@@ -74,18 +82,31 @@ impl Panels {
         });
     }
 
+    /// The selected paint, or the layer when nothing is selected.
+    pub fn delete(&mut self) {
+        let has_selection = |open: &Open<V>| open.canvas.document.selection().is_some();
+        if self.open.as_deref().is_some_and(has_selection) { self.delete_selected() } else { self.delete_layer() }
+    }
+
+    fn delete_selected(&mut self) {
+        self.step(|_| {}); // which puts down what is moved
+        if let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) {
+            *self.error = open.canvas.delete_selected().err().map(|error| format!("{error:#}"));
+        }
+    }
+
     /// Asks first when it is the only one.
     pub fn delete_layer(&mut self) {
-        let Some(open) = self.open.as_ref().filter(|open| !open.canvas.is_painting()) else { return };
+        let Some(open) = self.open.as_deref().filter(|open| !open.canvas.is_painting()) else { return };
         if open.canvas.document.layers().len() == 1 {
-            self.dialog = Some(Dialog::DeleteLastLayer);
+            *self.wish = Some(Wish::DeleteLastLayer);
         } else {
             self.step(Document::delete_layer);
         }
     }
 
     fn active_layer_settings(&mut self, ui: &mut egui::Ui) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = self.open.as_deref() else { return };
         let active = open.canvas.document.active();
         let Layer { mut opacity, blend, .. } = *open.canvas.document.layers()[active];
         ui.horizontal_wrapped(|ui| {
@@ -107,22 +128,22 @@ impl Panels {
                 self.change_live(ui.ctx(), |document| document.change_layer(active, |layer| layer.opacity = opacity));
             }
             let hint = "Outline, shadow and a change of colours for everything on this layer";
-            ui.toggle_value(&mut self.effects_open, "Effects").on_hover_text(hint);
+            ui.toggle_value(self.effects_open, "Effects").on_hover_text(hint);
         });
     }
 
     /// The window with the effects of the chosen layer.
     pub fn effects(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = self.open.as_deref() else { return };
         let active = open.canvas.document.active();
         let layer = &open.canvas.document.layers()[active];
         let (before, title) = (layer.effects, format!("Effects of \"{}\"", layer.name));
-        let (mut effects, mut is_open) = (before, self.effects_open);
+        let (mut effects, mut is_open) = (before, *self.effects_open);
         let window = egui::Window::new(title).id(egui::Id::unique("effects")).open(&mut is_open);
         window.resizable(false).default_pos([480.0, 110.0]).show(ctx, |ui| {
-            effect_settings(ui, &mut effects, &mut self.palettes, &self.remembered.now.colours);
+            effect_settings(ui, &mut effects, self.palettes, self.recent);
         });
-        self.effects_open = is_open;
+        *self.effects_open = is_open;
         if effects != before {
             self.change_live(ctx, |document| document.change_layer(active, |layer| layer.effects = effects));
         }
@@ -134,16 +155,23 @@ impl Panels {
         if response.secondary_clicked() {
             self.step(|document| document.select_layer(number));
         }
-        let Some(document) = self.open.as_ref().map(|open| &open.canvas.document) else { return false };
+        let Some(document) = self.open.as_deref().map(|open| &open.canvas.document) else { return false };
         let (can_merge, is_empty) = (document.can_merge_down(), document.layers()[number].is_empty());
-        let shortcuts = &self.settings.now.shortcuts;
+        let (clear, delete) = if document.selection().is_some() {
+            let clear = (Command::DeleteSelected, "Delete selected paint", Some(Action::DeleteLayer), !is_empty);
+            (clear, (Command::Delete, "Delete layer", None, true))
+        } else {
+            let delete = (Command::Delete, "Delete layer", Some(Action::DeleteLayer), true);
+            ((Command::Clear, "Clear", None, !is_empty), delete)
+        };
+        let shortcuts = self.shortcuts;
         let mut chosen = None;
         response.context_menu(|ui| {
             for (command, label, key, is_possible) in [
                 (Command::Duplicate, "Duplicate", Some(Action::DuplicateLayer), true),
                 (Command::MergeDown, "Merge down", Some(Action::MergeDown), can_merge),
-                (Command::Clear, "Clear", None, !is_empty),
-                (Command::Delete, "Delete", Some(Action::DeleteLayer), true),
+                clear,
+                delete,
                 (Command::Rename, "Rename", None, true),
             ] {
                 let key = key.and_then(|action| shortcuts.of(action)).map_or(String::new(), |key| key.to_string());
@@ -158,9 +186,10 @@ impl Panels {
             Command::Duplicate => self.step(Document::duplicate_layer),
             Command::MergeDown => self.merge_down(),
             Command::Clear => self.step(Document::clear_layer),
+            Command::DeleteSelected => self.delete_selected(),
             Command::Delete => self.delete_layer(),
             Command::Rename => {
-                if let Some(open) = &mut self.open {
+                if let Some(open) = self.open.as_deref_mut() {
                     open.renaming = Some((number, open.canvas.document.layers()[number].name.clone()));
                 }
             }
@@ -170,7 +199,7 @@ impl Panels {
 
     /// Returns whether the numbers of the layers may have changed.
     fn layer_row(&mut self, ui: &mut egui::Ui, number: usize) -> bool {
-        let Some(open) = &mut self.open else { return false };
+        let Some(open) = self.open.as_deref_mut() else { return false };
         let document = &open.canvas.document;
         let (layer, is_active) = (document.layers()[number].clone(), document.active() == number);
         let mut moved = false;
@@ -230,7 +259,7 @@ impl Panels {
                 self.step(|document| document.move_layer(dragged.0, number));
                 moved = true;
             } else if response.double_clicked() {
-                if let Some(open) = &mut self.open {
+                if let Some(open) = self.open.as_deref_mut() {
                     open.renaming = Some((number, layer.name.clone()));
                 }
             } else if response.clicked() {
@@ -246,7 +275,7 @@ impl Panels {
     /// The field for a layer's new name; returns whether this layer is being renamed.
     fn rename_field(&mut self, ui: &mut egui::Ui, number: usize) -> bool {
         let Some((_, name)) =
-            self.open.as_mut().and_then(|open| open.renaming.as_mut()).filter(|(renamed, _)| *renamed == number)
+            self.open.as_deref_mut().and_then(|open| open.renaming.as_mut()).filter(|(renamed, _)| *renamed == number)
         else {
             return false;
         };
@@ -256,7 +285,7 @@ impl Panels {
             return true;
         }
         if ui.input(|input| input.key_pressed(Key::Escape))
-            && let Some(open) = &mut self.open
+            && let Some(open) = self.open.as_deref_mut()
         {
             open.renaming = None;
         }

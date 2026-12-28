@@ -1,4 +1,4 @@
-//! The tools on an opened vehicle: turns the pointer's way over a view into strokes, fills, picked colours, selections and
+//! The tools on an opened model: turns the pointer's way over a view into strokes, fills, picked colours, selections and
 //! moved paint.
 
 use std::sync::Arc;
@@ -6,16 +6,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use paint_core::{
-    Combine, Content, Cutout, Document, Fill, Lie, Placed, Preview, Reach, Selection, Surface, TipImage, Triangle, fill,
+    Combine, Content, Cutout, Document, Fill, Layer, Lie, Placed, Preview, Reach, Selection, Surface, TipImage,
+    Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
 use crate::gpu::Gpu;
+use crate::model::{Display, Model};
 use crate::placing::{self, PlacedBox, Placer, PlacingSettings};
 use crate::selecting::{self, SelectSettings, Shape, Sight};
 use crate::strokes::{ActiveStroke, Cloning, Scene};
 use crate::transforming::{Grip, Handles, Held, Placement, Transforming, to_the_pointer};
-use crate::vehicle::{Display, Vehicle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -64,10 +65,10 @@ impl Tool {
     pub const SIZES: std::ops::RangeInclusive<f32> = 0.002..=5.0;
 
     /// The brush's radius on a target, in metres or texels; `None` where one cannot paint.
-    pub fn radius(&self, vehicle: &Vehicle, target: Target) -> Option<f32> {
+    pub fn radius(&self, model: &Model, target: Target) -> Option<f32> {
         match target {
             Target::Model => Some(self.brush.size / 2.0),
-            Target::Texture(slot) => vehicle.slots[slot].density.map(|density| self.brush.size / 2.0 * density),
+            Target::Texture(slot) => model.slots[slot].density.map(|density| self.brush.size / 2.0 * density),
         }
     }
 
@@ -148,7 +149,7 @@ pub struct Place {
     pub triangle: Option<usize>,
 }
 
-/// The document of an opened vehicle and what it takes to paint it.
+/// The document of an opened model and what it takes to paint it.
 pub struct Canvas {
     pub document: Document,
     preview: Preview,
@@ -192,9 +193,9 @@ enum Action {
 
 /// The scene, with only those parts of the canvas borrowed that it needs.
 macro_rules! scene {
-    ($canvas:expr, $vehicle:expr, $display:expr) => {
+    ($canvas:expr, $model:expr, $display:expr) => {
         Scene {
-            vehicle: $vehicle,
+            model: $model,
             display: $display,
             surface: &$canvas.surface,
             numbers: &$canvas.numbers,
@@ -203,10 +204,27 @@ macro_rules! scene {
     };
 }
 
+/// What cannot be seen is not changed by hand.
+fn ensure_shown(layer: &Layer) -> Result<()> {
+    ensure!(layer.visible, "\"{}\" is hidden: show it or choose another layer", layer.name);
+    ensure!(layer.is_shown(), "\"{}\" has an opacity of 0%, so a change to its paint would not be seen", layer.name);
+    Ok(())
+}
+
+fn ensure_paint(layer: &Layer) -> Result<()> {
+    ensure!(
+        layer.object().is_none(),
+        "\"{}\" is a text or a picture: choose another layer, or turn it into paint with the button \"To paint\" of \
+         the Text or Picture tool",
+        layer.name
+    );
+    Ok(())
+}
+
 impl Canvas {
-    /// `vehicle`: with everything that moves as it is at first.
-    pub fn new(vehicle: &Vehicle, mut document: Document) -> Self {
-        let mesh = &vehicle.mesh;
+    /// `model`: with everything that moves as it is at first.
+    pub fn new(model: &Model, mut document: Document) -> Self {
+        let mesh = &model.mesh;
         let sizes: Vec<_> = document.slots().iter().map(|slot| slot.size()).collect();
         let (mut triangles, mut mesh_numbers) = (Vec::new(), Vec::new());
         let mut numbers = vec![None; mesh.triangles.len()];
@@ -219,11 +237,11 @@ impl Canvas {
             }
         }
         let surface = Arc::new(Surface::new(&sizes, triangles.clone()));
-        if vehicle.elsewhere.is_empty() {
+        if model.elsewhere.is_empty() {
             document.set_surface(surface.clone());
         } else {
             // outlines and shadows stay on the parts of other variants too
-            triangles.extend(&vehicle.elsewhere);
+            triangles.extend(&model.elsewhere);
             document.set_surface(Arc::new(Surface::new(&sizes, triangles)));
         }
         Self {
@@ -244,14 +262,14 @@ impl Canvas {
         }
     }
 
-    /// Follows the vehicle after its parts have moved.
-    pub fn pose(&mut self, vehicle: &Vehicle, display: &Display) {
+    /// Follows the model after its parts have moved.
+    pub fn pose(&mut self, model: &Model, display: &Display) {
         self.settle();
         let mesh_numbers = &self.mesh_numbers;
         // the document keeps the one it has
-        Arc::make_mut(&mut self.surface).pose(|number| vehicle.mesh.corners(mesh_numbers[number]));
+        Arc::make_mut(&mut self.surface).pose(|number| model.mesh.corners(mesh_numbers[number]));
         if let Some((slot, texel)) = self.cloning.source() {
-            self.choose_clone_texel(vehicle, display, slot, texel);
+            self.choose_clone_texel(model, display, slot, texel);
         }
     }
 
@@ -268,7 +286,7 @@ impl Canvas {
     /// An error is something the user should know: why nothing was painted.
     pub fn paint(
         &mut self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         tool: &mut Tool,
         target: Target,
@@ -283,41 +301,41 @@ impl Canvas {
                     } else {
                         self.settle();
                     }
-                    self.action = self.begin(vehicle, tool, target, alt, shift)?;
+                    self.action = self.begin(model, tool, target, alt, shift)?;
                 }
                 Move::To { at, place, pressure } => match &mut self.action {
                     Some(Action::Stroke(active)) if active.target == target => {
                         if place.is_some() && tool.kind == Kind::Brush {
                             self.painted_with = Some(tool.colour);
                         }
-                        let scene = scene!(self, vehicle, display);
+                        let scene = scene!(self, model, display);
                         active.move_to(&scene, &mut self.cloning, place, pressure);
                     }
                     Some(Action::Pick) => {
-                        if let Some((slot, texel)) = place.and_then(|place| texel_at(vehicle, target, &place)) {
+                        if let Some((slot, texel)) = place.and_then(|place| texel_at(model, target, &place)) {
                             let [r, g, b, _] = self.document.colour_at(slot, texel);
                             tool.colour = [r, g, b];
                             if tool.kind == Kind::Text {
-                                self.colour_text(vehicle, display, tool)?;
+                                self.colour_text(model, display, tool)?;
                             }
                         }
                     }
                     Some(Action::CloneSource) => {
                         if let Some(place) = place {
-                            self.choose_clone_source(vehicle, display, target, &place)?;
+                            self.choose_clone_source(model, display, target, &place)?;
                         }
                     }
                     Some(Action::Fill) => {
                         self.action = None;
                         if let Some(place) = place {
-                            self.fill(vehicle, display, tool, target, &place)?;
+                            self.fill(model, display, tool, target, &place)?;
                         }
                     }
                     Some(Action::Select(combine)) => {
                         let combine = *combine;
                         self.action = None;
                         let new = match place {
-                            Some(place) => self.clicked(vehicle, display, tool, target, &place)?,
+                            Some(place) => self.clicked(model, display, tool, target, &place)?,
                             None => None, // beside the model there is nothing to select
                         };
                         self.select(new, combine);
@@ -330,7 +348,7 @@ impl Canvas {
                         _ => points.push(at),
                     },
                     Some(Action::Transform(grip)) => {
-                        let scene = scene!(self, vehicle, display);
+                        let scene = scene!(self, model, display);
                         let Some(transforming) = &mut self.transforming else { continue };
                         if matches!(grip, Grip::New) {
                             *grip = transforming.grip(&scene, target, sight, at, place)?;
@@ -338,16 +356,16 @@ impl Canvas {
                         }
                         transforming.drag(&scene, grip, sight, at, place);
                     }
-                    Some(Action::Object(..)) => self.drag_object(vehicle, display, tool, target, sight, at, place)?,
+                    Some(Action::Object(..)) => self.drag_object(model, display, tool, target, sight, at, place)?,
                     Some(Action::Stroke(_)) | None => {}
                 },
                 Move::End => {
-                    self.place(vehicle, display, tool, true)?;
+                    self.place(model, display, tool, true)?;
                     if let Some(Action::Outline { points, combine }) =
                         self.action.take_if(|a| matches!(a, Action::Outline { .. }))
                     {
                         let slot = if let Target::Texture(slot) = target { Some(slot) } else { None };
-                        let scene = scene!(self, vehicle, display);
+                        let scene = scene!(self, model, display);
                         let new = selecting::outlined(&scene, &self.textures, sight, slot, &points);
                         self.select(new, combine);
                     }
@@ -355,7 +373,7 @@ impl Canvas {
                 }
             }
         }
-        self.place(vehicle, display, tool, false)
+        self.place(model, display, tool, false)
     }
 
     fn select(&mut self, new: Option<Selection>, combine: Combine) {
@@ -365,18 +383,18 @@ impl Canvas {
 
     fn clicked(
         &self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         tool: &Tool,
         target: Target,
         place: &Place,
     ) -> Result<Option<Selection>> {
-        let Some(texel) = texel_at(vehicle, target, place) else { return Ok(None) };
-        let triangles = self.triangles_at(vehicle, display, texel.0, place);
+        let Some(texel) = texel_at(model, target, place) else { return Ok(None) };
+        let triangles = self.triangles_at(model, display, texel.0, place);
         if triangles.is_empty() {
             return Ok(None);
         }
-        selecting::clicked(&scene!(self, vehicle, display), &self.document, &tool.select, &triangles, texel)
+        selecting::clicked(&scene!(self, model, display), &self.document, &tool.select, &triangles, texel)
     }
 
     /// The outline that is being drawn, as [`Sight::at`] gives places.
@@ -384,14 +402,7 @@ impl Canvas {
         if let Some(Action::Outline { points, .. }) = &self.action { Some(points) } else { None }
     }
 
-    fn begin(
-        &mut self,
-        vehicle: &Vehicle,
-        tool: &Tool,
-        target: Target,
-        alt: bool,
-        shift: bool,
-    ) -> Result<Option<Action>> {
+    fn begin(&mut self, model: &Model, tool: &Tool, target: Target, alt: bool, shift: bool) -> Result<Option<Action>> {
         if !self.is_transforming() {
             // what was typed until now is a step of its own
             self.document.commit();
@@ -416,7 +427,7 @@ impl Canvas {
             return Ok(Some(Action::Pick));
         }
         if let Target::Texture(slot) = target
-            && let Some(reason) = vehicle.mesh.slots[slot].unpaintable
+            && let Some(reason) = model.mesh.slots[slot].unpaintable
         {
             bail!("This slot cannot be painted: {reason}");
         }
@@ -425,17 +436,11 @@ impl Canvas {
             return Ok(Some(Action::Object(Grip::New, None)));
         }
         let layer = &self.document.layers()[self.document.active()];
-        ensure!(layer.visible, "\"{}\" is hidden: show it or choose another layer to paint on", layer.name);
-        ensure!(layer.is_shown(), "\"{}\" has an opacity of 0%, so paint on it would not be seen", layer.name);
+        ensure_shown(layer)?;
         if self.edited(tool).is_some() {
             return Ok(Some(Action::Object(Grip::New, None)));
         }
-        ensure!(
-            layer.object().is_none(),
-            "\"{}\" is a text or a picture: choose another layer to paint on, or turn it into paint with the \
-             button \"To paint\" of the Text or Picture tool",
-            layer.name
-        );
+        ensure_paint(layer)?;
         if tool.kind == Kind::Fill {
             return Ok(Some(Action::Fill));
         }
@@ -445,23 +450,23 @@ impl Canvas {
         if tool.kind == Kind::Clone {
             self.cloning.check(target)?;
         }
-        let Some(radius) = tool.radius(vehicle, target) else { return Ok(None) };
+        let Some(radius) = tool.radius(model, target) else { return Ok(None) };
         self.strokes += 1;
-        let stroke = ActiveStroke::new(vehicle, &self.document, tool, target, radius, self.strokes);
+        let stroke = ActiveStroke::new(model, &self.document, tool, target, radius, self.strokes);
         Ok(Some(Action::Stroke(Box::new(stroke))))
     }
 
     /// Paints the dabs that have come together, or what is moved where it is now. `is_over`: the button was released.
-    fn place(&mut self, vehicle: &Vehicle, display: &Display, tool: &mut Tool, is_over: bool) -> Result<()> {
+    fn place(&mut self, model: &Model, display: &Display, tool: &mut Tool, is_over: bool) -> Result<()> {
         if let Some(Action::Object(_, moved)) = &mut self.action {
             let Some(moved) = moved.take() else { return Ok(()) };
             let object = self.document.layers()[self.document.active()].object();
             let mut object = Placed::clone(object.context("the layer has nothing that could be moved")?);
             object.lie = moved.lie;
             object.view = view_for(display, &object.lie);
-            return self.put(vehicle, display, tool, object);
+            return self.put(model, display, tool, object);
         }
-        let scene = scene!(self, vehicle, display);
+        let scene = scene!(self, model, display);
         match (&mut self.action, &mut self.transforming) {
             (Some(Action::Stroke(active)), _) => {
                 active.paint(&mut self.document, &scene, &self.textures, &self.cloning);
@@ -489,7 +494,7 @@ impl Canvas {
     #[allow(clippy::too_many_arguments, reason = "all of them are what the pointer did, as for `paint`")]
     fn drag_object(
         &mut self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         tool: &mut Tool,
         target: Target,
@@ -501,8 +506,8 @@ impl Canvas {
         if matches!(grip, Grip::New) {
             grip = match self.edited(tool).map(|object| PlacedBox::of(object)) {
                 Some(old) => {
-                    let start = old.on(vehicle, target)?;
-                    let scene = scene!(self, vehicle, display);
+                    let start = old.on(model, target)?;
+                    let scene = scene!(self, model, display);
                     let place = place.map(|place| start.place_and_lean(&scene, &place));
                     match start.handles(sight).filter(|_| old.target() == target) {
                         Some(handles) => handles.grip(start, at, place),
@@ -519,10 +524,10 @@ impl Canvas {
                     let (centre, facing) = (place.at, place.normal);
                     let lie = Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides };
                     let mut object = Placed { content, lie, extent: Vec2::ONE, view: view_for(display, &lie) };
-                    let start = PlacedBox::of(&object).on(vehicle, target)?;
+                    let start = PlacedBox::of(&object).on(model, target)?;
                     object.lie = start.lie;
                     object.view = view_for(display, &object.lie);
-                    let scene = scene!(self, vehicle, display);
+                    let scene = scene!(self, model, display);
                     let rendered = self.placer.render(&scene, &self.textures, &mut tool.placing.fonts, &mut object)?;
                     tool.placing.another = false;
                     let start = PlacedBox::of(&object);
@@ -531,14 +536,14 @@ impl Canvas {
                 }
             };
         }
-        let moved = grip.drag(&scene!(self, vehicle, display), sight, at, place);
+        let moved = grip.drag(&scene!(self, model, display), sight, at, place);
         self.action = Some(Action::Object(grip, moved));
         Ok(())
     }
 
     /// Shows a changed text or picture on the chosen layer. It is not a step to undo yet.
-    fn put(&mut self, vehicle: &Vehicle, display: &Display, tool: &mut Tool, mut object: Placed) -> Result<()> {
-        let scene = scene!(self, vehicle, display);
+    fn put(&mut self, model: &Model, display: &Display, tool: &mut Tool, mut object: Placed) -> Result<()> {
+        let scene = scene!(self, model, display);
         let rendered = self.placer.render(&scene, &self.textures, &mut tool.placing.fonts, &mut object)?;
         self.shared = rendered.is_shared.then_some(object.lie);
         self.document.change_object(self.document.active(), object, rendered);
@@ -554,7 +559,7 @@ impl Canvas {
     /// Changes the text or picture in hand. It is not a step to undo before [`Document::commit`].
     pub fn change_object(
         &mut self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         tool: &mut Tool,
         change: impl FnOnce(&mut Placed),
@@ -568,7 +573,7 @@ impl Canvas {
         );
         let active = self.document.active();
         let (old_name, name) = (placing::name_of(&old.content), placing::name_of(&object.content));
-        self.put(vehicle, display, tool, object)?;
+        self.put(model, display, tool, object)?;
         // unless the layer was given a name
         if self.document.layers()[active].name == old_name && old_name != name {
             self.document.change_layer(active, |layer| layer.name = name);
@@ -577,16 +582,16 @@ impl Canvas {
     }
 
     /// Lets the text or picture lie on what is shown now.
-    pub fn use_view(&mut self, vehicle: &Vehicle, display: &Display, tool: &mut Tool) -> Result<()> {
-        self.change_object(vehicle, display, tool, |object| object.view = view_for(display, &object.lie))
+    pub fn use_view(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
+        self.change_object(model, display, tool, |object| object.view = view_for(display, &object.lie))
     }
 
     /// Gives the text the colour that was picked.
-    fn colour_text(&mut self, vehicle: &Vehicle, display: &Display, tool: &mut Tool) -> Result<()> {
+    fn colour_text(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
         let colour = tool.colour;
         tool.placing.text.colour = colour;
         let picking = self.action.take();
-        let result = self.change_object(vehicle, display, tool, |object| {
+        let result = self.change_object(model, display, tool, |object| {
             if let Content::Text(text) = &mut object.content {
                 text.colour = colour;
             }
@@ -598,7 +603,7 @@ impl Canvas {
     /// Gets the box of the transform tool ready for a view. `is_still`: the camera is not being moved.
     pub fn prepare_transform(
         &mut self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         target: Target,
         sight: &Sight<'_>,
@@ -610,7 +615,7 @@ impl Canvas {
         }
         self.transforming.take_if(|transforming| !transforming.is_current(&self.document));
         let transforming = self.transforming.get_or_insert_with(|| Transforming::new(&self.document));
-        transforming.look_from(&scene!(self, vehicle, display), target, sight, is_still);
+        transforming.look_from(&scene!(self, model, display), target, sight, is_still);
     }
 
     /// Whether paint has been moved by the transform tool and not been put down yet.
@@ -638,7 +643,7 @@ impl Canvas {
     /// Changes the numbers of the paint in hand. `shown_slot`: the one in the UV view.
     pub fn change_transform(
         &mut self,
-        vehicle: &Vehicle,
+        model: &Model,
         display: &Display,
         tool: &Tool,
         shown_slot: usize,
@@ -649,7 +654,7 @@ impl Canvas {
         if let Some(transforming) = self.transforming.as_mut().filter(|_| self.action.is_none()) {
             let target = transforming.target(tool.transform_on_texture, shown_slot);
             transforming.change(target, change)?;
-            transforming.place(&mut self.document, &scene!(self, vehicle, display), &self.textures, true);
+            transforming.place(&mut self.document, &scene!(self, model, display), &self.textures, true);
         }
         Ok(())
     }
@@ -679,6 +684,16 @@ impl Canvas {
         Ok(())
     }
 
+    /// Takes the selected paint off the chosen layer.
+    pub fn delete_selected(&mut self) -> Result<()> {
+        self.settle();
+        let layer = self.document.layers()[self.document.active()].clone();
+        ensure_shown(&layer)?;
+        ensure_paint(&layer)?;
+        ensure!(self.document.delete_selected(), "\"{}\" has no paint within the selection", layer.name);
+        Ok(())
+    }
+
     pub fn has_copy(&self) -> bool {
         self.copied.is_some()
     }
@@ -691,28 +706,22 @@ impl Canvas {
         }
     }
 
-    fn choose_clone_source(
-        &mut self,
-        vehicle: &Vehicle,
-        display: &Display,
-        target: Target,
-        place: &Place,
-    ) -> Result<()> {
-        let Some((slot, _)) = texel_at(vehicle, target, place) else {
+    fn choose_clone_source(&mut self, model: &Model, display: &Display, target: Target, place: &Place) -> Result<()> {
+        let Some((slot, _)) = texel_at(model, target, place) else {
             self.action = None;
             bail!("There is no texture to copy from here");
         };
         let texel = place.uv.fract_gl() * Vec2::from(self.document.slots()[slot].size().map(|side| side as f32));
         match target {
             Target::Model => self.cloning.choose(slot, texel, Some((place.at, place.normal))),
-            Target::Texture(_) => self.choose_clone_texel(vehicle, display, slot, texel),
+            Target::Texture(_) => self.choose_clone_texel(model, display, slot, texel),
         }
         Ok(())
     }
 
     /// Several parts may show the texel: the first shown one is taken for copying on the model.
-    fn choose_clone_texel(&mut self, vehicle: &Vehicle, display: &Display, slot: usize, texel: Vec2) {
-        let shown = |number: usize| display.shows(vehicle.mesh.group_of(self.mesh_numbers[number]));
+    fn choose_clone_texel(&mut self, model: &Model, display: &Display, slot: usize, texel: Vec2) {
+        let shown = |number: usize| display.shows(model.mesh.group_of(self.mesh_numbers[number]));
         let lifted = self.surface.lift(slot, texel, 1.0, shown);
         self.cloning.choose(slot, texel, lifted.first().map(|lifted| (lifted.centre, lifted.normal)));
     }
@@ -727,11 +736,11 @@ impl Canvas {
         self.cloning.has_source()
     }
 
-    fn fill(&mut self, vehicle: &Vehicle, display: &Display, tool: &Tool, target: Target, place: &Place) -> Result<()> {
-        let Some((slot, texel)) = texel_at(vehicle, target, place) else { return Ok(()) };
-        let clicked = self.triangles_at(vehicle, display, slot, place);
+    fn fill(&mut self, model: &Model, display: &Display, tool: &Tool, target: Target, place: &Place) -> Result<()> {
+        let Some((slot, texel)) = texel_at(model, target, place) else { return Ok(()) };
+        let clicked = self.triangles_at(model, display, slot, place);
         ensure!(!clicked.is_empty(), "No shown part of the model uses this place on the texture");
-        let shown = |number: usize| display.shows(vehicle.mesh.group_of(self.mesh_numbers[number]));
+        let shown = |number: usize| display.shows(model.mesh.group_of(self.mesh_numbers[number]));
         let filled = fill(&mut self.document, &self.surface, &clicked, texel, shown, tool.fill());
         ensure!(filled, "This part is smaller than a pixel of its texture; fill its whole island instead");
         self.painted_with = Some(tool.colour);
@@ -739,10 +748,10 @@ impl Canvas {
     }
 
     /// The surface's triangles at a place: in the UV view every shown one that uses it.
-    fn triangles_at(&self, vehicle: &Vehicle, display: &Display, slot: usize, place: &Place) -> Vec<usize> {
+    fn triangles_at(&self, model: &Model, display: &Display, slot: usize, place: &Place) -> Vec<usize> {
         let found = match place.triangle {
             Some(triangle) => vec![triangle],
-            None => vehicle.shown_at(slot, place.uv, display),
+            None => model.shown_at(slot, place.uv, display),
         };
         found.into_iter().filter_map(|triangle| self.numbers[triangle]).collect()
     }
@@ -764,14 +773,14 @@ impl Canvas {
     }
 
     /// Brings the textures on the graphics card up to date.
-    pub fn upload(&mut self, gpu: &Gpu, vehicle: &Vehicle) {
+    pub fn upload(&mut self, gpu: &Gpu, model: &Model) {
         const FLUSH_BYTES: usize = 128 << 20;
         let mut waiting = 0;
         self.preview.update(&mut self.document, |patch| {
-            if vehicle.mesh.slots[patch.slot].number.is_none() {
+            if model.mesh.slots[patch.slot].number.is_none() {
                 return; // only another variant shows it
             }
-            let (texture, rgba) = (&vehicle.slots[patch.slot].texture, patch.pixels.as_flattened());
+            let (texture, rgba) = (&model.slots[patch.slot].texture, patch.pixels.as_flattened());
             gpu.write_texture(texture, patch.level, [patch.x, patch.y], patch.size, rgba);
             waiting += rgba.len();
             if waiting > FLUSH_BYTES {
@@ -788,13 +797,13 @@ fn view_for(display: &Display, lie: &Lie) -> serde_json::Value {
 }
 
 /// The slot and the pixel of its texture; `None` beside the texture and on parts without a slot.
-fn texel_at(vehicle: &Vehicle, target: Target, place: &Place) -> Option<(usize, [u32; 2])> {
+fn texel_at(model: &Model, target: Target, place: &Place) -> Option<(usize, [u32; 2])> {
     let slot = match target {
-        Target::Model => vehicle.mesh.group_of(place.triangle?).slot?,
+        Target::Model => model.mesh.group_of(place.triangle?).slot?,
         Target::Texture(slot) if place.uv.cmpge(Vec2::ZERO).all() && place.uv.cmplt(Vec2::ONE).all() => slot,
         Target::Texture(_) => return None,
     };
-    let [width, height] = vehicle.slots[slot].size;
+    let [width, height] = model.slots[slot].size;
     let at = place.uv.fract_gl() * Vec2::new(width as f32, height as f32);
     Some((slot, [(at.x as u32).min(width - 1), (at.y as u32).min(height - 1)]))
 }

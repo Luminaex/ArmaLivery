@@ -11,14 +11,13 @@ repository.workspace = true
 [dependencies]
 a3-formats.workspace = true
 anyhow.workspace = true
-bytemuck.workspace = true
-cosmic-text.workspace = true
 eframe.workspace = true
 egui-phosphor.workspace = true
 egui_dock.workspace = true
 gif.workspace = true
 glam.workspace = true
 paint-core.workspace = true
+paint-ui.workspace = true
 png.workspace = true
 rayon.workspace = true
 rfd.workspace = true
@@ -33,4 +32,5 @@ zip.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
-pollster.workspace = true
+a3-formats = { workspace = true, features = ["testing"] }
+paint-ui = { workspace = true, features = ["testing"] }

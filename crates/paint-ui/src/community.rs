@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use eframe::egui::{self, Id, Modal};
 
 use crate::lettering::read_png;
-use crate::local_data;
+use crate::local_files;
 
 /// Name without its ending, and content.
 pub type File = (&'static str, &'static [u8]);
@@ -43,9 +44,66 @@ impl Share {
             fs::remove_dir_all(&community).with_context(|| format!("could not empty {}", community.display()))?;
         }
         for (path, bytes) in &self.files {
-            local_data::write(&community.join(path), bytes)?;
+            local_files::write(&community.join(path), bytes)?;
         }
         Ok(folder)
+    }
+}
+
+/// The window that says how a share gets to GitHub.
+pub struct Sharing {
+    what: String,
+    /// It holds the folder `community`.
+    folder: PathBuf,
+    /// The user has said that it is their own work.
+    is_own: bool,
+}
+
+impl Sharing {
+    /// Writes the share's files, in `folder`.
+    pub fn begin(share: &Share, folder: &Path) -> Result<Self> {
+        let folder = share.write(folder).with_context(|| format!("{} could not be shared", share.what))?;
+        Ok(Self { what: share.what.clone(), folder, is_own: false })
+    }
+
+    /// Whether it stays open.
+    pub fn show(&mut self, ctx: &egui::Context, error: &mut Option<String>) -> bool {
+        let mut close = false;
+        let shown = Modal::new(Id::unique("sharing")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading(format!("Share \"{}\"", self.what));
+            ui.label(
+                "Anybody can offer brushes, palettes and decals for the next version of ArmaLivery. Nothing from Arma or \
+                 another game, no real logos, crests or insignia, and no fonts, please.",
+            );
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.is_own,
+                "I made it myself, and anybody may use it for anything without naming me (CC0 1.0)",
+            );
+            ui.add_space(6.0);
+            ui.add_enabled_ui(self.is_own, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("1.");
+                    if ui.button("Open GitHub").on_hover_text(Share::page()).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(Share::page()));
+                    }
+                    ui.label("and choose Create fork, or your own copy if you have one. You need an account there.");
+                });
+                ui.label("2. In your copy choose Add file, then Upload files.");
+                ui.horizontal(|ui| {
+                    ui.label("3.");
+                    if ui.button("Open folder").on_hover_text(self.folder.display().to_string()).clicked() {
+                        *error = local_files::show_folder(&self.folder).err().map(|error| format!("{error:#}"));
+                    }
+                    ui.label("and drag \"community\" from it onto that page. Then choose Commit changes.");
+                });
+                ui.label("4. Choose Contribute, then Open pull request.");
+            });
+            ui.add_space(8.0);
+            close = ui.button("Close").clicked();
+        });
+        !(close || shown.should_close())
     }
 }
 

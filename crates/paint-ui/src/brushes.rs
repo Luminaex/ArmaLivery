@@ -1,6 +1,6 @@
 //! The brush's settings, its tips and the presets: what there is to choose from, and the menu for it.
 //!
-//! Tips from pictures and the presets are kept in a folder of ArmaLivery's own: `tips\*.png` and `presets.json`.
+//! Tips from pictures and the presets are kept in a folder of the program's own: `tips\*.png` and `presets.json`.
 //! Others come with the program, from the `community` folder of its repository.
 
 use std::fs;
@@ -13,11 +13,11 @@ use eframe::egui::{self, Button, Color32, ColorImage, PopupCloseBehavior, Textur
 use paint_core::{BuiltIn, Dynamics, Tip, TipImage};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{delete_button, percent_slider};
 use crate::canvas::Tool;
 use crate::community::{self, Share, free_slug, is_in, picture_to_share};
-use crate::local_data;
+use crate::local_files;
 use crate::palettes::SHARE_HINT;
+use crate::widgets::{delete_button, percent_slider};
 
 const PRESETS: &str = "presets.json";
 const TIPS: &str = "tips";
@@ -181,7 +181,7 @@ impl Brushes {
                 Err(error) => problems.push(error),
             }
         }
-        let files = local_data::files(&out.folder.join(TIPS), "png").unwrap_or_else(|error| {
+        let files = local_files::files(&out.folder.join(TIPS), "png").unwrap_or_else(|error| {
             problems.push(error);
             Vec::new()
         });
@@ -205,7 +205,7 @@ impl Brushes {
         self.tips.push(LoadedTip { name, image: image.map(Arc::new), picture });
     }
 
-    /// Copies a picture into ArmaLivery's folder and makes it a tip, so that presets with it go on working.
+    /// Copies a picture into the program's folder and makes it a tip, so that presets with it go on working.
     fn import_tip(&mut self, ctx: &egui::Context, path: &Path) -> Result<TipName> {
         let image = read_tip(path)?;
         let stem = path.file_stem().context("the file has no name")?.to_string_lossy();
@@ -216,7 +216,7 @@ impl Brushes {
         let mut files = [format!("{stem}.png")].into_iter().chain((2..).map(|number| format!("{stem} {number}.png")));
         let file = files.find(is_free).context("there is no free name for it")?;
         let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-        local_data::write(&self.folder.join(TIPS).join(&file), &bytes)?;
+        local_files::write(&self.folder.join(TIPS).join(&file), &bytes)?;
         let name = TipName::File(file);
         self.add_tip(ctx, name.clone(), Some(image));
         Ok(name)
@@ -227,7 +227,7 @@ impl Brushes {
         let file = self.folder.join(PRESETS);
         let mut presets = read_presets(&file).context("the presets cannot be changed")?;
         change(&mut presets);
-        local_data::write(&file, &serde_json::to_vec_pretty(&presets)?)?;
+        local_files::write(&file, &serde_json::to_vec_pretty(&presets)?)?;
         self.presets = Some(presets);
         Ok(())
     }

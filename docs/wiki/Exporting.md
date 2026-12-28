@@ -57,6 +57,15 @@ What you painted on a part that this colour does not have is left out, and the e
 A mission cannot add a new uniform; a script can only put the texture on. It is lost when the soldier changes uniform or
 backpack, so the script has to run again then, and after a respawn.
 
+## Your own model
+
+For a [model of your own](Getting-started.md#open-your-own-model) there are only textures: a `.paa` and a `.png` for each slot that has
+paint. They have the names that the model has for them, so they can go to the same place in your addon. A slot without a texture is
+named after the model and its selection. There is no code, and **Send to game** does not work, because the game does not know
+the model.
+
+An export never writes over a file that lies under your paint: choose another folder.
+
 ## A picture to share
 
 **Export GIF...**, in the same menu, saves a looping picture of the model turning round once.
