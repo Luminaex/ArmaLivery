@@ -648,7 +648,7 @@ mod tests {
             &Document::turn_into_paint,
             &paint,
             &Document::duplicate_layer,
-            &Document::merge_down,
+            &|document| document.merge_down().unwrap(),
         ];
         for action in actions {
             action(&mut document);
@@ -677,7 +677,7 @@ mod tests {
         let effects = Effects { outline: Some(OutlineEffect::default()), hue: 40.0, ..Default::default() };
         let mut document = with_effects(effects);
         let before: Vec<_> = (0..3).map(|slot| document.flatten(slot)).collect();
-        document.merge_down();
+        document.merge_down().unwrap();
         let [layer] = document.layers() else { panic!("not one layer") };
         assert!(layer.object().is_none() && layer.effects.is_none());
         for (slot, before) in before.iter().enumerate() {

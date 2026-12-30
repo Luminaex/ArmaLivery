@@ -10,6 +10,7 @@ use eframe::egui::{self, Event};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui_phosphor::regular as icon;
 use paint_core::Document;
+use paint_ui::menus::Menus;
 use paint_ui::remembered::Remembered;
 
 use crate::autosave::About;
@@ -34,6 +35,7 @@ use crate::report::Report;
 use crate::settings::{Settings, SettingsWindow};
 use crate::shortcuts::{Action, Shortcut};
 use crate::steam;
+use crate::tabs::{self, Behind};
 use crate::tasks::{Busy, Dialog, Next};
 use crate::theme;
 use crate::update::{self, Updates};
@@ -92,16 +94,19 @@ pub struct Panels {
     /// The family in the list whose variants are shown.
     pub unfolded: Option<usize>,
     /// The start screen offers the list.
-    choosing: bool,
+    pub choosing: bool,
+    /// The tab in front; `None` for the start screen.
     pub open: Option<OpenVehicle>,
+    /// How it is shown.
     pub display: Display,
+    /// The other tabs, from the left, without the one in front, whose place among them is `place`.
+    pub behind: Vec<Behind>,
+    pub place: usize,
     pub backpack: Backpack,
     pub tool: Tool,
     pub brushes: Brushes,
     pub palettes: Palettes,
     pub decals: Decals,
-    /// A menu was open as this frame began.
-    menu_open: bool,
     pub error: Option<String>,
     /// What to do in the game now, until the next click.
     pub notice: Option<String>,
@@ -126,7 +131,7 @@ pub struct Panels {
     pub restart: bool,
     title: String,
     /// When a slider or a field last changed the document, until that is made a step to undo.
-    unfinished: Option<f64>,
+    pub unfinished: Option<f64>,
     wish: Option<Wish>,
     /// The window with the chosen layer's effects is open.
     pub effects_open: bool,
@@ -160,6 +165,7 @@ pub type OpenVehicle = Open<Vehicle>;
 impl App {
     pub fn new(ctx: &egui::Context, gpu: Gpu, open_first: Option<String>, places: Places) -> Self {
         theme::apply(ctx);
+        ctx.add_plugin(Menus::default());
         ctx.options_mut(|options| options.zoom_with_keyboard = false); // the settings have the size
         let (log, log_start) = Log::start(&places.data);
         log.write(&format!("ArmaLivery {}. {}", env!("CARGO_PKG_VERSION"), gpu.describe()));
@@ -179,10 +185,9 @@ impl App {
 
     /// What goes on whether the window is seen or not.
     pub fn work_in_background(&mut self, ctx: &egui::Context) {
-        if let Stage::Ready(workspace) = &mut self.stage
-            && let Some(open) = &mut workspace.panels.open
-        {
-            let pause = workspace.panels.settings.now.look.autosave();
+        let Stage::Ready(workspace) = &mut self.stage else { return };
+        let pause = workspace.panels.settings.now.look.autosave();
+        for open in workspace.panels.tabs_mut() {
             let (vehicle, project) = (&open.vehicle, open.project.as_ref().or(open.recovered_from.as_ref()));
             open.autosave.keep(ctx, &open.canvas.document, pause, || About {
                 class: vehicle.class.clone(),
@@ -264,7 +269,7 @@ impl App {
             match (use_folder(self.places.settings(), folder), &mut self.stage) {
                 (Ok(()), stage) => {
                     if let Stage::Ready(workspace) = stage {
-                        workspace.panels.give_up_document(); // the question about its changes came first
+                        workspace.panels.close_all(); // the question about their changes came first
                     }
                     *stage = Stage::Reading(read_game(ui.ctx(), &self.places));
                 }
@@ -365,7 +370,6 @@ impl Workspace {
     /// Returns whether the user wants to pick another Arma 3 folder.
     fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let panels = &mut self.panels;
-        panels.menu_open = egui::Popup::is_any_open(ui.ctx());
         panels.finish_work(ui.ctx());
         panels.finish_update_check();
         panels.load_extras(ui.ctx());
@@ -377,15 +381,19 @@ impl Workspace {
             panels.shortcuts(ui);
         }
         if panels.open.is_none() {
+            if !panels.behind.is_empty() {
+                show_tabs(ui, panels);
+            }
             egui::Panel::bottom("readout").show(ui, |ui| panels.readout(ui));
             egui::CentralPanel::default().show(ui, |ui| panels.start_screen(ui));
             panels.show_settings(ui.ctx());
-            panels.look_after_menus();
+            panels.look_after_menus(ui.ctx());
             panels.show_dialogs(ui.ctx());
             panels.finish_frame(ui.ctx());
             return std::mem::take(&mut panels.pick_arma_folder);
         }
         egui::Panel::top("toolbar").show(ui, |ui| panels.toolbar(ui));
+        show_tabs(ui, panels);
         egui::Panel::top("options").show(ui, |ui| panels.tool_options(ui));
         let strip = egui::Frame::side_top_panel(ui.style()).inner_margin(4);
         egui::Panel::left("tools")
@@ -409,7 +417,7 @@ impl Workspace {
         panels.editor().effects(ui.ctx());
         panels.editor().finish_change(ui.ctx());
         panels.show_settings(ui.ctx());
-        panels.look_after_menus();
+        panels.look_after_menus(ui.ctx());
         panels.show_dialogs(ui.ctx());
         if let Some(open) = &mut panels.open {
             if open.is_selection_outdated() {
@@ -421,6 +429,11 @@ impl Workspace {
         panels.finish_frame(ui.ctx());
         std::mem::take(&mut panels.pick_arma_folder)
     }
+}
+
+fn show_tabs(ui: &mut egui::Ui, panels: &mut Panels) {
+    let strip = egui::Panel::top("project tabs").exact_size(tabs::HEIGHT).frame(egui::Frame::NONE);
+    strip.show(ui, |ui| panels.tab_strip(ui));
 }
 
 impl TabViewer for Panels {
@@ -471,12 +484,13 @@ impl Panels {
             choosing: false,
             open: None,
             display: Display::default(),
+            behind: Vec::new(),
+            place: 0,
             backpack: Backpack::default(),
             tool: Tool::default(),
             brushes,
             palettes,
             decals: Decals::new(places.decals()),
-            menu_open: false,
             error: None,
             notice: None,
             settings: Kept::load(places.settings()),
@@ -516,12 +530,13 @@ impl Panels {
     }
 
     /// What went wrong in the menus of palettes and decals, and what is to be shared from any menu.
-    fn look_after_menus(&mut self) {
+    fn look_after_menus(&mut self, ctx: &egui::Context) {
         if let Some(problem) = self.palettes.problem.take().or_else(|| self.decals.problem.take()) {
             self.error = Some(format!("{problem:#}"));
         }
         let share = self.brushes.share.take().or_else(|| self.palettes.share.take());
         if let Some(share) = share.or_else(|| self.decals.share.take()) {
+            egui::Popup::close_all(ctx);
             self.offer_to_share(&share);
         }
     }
@@ -567,6 +582,26 @@ impl Panels {
             let Some(action) = Shortcut::of(&event).and_then(|key| self.settings.now.shortcuts.action(key)) else {
                 continue;
             };
+            // these would take what is in the middle of a drag as it is, or put it back
+            let is_painting = self.open.as_ref().is_some_and(|open| open.canvas.is_painting());
+            if is_painting
+                && matches!(
+                    action,
+                    Action::Open
+                        | Action::Save
+                        | Action::SaveAs
+                        | Action::Export
+                        | Action::ExportGif
+                        | Action::SendToGame
+                        | Action::NewTab
+                        | Action::CloseTab
+                        | Action::NextTab
+                        | Action::PreviousTab
+                        | Action::Apply
+                )
+            {
+                continue;
+            }
             let is_repeated = matches!(event, Event::Key { repeat: true, .. });
             if !is_repeated
                 || matches!(action, Action::SmallerBrush | Action::LargerBrush | Action::Undo | Action::Redo)
@@ -621,6 +656,9 @@ impl Panels {
         match action {
             Action::Open => self.choose_project(ctx),
             Action::Settings => self.settings_window.is_open = true,
+            Action::CloseTab => self.request(ctx, Next::CloseTab(self.place)),
+            Action::NextTab => self.step_tab(1),
+            Action::PreviousTab => self.step_tab(-1),
             _ if self.open.is_none() => {}
             Action::Undo => self.undo(Document::undo),
             Action::Redo => self.undo(Document::redo),
@@ -629,6 +667,7 @@ impl Panels {
             Action::Export => self.choose_export(ctx),
             Action::SendToGame => self.send_to_game(ctx),
             Action::ExportGif => self.choose_gif(ctx),
+            Action::NewTab => self.new_tab(),
             _ => {
                 self.editor().act(ctx, action);
                 self.grant_wish(ctx);
@@ -683,14 +722,14 @@ impl Panels {
 
     fn with_scenery(&mut self, show: impl FnOnce(&mut Editor<'_, Vehicle>, &Scenery<'_>)) {
         let worn = self.open.as_ref().and_then(|open| self.backpack.worn(&open.vehicle)).cloned();
-        let (settings, menu_open) = (self.settings.now.clone(), self.menu_open);
+        let settings = self.settings.now.clone();
         let background = settings.look.background;
-        let scenery = Scenery { mouse: &settings.mouse, background, worn: worn.as_ref(), menu_open };
+        let scenery = Scenery { mouse: &settings.mouse, background, worn: worn.as_ref() };
         show(&mut self.editor(), &scenery);
     }
 
     /// A tooltip that ends with the key for it.
-    fn hint(&self, text: &str, action: Action) -> String {
+    pub fn hint(&self, text: &str, action: Action) -> String {
         self.settings.now.shortcuts.hint(text, action)
     }
 
@@ -722,7 +761,7 @@ impl Panels {
                 ui.set_height(LIST.y.min(ui.ctx().content_rect().height() - 100.0));
                 self.object_list(ui);
             });
-            button.on_hover_text("Paint another vehicle, uniform or backpack");
+            button.on_hover_text("Paint another vehicle, uniform or backpack, in a tab of its own");
             self.variants_button(ui);
             self.colours_button(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -744,11 +783,13 @@ impl Panels {
         ui.menu_button("File", |ui| {
             let mut chosen = None;
             for (label, action, hint) in [
-                ("Open...", Action::Open, "Open a project"),
+                ("New tab", Action::NewTab, "Open something else as well"),
+                ("Open...", Action::Open, "Open a project, in a tab of its own"),
                 ("Save", Action::Save, "Save the project"),
                 ("Save as...", Action::SaveAs, "Save it as another file"),
                 ("Export...", Action::Export, "Write the painted textures as .paa and .png"),
                 ("Export GIF...", Action::ExportGif, "Save a looping picture of it turning round once"),
+                ("Close tab", Action::CloseTab, "It asks first if something is not saved"),
                 ("Settings", Action::Settings, "Keys, the Arma 3 folder and profile, the mouse, the look, autosave"),
             ] {
                 if action == Action::Settings {
@@ -770,6 +811,8 @@ impl Panels {
                 Some(Action::SaveAs) => self.save(ui.ctx(), true, None),
                 Some(Action::Export) => self.choose_export(ui.ctx()),
                 Some(Action::ExportGif) => self.choose_gif(ui.ctx()),
+                Some(Action::NewTab) => self.new_tab(),
+                Some(Action::CloseTab) => self.request(ui.ctx(), Next::CloseTab(self.place)),
                 Some(Action::Settings) => self.settings_window.is_open = true,
                 _ => {}
             }
@@ -833,7 +876,7 @@ impl Panels {
         button.on_hover_text(format!("{current}: go on with this painting on another of the game's colours"));
     }
 
-    /// Goes on with it as another variant or colour of what is open, or opens it.
+    /// Goes on with it as another variant or colour of what is open, or opens it in a tab of its own.
     fn choose(&mut self, ctx: &egui::Context, object: &Object) {
         if self.is_variant(&object.class) {
             self.switch_variant(ctx, &object.class, None);
@@ -847,6 +890,11 @@ impl Panels {
         if ui.button("Report a problem...").on_hover_text(hint).clicked() {
             self.report_problem(false);
         }
+    }
+
+    /// Why one of the tabs has no autosave.
+    pub fn autosave_problem(&self) -> Option<&String> {
+        self.tabs().find_map(|(_, open)| open.autosave.problem.as_ref())
     }
 
     /// Says what is open and whether it has unsaved changes.
@@ -869,13 +917,15 @@ impl Panels {
     /// The bottom line: an error, or what the pointer is on.
     fn readout(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if let Some(problem) = self.open.as_ref().and_then(|open| open.autosave.problem.as_ref()) {
+            if let Some(problem) = self.autosave_problem() {
                 ui.colored_label(ui.visuals().error_fg_color, format!("Autosave does not work: {problem}"));
             }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             } else if let Some(notice) = &self.notice {
                 ui.add(egui::Label::new(egui::RichText::new(notice).strong()).truncate());
+            } else if let Some(note) = self.open.as_ref().and_then(|open| open.canvas.placing_note(&self.tool)) {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
             } else if self.open.as_ref().is_some_and(|open| open.canvas.is_object_shared(&self.tool)) {
                 let text = "Both sides use the same place on the texture here, so it is mirrored on the other side, in \
                             the game as well. Shared, over the 3D view, shows where that is.";

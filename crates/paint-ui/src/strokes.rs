@@ -150,19 +150,26 @@ impl Scene<'_> {
         near.into_iter().filter_map(|triangle| self.numbers[triangle]).collect()
     }
 
-    /// The direction that the surface around a place faces on the whole, so that a rivet does not count for much.
+    /// The direction that the surface around a place faces on the whole, so that a rivet does not count for much, nor the
+    /// rim of the gap between two panels or a ledge on them, even if that faces somewhat away from them.
     pub fn leaning(&self, place: Vec3, normal: Vec3, radius: f32) -> Vec3 {
         let mesh = &self.model.mesh;
-        let near = self.model.paintable_within(place, radius, self.display).into_iter();
-        let sum: Vec3 = near
-            .filter(|&triangle| mesh.normal(triangle).dot(normal) > 0.5)
-            .map(|triangle| {
-                let [a, b, c] = mesh.corners(triangle);
-                // most of a large triangle is somewhere else
-                mesh.normal(triangle) * ((b - a).cross(c - a).length() / 2.0).min(radius * radius)
-            })
-            .sum();
-        sum.try_normalize().unwrap_or(normal)
+        let near = self.model.paintable_within(place, radius, self.display);
+        let mean = |normal: Vec3, least: f32| {
+            let sum: Vec3 = near
+                .iter()
+                .filter(|&&triangle| mesh.normal(triangle).dot(normal) > least)
+                .map(|&triangle| {
+                    let [a, b, c] = mesh.corners(triangle);
+                    let length = (b - a).length().max((c - b).length()).max((a - c).length());
+                    let width = (b - a).cross(c - a).length() / length;
+                    // most of a large triangle is somewhere else, and so is most of a long rim
+                    mesh.normal(triangle) * length.min(2.0 * radius) * width.min(2.0 * radius)
+                })
+                .sum();
+            sum.try_normalize().unwrap_or(normal)
+        };
+        mean(mean(normal, -0.5), 0.5)
     }
 
     /// The point of the surface under or over a place beside it, and the direction it faces. `reach`: how far it is.
@@ -174,10 +181,17 @@ impl Scene<'_> {
     }
 
     /// The slot and the texel on the surface next to a place that faces a direction; `None` where the surface has ended
-    /// or has no texture of its own.
-    pub fn texel_near(&self, place: Vec3, normal: Vec3, limit: f32, guess: &mut usize) -> Option<(usize, Vec2)> {
+    /// or has no texture of its own. `is_wanted`: gets the numbers of the mesh's triangles.
+    pub fn texel_near(
+        &self,
+        place: Vec3,
+        normal: Vec3,
+        limit: f32,
+        guess: &mut usize,
+        is_wanted: impl Fn(usize) -> bool,
+    ) -> Option<(usize, Vec2)> {
         let mesh = &self.model.mesh;
-        let found = self.model.nearest(place, normal, limit, *guess, self.display)?;
+        let found = self.model.nearest(place, normal, limit, *guess, self.display, is_wanted)?;
         *guess = found.triangle;
         // straight above or below the part, not beside it; bends of up to 120 degrees have no gap
         let height = (place - found.point).dot(mesh.normal(found.triangle)).abs();
@@ -298,7 +312,7 @@ impl ActiveStroke {
                     let (from, faces) = (alignment.place(place), alignment.direction(normal));
                     // surfaces that bend in different ways drift apart with the distance
                     let limit = (from.distance(alignment.target()) * 0.5).max(UNLIKE_SIDES);
-                    let (slot, texel) = scene.texel_near(side(from), side(faces), limit, guess)?;
+                    let (slot, texel) = scene.texel_near(side(from), side(faces), limit, guess, |_| true)?;
                     Some(snapshot.colour(slot, texel))
                 };
                 let here: &Source<'_> = &|place, normal, guess| colour(place, normal, guess, |same| same);
@@ -316,7 +330,7 @@ impl ActiveStroke {
                 };
                 let here: &Source<'_> = &|place, _, _| colour(place.truncate());
                 let there: &Source<'_> = &|place, normal, guess| {
-                    let found = scene.texel_near(mirrored(place), mirrored(normal), UNLIKE_SIDES, guess);
+                    let found = scene.texel_near(mirrored(place), mirrored(normal), UNLIKE_SIDES, guess, |_| true);
                     let (_, texel) = found.filter(|(slot, _)| *slot == painted)?;
                     colour(texel)
                 };
@@ -338,7 +352,7 @@ fn mirrored_from_texture(scene: &Scene<'_>, slot: usize, dab: &Dab, reach: f32) 
     let counterpart = |lifted: paint_core::Lifted| {
         let (nearest, normal) = (mirrored(lifted.nearest), mirrored(lifted.normal));
         let mut triangle = 0;
-        let (other_slot, other_texel) = scene.texel_near(nearest, normal, UNLIKE_SIDES, &mut triangle)?;
+        let (other_slot, other_texel) = scene.texel_near(nearest, normal, UNLIKE_SIDES, &mut triangle, |_| true)?;
         if other_slot == slot && other_texel.distance(texel) < 1.0 {
             return None; // both sides share this place on the texture, so it is painted already
         }

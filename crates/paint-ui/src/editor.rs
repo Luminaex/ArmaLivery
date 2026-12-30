@@ -8,7 +8,7 @@ use paint_core::{Document, Picture};
 
 use crate::brushes::Brushes;
 use crate::camera::View;
-use crate::canvas::{Canvas, Kind, Tool};
+use crate::canvas::{Canvas, Hand, Kind, Tool};
 use crate::controls::Mouse;
 use crate::decals::Decals;
 use crate::model::{Display, Glass, Opened, Worn};
@@ -53,8 +53,6 @@ pub struct Scenery<'a> {
     /// Behind the model.
     pub background: [u8; 3],
     pub worn: Option<&'a Arc<Worn>>,
-    /// A menu was open as the frame began.
-    pub menu_open: bool,
 }
 
 impl<V: Opened> Editor<'_, V> {
@@ -83,11 +81,13 @@ impl<V: Opened> Editor<'_, V> {
             Action::CopyPaint => self.copy(ctx),
             Action::PastePaint => self.paste(),
             Action::Apply => self.end_transform(Canvas::apply_transform),
-            Action::Cancel => self.end_transform(Canvas::cancel_transform),
+            Action::Cancel if open.canvas.is_transforming() => self.end_transform(Canvas::cancel_transform),
+            // of several layers only one stays chosen
+            Action::Cancel => self.step(|document| document.select_layer(document.active())),
             Action::Undo => self.step(Document::undo),
             Action::Redo => self.step(Document::redo),
             Action::NewLayer => self.step(Document::add_layer),
-            Action::DuplicateLayer => self.step(Document::duplicate_layer),
+            Action::DuplicateLayer => self.duplicate_layer(),
             Action::MergeDown => self.merge_down(),
             Action::DeleteLayer => self.delete(),
             Action::Frame => open.frame(),
@@ -107,6 +107,10 @@ impl<V: Opened> Editor<'_, V> {
             | Action::Export
             | Action::SendToGame
             | Action::ExportGif
+            | Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PreviousTab
             | Action::Settings => {}
         }
     }
@@ -162,20 +166,28 @@ impl<V: Opened> Editor<'_, V> {
 
     pub fn copy(&mut self, ctx: &egui::Context) {
         let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) else { return };
-        *self.error = open.canvas.copy().err().map(|error| format!("{error:#}"));
-        if self.error.is_none() {
-            // Ctrl+V only arrives when there is something on the clipboard
-            ctx.copy_text(format!("Paint copied in {}", self.program));
+        match open.canvas.copy() {
+            Ok(copied) => {
+                (self.tool.copied, *self.error) = (copied, None);
+                // Ctrl+V only arrives when there is something on the clipboard
+                ctx.copy_text(format!("Paint copied in {}", self.program));
+            }
+            Err(error) => *self.error = Some(format!("{error:#}")),
         }
     }
 
-    /// The new layer is most likely to be moved next.
+    /// The new layers are most likely to be moved next.
     pub fn paste(&mut self) {
-        if let Some(open) = self.open.as_deref_mut().filter(|open| open.canvas.has_copy() && !open.canvas.is_painting())
-        {
-            open.canvas.paste();
-            self.tool.kind = Kind::Transform;
+        let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) else { return };
+        if self.tool.copied.is_empty() {
+            return;
         }
+        *self.error = match open.canvas.paste(&self.tool.copied) {
+            Ok(true) => None,
+            Ok(false) => Some("Some of the copied paint was on textures that this model does not have".into()),
+            Err(error) => return *self.error = Some(format!("{error:#}")),
+        };
+        (self.tool.kind, self.tool.hand) = (Kind::Transform, Hand::Chosen);
     }
 
     /// The next click puts it on the model.
@@ -184,10 +196,7 @@ impl<V: Opened> Editor<'_, V> {
         self.tool.kind = Kind::Picture;
         self.tool.placing.picture = Some(picture);
         // the one on the chosen layer stays what it is
-        self.tool.placing.another = self.open.as_ref().is_some_and(|open| {
-            let document = &open.canvas.document;
-            document.layers()[document.active()].object().is_some()
-        });
+        self.tool.hand = Hand::Another;
     }
 
     /// The strip on the left.
@@ -221,7 +230,8 @@ impl<V: Opened> Editor<'_, V> {
                     Kind::Transform,
                     icon::ARROWS_OUT_CARDINAL,
                     "Transform",
-                    "Move, turn, scale or flip the selected paint of the chosen layer",
+                    "Move, turn, scale or flip the selected paint of the chosen layers, and texts and pictures. Shift+click \
+                     chooses several of those",
                 ),
                 (Kind::Text, icon::TEXT_T, "Text", "Put a text on the model, or change the one on the chosen layer"),
                 (
@@ -288,7 +298,6 @@ impl<V: Opened> Editor<'_, V> {
             selected: open.selected.as_ref(),
             worn: scenery.worn,
             error: self.error,
-            menu_open: scenery.menu_open,
             mouse: scenery.mouse,
             background: scenery.background,
         };
@@ -324,7 +333,6 @@ impl<V: Opened> Editor<'_, V> {
             selected: open.selected.as_ref(),
             worn: scenery.worn,
             error: self.error,
-            menu_open: scenery.menu_open,
             mouse: scenery.mouse,
             background: scenery.background,
         };

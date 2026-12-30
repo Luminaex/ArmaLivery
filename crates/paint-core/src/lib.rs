@@ -24,7 +24,7 @@ mod tip;
 
 pub use blend::Blend;
 pub use copy::{Alignment, Snapshot};
-pub use cutout::{Cutout, Moving, Spots, Texel, spots};
+pub use cutout::{Cutout, Fit, Moving, Spots, Squares, Texel, spots};
 pub use document::{Document, Layer, Origin, Slot};
 pub use dynamics::{Dynamics, Variation};
 pub use effects::{Effects, OutlineEffect, ShadowEffect};

@@ -237,10 +237,20 @@ impl Model {
     }
 
     /// The nearest point within `limit` on the shown triangles that face the same way as `normal`, more or less.
-    /// `guess`: as in [`Bvh::nearest`].
-    pub fn nearest(&self, to: Vec3, normal: Vec3, limit: f32, guess: usize, display: &Display) -> Option<Nearest> {
+    /// `guess`: as in [`Bvh::nearest`]. `is_wanted`: gets the numbers of triangles.
+    pub fn nearest(
+        &self,
+        to: Vec3,
+        normal: Vec3,
+        limit: f32,
+        guess: usize,
+        display: &Display,
+        is_wanted: impl Fn(usize) -> bool,
+    ) -> Option<Nearest> {
         self.bvh.nearest(to, limit, guess, |triangle| {
-            self.mesh.normal(triangle).dot(normal) > 0.0 && display.shows(self.mesh.group_of(triangle))
+            self.mesh.normal(triangle).dot(normal) > 0.0
+                && display.shows(self.mesh.group_of(triangle))
+                && is_wanted(triangle)
         })
     }
 

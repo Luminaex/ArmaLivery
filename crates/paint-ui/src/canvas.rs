@@ -6,17 +6,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use paint_core::{
-    Combine, Content, Cutout, Document, Fill, Layer, Lie, Placed, Preview, Reach, Selection, Surface, TipImage,
-    Triangle, fill,
+    Combine, Content, Cutout, Document, Fill, Fit, Layer, Lie, Placed, Preview, Reach, Rendered, Selection, Surface,
+    Text, TipImage, Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
 use crate::gpu::Gpu;
 use crate::model::{Display, Model};
-use crate::placing::{self, PlacedBox, Placer, PlacingSettings};
+use crate::placing::{self, Arrangement, Follower, PlacedBox, Placer, PlacingSettings};
 use crate::selecting::{self, SelectSettings, Shape, Sight};
 use crate::strokes::{ActiveStroke, Cloning, Scene};
-use crate::transforming::{Grip, Handles, Held, Placement, Transforming, to_the_pointer};
+use crate::transforming::{Grip, Handles, Held, Hold, NO_PAINT, Placement, Transforming, Under, to_the_pointer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -38,9 +38,21 @@ impl Kind {
     }
 }
 
+/// What the tools with a box work on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hand {
+    /// The chosen layers.
+    Chosen,
+    /// Nothing: a click beside the box of this tool let go of it. A click on something takes hold of that.
+    Empty(Kind),
+    /// The text or picture that the next click places, whatever is there.
+    Another,
+}
+
 /// Which tool is in hand, and the settings of all of them.
 pub struct Tool {
     pub kind: Kind,
+    pub hand: Hand,
     pub colour: [u8; 3],
     /// For the brush, the eraser and the clone tool.
     pub brush: BrushSettings,
@@ -59,6 +71,8 @@ pub struct Tool {
     /// The numbers and buttons of the transform tool are for the paint on the texture, not on the model.
     pub transform_on_texture: bool,
     pub placing: PlacingSettings,
+    /// The paint that was copied, of each layer, to be pasted into whatever is open.
+    pub copied: Vec<Cutout>,
 }
 
 impl Tool {
@@ -77,6 +91,15 @@ impl Tool {
         self.brush.size = (self.brush.size * times).clamp(*Self::SIZES.start(), *Self::SIZES.end());
     }
 
+    /// Whether the chosen layers are in hand. Otherwise there is no box, and nothing to change.
+    pub fn holds_chosen(&self) -> bool {
+        match self.hand {
+            Hand::Chosen => true,
+            Hand::Empty(kind) => kind != self.kind,
+            Hand::Another => self.kind == Kind::Transform,
+        }
+    }
+
     /// Whether it paints strokes with the brush.
     pub fn is_brush(&self) -> bool {
         matches!(self.kind, Kind::Brush | Kind::Eraser | Kind::Clone)
@@ -92,6 +115,7 @@ impl Default for Tool {
     fn default() -> Self {
         Self {
             kind: Kind::Brush,
+            hand: Hand::Chosen,
             colour: [200, 30, 30],
             brush: BrushSettings::default(),
             tip_image: None,
@@ -103,6 +127,7 @@ impl Default for Tool {
             select: SelectSettings::default(),
             transform_on_texture: false,
             placing: PlacingSettings::default(),
+            copied: Vec::new(),
         }
     }
 }
@@ -123,8 +148,10 @@ pub enum Move {
         /// Alt is held: takes the colour, or for the clone tool the place to copy from, instead of using the tool. The select
         /// tool subtracts.
         alt: bool,
-        /// The select tool adds.
+        /// The select tool adds, and tools with a box choose a text or a picture together with others.
         shift: bool,
+        /// Tools with a box bring what they have in hand to the pointer.
+        command: bool,
     },
     To {
         /// On the view, in points right and down from its middle.
@@ -164,8 +191,11 @@ pub struct Canvas {
     strokes: u64,
     /// What the transform tool has in hand.
     transforming: Option<Transforming>,
-    copied: Option<Cutout>,
     placer: Placer,
+    /// Whether a text or picture was to go where nothing of it can be seen, and stayed where it was before.
+    is_kept_back: bool,
+    /// How the texts and pictures lie to each other that were moved together last.
+    arrangement: Arrangement,
     /// Where the last text or picture was put, if both sides use the same place on the texture there.
     shared: Option<Lie>,
     /// The colour of the last stroke or fill, for the list of recent ones.
@@ -182,13 +212,23 @@ enum Action {
     Fill,
     /// Selects by the first place, and is over then.
     Select(Combine),
+    /// Chooses the text or picture at the first place together with others, and is over then.
+    Choose,
     Outline {
         points: Vec<Vec2>,
         combine: Combine,
     },
+    /// Takes hold of something with a tool that has a box, or lets go of it, by the first place.
+    Grasp(Hold),
     Transform(Grip<Placement>),
-    /// Moves a text or a picture; `None` until there is a new place for it.
-    Object(Grip<PlacedBox>, Option<PlacedBox>),
+    /// Moves a text or a picture, and others that are chosen with it.
+    Object {
+        grip: Grip<PlacedBox>,
+        /// The others, with their layers.
+        others: Vec<(usize, Follower)>,
+        /// `None` until there is a new place for it.
+        moved: Option<PlacedBox>,
+    },
 }
 
 /// The scene, with only those parts of the canvas borrowed that it needs.
@@ -208,6 +248,15 @@ macro_rules! scene {
 fn ensure_shown(layer: &Layer) -> Result<()> {
     ensure!(layer.visible, "\"{}\" is hidden: show it or choose another layer", layer.name);
     ensure!(layer.is_shown(), "\"{}\" has an opacity of 0%, so a change to its paint would not be seen", layer.name);
+    Ok(())
+}
+
+fn ensure_paintable(model: &Model, target: Target) -> Result<()> {
+    if let Target::Texture(slot) = target
+        && let Some(reason) = model.mesh.slots[slot].unpaintable
+    {
+        bail!("This slot cannot be painted: {reason}");
+    }
     Ok(())
 }
 
@@ -255,8 +304,9 @@ impl Canvas {
             cloning: Cloning::default(),
             strokes: 0,
             transforming: None,
-            copied: None,
             placer: Placer::default(),
+            is_kept_back: false,
+            arrangement: Arrangement::default(),
             shared: None,
             painted_with: None,
         }
@@ -295,13 +345,17 @@ impl Canvas {
     ) -> Result<()> {
         for &step in moves {
             match step {
-                Move::Begin { alt, shift } => {
+                Move::Begin { alt, shift, command } => {
+                    if !tool.kind.has_box() && matches!(tool.hand, Hand::Empty(_)) {
+                        tool.hand = Hand::Chosen;
+                    }
                     if tool.kind == Kind::Transform {
                         self.end_action();
                     } else {
                         self.settle();
                     }
-                    self.action = self.begin(model, tool, target, alt, shift)?;
+                    self.is_kept_back = false;
+                    self.action = self.begin(model, tool, target, alt, shift, command)?;
                 }
                 Move::To { at, place, pressure } => match &mut self.action {
                     Some(Action::Stroke(active)) if active.target == target => {
@@ -316,7 +370,8 @@ impl Canvas {
                             let [r, g, b, _] = self.document.colour_at(slot, texel);
                             tool.colour = [r, g, b];
                             if tool.kind == Kind::Text {
-                                self.colour_text(model, display, tool)?;
+                                tool.placing.text.colour = tool.colour;
+                                self.colour_texts(model, display, tool, tool.colour)?;
                             }
                         }
                     }
@@ -334,11 +389,44 @@ impl Canvas {
                     Some(Action::Select(combine)) => {
                         let combine = *combine;
                         self.action = None;
+                        if tool.select.shape == Shape::Island {
+                            self.toggle_island(model, display, tool, target, place)?;
+                            continue;
+                        }
                         let new = match place {
                             Some(place) => self.clicked(model, display, tool, target, &place)?,
                             None => None, // beside the model there is nothing to select
                         };
                         self.select(new, combine);
+                    }
+                    Some(Action::Choose) => {
+                        self.action = None;
+                        let handles = self.handles(tool, target, sight);
+                        if handles.is_some_and(|handles| matches!(handles.under(at), Under::Knob | Under::Corner)) {
+                            // Shift is for the steps of a turn there
+                            self.action = Some(Action::Grasp(Hold::Box));
+                            self.paint(model, display, tool, target, sight, &[step])?;
+                        } else if let Some(layer) =
+                            place.and_then(|place| self.object_at(model, target, &place, |_| true))
+                        {
+                            self.settle();
+                            // a single layer of paint is the one that was painted on, and not one of several
+                            let is_first = self.document.chosen().len() == 1
+                                && self.document.layers()[self.document.active()].object().is_none();
+                            if is_first || !tool.holds_chosen() {
+                                self.document.select_layer(layer);
+                            } else {
+                                self.document.choose_too(layer);
+                            }
+                            tool.hand = Hand::Chosen;
+                        }
+                    }
+                    Some(Action::Grasp(hold)) => {
+                        let hold = *hold;
+                        self.action = None;
+                        if self.grasp(model, display, tool, target, sight, (at, place), hold)? {
+                            self.paint(model, display, tool, target, sight, &[step])?;
+                        }
                     }
                     Some(Action::Outline { points, .. }) => match (tool.select.shape, points.as_slice()) {
                         (Shape::Rectangle, &[first, ..]) => {
@@ -350,17 +438,15 @@ impl Canvas {
                     Some(Action::Transform(grip)) => {
                         let scene = scene!(self, model, display);
                         let Some(transforming) = &mut self.transforming else { continue };
-                        if matches!(grip, Grip::New) {
-                            *grip = transforming.grip(&scene, target, sight, at, place)?;
-                            tool.transform_on_texture = target != Target::Model;
-                        }
                         transforming.drag(&scene, grip, sight, at, place);
                     }
-                    Some(Action::Object(..)) => self.drag_object(model, display, tool, target, sight, at, place)?,
+                    Some(Action::Object { grip, moved, .. }) => {
+                        *moved = grip.drag(&scene!(self, model, display), sight, at, place);
+                    }
                     Some(Action::Stroke(_)) | None => {}
                 },
                 Move::End => {
-                    self.place(model, display, tool, true)?;
+                    let placed = self.place(model, display, tool, true);
                     if let Some(Action::Outline { points, combine }) =
                         self.action.take_if(|a| matches!(a, Action::Outline { .. }))
                     {
@@ -370,6 +456,7 @@ impl Canvas {
                         self.select(new, combine);
                     }
                     self.end_action(); // there is only one, even if the UV view has turned to another slot since
+                    placed?;
                 }
             }
         }
@@ -379,6 +466,42 @@ impl Canvas {
     fn select(&mut self, new: Option<Selection>, combine: Combine) {
         let selection = Selection::combined(self.document.selection().map(|selection| &**selection), new, combine);
         self.document.select(selection);
+    }
+
+    /// Selects an island too, or takes it out if the place is selected already. Beside the model nothing changes.
+    fn toggle_island(
+        &mut self,
+        model: &Model,
+        display: &Display,
+        tool: &Tool,
+        target: Target,
+        place: Option<Place>,
+    ) -> Result<()> {
+        let Some(place) = place else { return Ok(()) };
+        let Some((slot, texel)) = texel_at(model, target, &place) else { return Ok(()) };
+        let is_selected = self.document.selection().is_some_and(|selection| selection.amount(slot, texel) > 127);
+        if let Some(island) = self.clicked(model, display, tool, target, &place)? {
+            self.select(Some(island), if is_selected { Combine::Subtract } else { Combine::Add });
+        }
+        Ok(())
+    }
+
+    /// The layer with the topmost text or picture at a place. One that has paint there comes before one that has only an
+    /// empty part of its box there. `is_wanted`: gets the numbers of layers.
+    fn object_at(
+        &self,
+        model: &Model,
+        target: Target,
+        place: &Place,
+        is_wanted: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let layers = self.document.layers();
+        let objects = (0..layers.len()).rev().filter(|&layer| layers[layer].is_shown() && is_wanted(layer));
+        let objects: Vec<_> = objects.filter_map(|layer| Some((layer, layers[layer].object()?))).collect();
+        let painted = texel_at(model, target, place)
+            .and_then(|(slot, texel)| objects.iter().find(|(layer, _)| layers[*layer].is_painted_at(slot, texel)));
+        let found = painted.or_else(|| objects.iter().find(|(_, object)| PlacedBox::of(object).covers(target, place)));
+        found.map(|(layer, _)| *layer)
     }
 
     fn clicked(
@@ -402,7 +525,15 @@ impl Canvas {
         if let Some(Action::Outline { points, .. }) = &self.action { Some(points) } else { None }
     }
 
-    fn begin(&mut self, model: &Model, tool: &Tool, target: Target, alt: bool, shift: bool) -> Result<Option<Action>> {
+    fn begin(
+        &mut self,
+        model: &Model,
+        tool: &Tool,
+        target: Target,
+        alt: bool,
+        shift: bool,
+        command: bool,
+    ) -> Result<Option<Action>> {
         if !self.is_transforming() {
             // what was typed until now is a step of its own
             self.document.commit();
@@ -426,26 +557,19 @@ impl Canvas {
         if alt || tool.kind == Kind::Eyedropper {
             return Ok(Some(Action::Pick));
         }
-        if let Target::Texture(slot) = target
-            && let Some(reason) = model.mesh.slots[slot].unpaintable
-        {
-            bail!("This slot cannot be painted: {reason}");
+        if tool.kind.has_box() {
+            return Ok(Some(match (shift, command) {
+                (true, _) => Action::Choose,
+                (_, true) => Action::Grasp(Hold::Bring),
+                _ => Action::Grasp(Hold::Box),
+            }));
         }
-        let is_new = matches!(tool.kind, Kind::Text | Kind::Picture) && self.edited(tool).is_none();
-        if is_new {
-            return Ok(Some(Action::Object(Grip::New, None)));
-        }
+        ensure_paintable(model, target)?;
         let layer = &self.document.layers()[self.document.active()];
         ensure_shown(layer)?;
-        if self.edited(tool).is_some() {
-            return Ok(Some(Action::Object(Grip::New, None)));
-        }
         ensure_paint(layer)?;
         if tool.kind == Kind::Fill {
             return Ok(Some(Action::Fill));
-        }
-        if tool.kind == Kind::Transform {
-            return Ok(Some(Action::Transform(Grip::New)));
         }
         if tool.kind == Kind::Clone {
             self.cloning.check(target)?;
@@ -458,30 +582,85 @@ impl Canvas {
 
     /// Paints the dabs that have come together, or what is moved where it is now. `is_over`: the button was released.
     fn place(&mut self, model: &Model, display: &Display, tool: &mut Tool, is_over: bool) -> Result<()> {
-        if let Some(Action::Object(_, moved)) = &mut self.action {
-            let Some(moved) = moved.take() else { return Ok(()) };
-            let object = self.document.layers()[self.document.active()].object();
-            let mut object = Placed::clone(object.context("the layer has nothing that could be moved")?);
-            object.lie = moved.lie;
-            object.view = view_for(display, &object.lie);
-            return self.put(model, display, tool, object);
-        }
         let scene = scene!(self, model, display);
+        if let Some(Action::Object { others, moved, .. }) = &mut self.action {
+            let Some(moved) = moved.take() else { return Ok(()) };
+            let others = others.iter().map(|(layer, other)| (*layer, other.follow(&scene, &moved.lie)));
+            let lies: Vec<_> =
+                others.chain([(self.document.active(), moved)]).map(|(layer, item)| (layer, item.lie)).collect();
+            let mut all = Vec::new();
+            for &(layer, lie) in &lies {
+                let object = self.document.layers()[layer].object();
+                let object = object.context("the layer has nothing that could be moved")?;
+                if object.lie != lie {
+                    all.push((layer, Placed { lie, view: view_for(display, &lie), ..Placed::clone(object) }));
+                }
+            }
+            self.is_kept_back = false;
+            self.put(model, display, tool, all)?;
+            if !self.is_kept_back {
+                self.arrangement.put(lies);
+            }
+            return Ok(());
+        }
         match (&mut self.action, &mut self.transforming) {
             (Some(Action::Stroke(active)), _) => {
                 active.paint(&mut self.document, &scene, &self.textures, &self.cloning);
             }
             (Some(Action::Transform(_)), Some(transforming)) => {
                 transforming.place(&mut self.document, &scene, &self.textures, is_over);
+                self.put_along(model, display, tool)?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// The text or picture that the tool in hand changes.
+    /// Moves the texts and pictures that go along with the paint that is transformed.
+    fn put_along(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
+        let Some(transforming) = &self.transforming else { return Ok(()) };
+        let all = transforming.moved_along(&scene!(self, model, display)).into_iter().map(|(layer, object)| {
+            let is_moved = self.document.layers()[layer].object().is_none_or(|old| old.lie != object.lie);
+            let view = if is_moved { view_for(display, &object.lie) } else { object.view.clone() };
+            (layer, Placed { view, ..object })
+        });
+        let all = all.collect();
+        self.put(model, display, tool, all)
+    }
+
+    /// The text or picture that the tool in hand changes, together with any others that are chosen.
     pub fn edited(&self, tool: &Tool) -> Option<&Arc<Placed>> {
-        placing::edited(&self.document, tool.kind, &tool.placing)
+        self.document.layers()[self.leading(tool)?].object()
+    }
+
+    /// Its layer.
+    fn leading(&self, tool: &Tool) -> Option<usize> {
+        placing::leading(&self.document, tool.kind).filter(|_| tool.holds_chosen())
+    }
+
+    /// Whether a click beside a box lets go of something. Otherwise it is there to place or to choose something.
+    pub fn has_in_hand(&self, tool: &Tool) -> bool {
+        let has_paint = || tool.kind == Kind::Transform && tool.holds_chosen() && self.has_transformable_paint();
+        self.edited(tool).is_some() || has_paint()
+    }
+
+    /// What to know about where the paint, text or picture in hand is now.
+    pub fn placing_note(&self, tool: &Tool) -> Option<String> {
+        let transforming = self.transforming.as_ref();
+        let is_kept_back = self.is_kept_back && self.edited(tool).is_some()
+            || transforming.is_some_and(|transforming| transforming.is_kept_back);
+        let kept_back = "There is no room for it there, so it stays at the last place that holds it";
+        let lost = transforming.and_then(Transforming::lost).map(|lost| (lost * 100.0).ceil());
+        let lost = lost.map(|lost| format!("{lost} % of the paint finds no surface here and is cut off when put down"));
+        // it is still in the list of layers, but there is nothing of it to be grabbed
+        let unseen = self.document.chosen().into_iter().find_map(|layer| {
+            let layer = &self.document.layers()[layer];
+            let is_blank = matches!(&layer.object()?.content, Content::Text(text) if text.text.trim().is_empty());
+            (!layer.has_pixels() && !is_blank)
+                .then(|| format!("\"{}\" lies where nothing of it can be seen", layer.name))
+        });
+        let notes: Vec<_> = is_kept_back.then(|| kept_back.into()).into_iter().chain(lost).chain(unseen).collect();
+        (!notes.is_empty()).then(|| notes.join(". "))
     }
 
     /// Whether both sides of the model use the same place on the texture under the text or picture in hand, so that only
@@ -490,73 +669,198 @@ impl Canvas {
         self.shared.is_some() && self.edited(tool).map(|object| object.lie) == self.shared
     }
 
-    /// Follows the pointer with a text or a picture. The first place on the target gets a new one, if none is edited.
+    /// Decides by where the button was pressed what the pointer does with a tool that has a box. In the box it takes hold of
+    /// what is in hand, and beside it it lets go of that and does nothing else. With nothing in hand it takes hold of what
+    /// is there, or places a new text or picture. Returns whether it goes to the pointer at once, and not only when that
+    /// moves on.
     #[allow(clippy::too_many_arguments, reason = "all of them are what the pointer did, as for `paint`")]
-    fn drag_object(
+    fn grasp(
         &mut self,
         model: &Model,
         display: &Display,
         tool: &mut Tool,
         target: Target,
         sight: &Sight<'_>,
-        at: Vec2,
-        place: Option<Place>,
-    ) -> Result<()> {
-        let Some(Action::Object(mut grip, _)) = self.action.take() else { return Ok(()) };
-        if matches!(grip, Grip::New) {
-            grip = match self.edited(tool).map(|object| PlacedBox::of(object)) {
-                Some(old) => {
-                    let start = old.on(model, target)?;
-                    let scene = scene!(self, model, display);
-                    let place = place.map(|place| start.place_and_lean(&scene, &place));
-                    match start.handles(sight).filter(|_| old.target() == target) {
-                        Some(handles) => handles.grip(start, at, place),
-                        None => to_the_pointer(start),
-                    }
-                }
-                None => {
-                    let Some(place) = place else {
-                        self.action = Some(Action::Object(grip, None));
-                        return Ok(());
-                    };
-                    let (content, size) = tool.placing.next(tool.kind)?;
-                    let both_sides = tool.placing.both_sides;
-                    let (centre, facing) = (place.at, place.normal);
-                    let lie = Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides };
-                    let mut object = Placed { content, lie, extent: Vec2::ONE, view: view_for(display, &lie) };
-                    let start = PlacedBox::of(&object).on(model, target)?;
-                    object.lie = start.lie;
-                    object.view = view_for(display, &object.lie);
-                    let scene = scene!(self, model, display);
-                    let rendered = self.placer.render(&scene, &self.textures, &mut tool.placing.fonts, &mut object)?;
-                    tool.placing.another = false;
-                    let start = PlacedBox::of(&object);
-                    self.document.add_object(placing::name_of(&object.content), object, rendered);
-                    to_the_pointer(start)
-                }
-            };
+        (at, place): (Vec2, Option<Place>),
+        hold: Hold,
+    ) -> Result<bool> {
+        if self.has_in_hand(tool) {
+            self.action = self.grip(model, display, tool, target, sight, (at, place), hold)?;
+            if self.action.is_none() {
+                self.settle();
+                self.document.select_layer(self.document.active());
+                tool.hand = Hand::Empty(tool.kind);
+            }
+            return Ok(hold == Hold::Bring && self.action.is_some());
         }
-        let moved = grip.drag(&scene!(self, model, display), sight, at, place);
-        self.action = Some(Action::Object(grip, moved));
-        Ok(())
-    }
-
-    /// Shows a changed text or picture on the chosen layer. It is not a step to undo yet.
-    fn put(&mut self, model: &Model, display: &Display, tool: &mut Tool, mut object: Placed) -> Result<()> {
+        let Some(place) = place else {
+            self.action = Some(Action::Grasp(hold)); // it may still get to the target
+            return Ok(false);
+        };
+        if tool.hand != Hand::Another {
+            let is_for_tool = |layer: usize| match self.document.layers()[layer].object().map(|object| &object.content)
+            {
+                Some(Content::Text(_)) => tool.kind != Kind::Picture,
+                Some(Content::Picture(_)) => tool.kind != Kind::Text,
+                None => false,
+            };
+            let found = self.object_at(model, target, &place, is_for_tool);
+            let is_paint = || self.transforming.as_ref()?.handles(target, sight).map(|box_| box_.under(at));
+            let is_again = tool.kind == Kind::Transform && is_paint().is_some_and(|under| under != Under::Nothing);
+            if let Some(layer) = found {
+                self.settle();
+                self.document.select_layer(layer);
+            }
+            if found.is_some() || is_again {
+                tool.hand = Hand::Chosen;
+                self.action = self.grip(model, display, tool, target, sight, (at, Some(place)), Hold::Place)?;
+                return Ok(false);
+            }
+        }
+        if tool.kind == Kind::Transform {
+            ensure!(!tool.holds_chosen(), "{NO_PAINT}");
+            return Ok(false);
+        }
+        ensure_paintable(model, target)?;
+        let (content, size) = tool.placing.next(tool.kind)?;
+        let both_sides = tool.placing.both_sides;
+        let (centre, facing) = (place.at, place.normal);
+        let lie = Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides };
+        let mut object = Placed { content, lie, extent: Vec2::ONE, view: view_for(display, &lie) };
+        object.lie = PlacedBox::of(&object).on(model, target)?.lie;
+        object.view = view_for(display, &object.lie);
         let scene = scene!(self, model, display);
         let rendered = self.placer.render(&scene, &self.textures, &mut tool.placing.fonts, &mut object)?;
-        self.shared = rendered.is_shared.then_some(object.lie);
-        self.document.change_object(self.document.active(), object, rendered);
+        tool.hand = Hand::Chosen;
+        let start = PlacedBox::of(&object);
+        self.document.add_object(placing::name_of(&object.content), object, rendered);
+        self.action = Some(Action::Object { grip: to_the_pointer(start), others: Vec::new(), moved: None });
+        Ok(true)
+    }
+
+    /// Takes hold of what is in hand; `None` when the pointer is beside it.
+    #[allow(clippy::too_many_arguments, reason = "all of them are what the pointer did, as for `paint`")]
+    fn grip(
+        &mut self,
+        model: &Model,
+        display: &Display,
+        tool: &mut Tool,
+        target: Target,
+        sight: &Sight<'_>,
+        (at, place): (Vec2, Option<Place>),
+        hold: Hold,
+    ) -> Result<Option<Action>> {
+        let chosen = self.document.chosen();
+        let of = |layer: usize| self.document.layers()[layer].object().map(|object| PlacedBox::of(object));
+        let is_here = |layer| chosen.contains(&layer) && of(layer).is_some_and(|object| object.target() == target);
+        let on_object = place.and_then(|place| self.object_at(model, target, &place, is_here));
+        let Some(leading) = self.leading(tool) else {
+            let Some(transforming) = &self.transforming else { return Ok(None) };
+            // a text that goes along can be grabbed too
+            let is_beside = self.handles(tool, target, sight).is_none_or(|handles| handles.under(at) == Under::Nothing);
+            let hold = if hold == Hold::Box && is_beside && on_object.is_some() { Hold::Place } else { hold };
+            let scene = scene!(self, model, display);
+            let grip = transforming.grip(&scene, target, sight, at, place, hold)?;
+            if grip.is_some() {
+                self.ensure_drawable(tool)?;
+                ensure_paintable(model, target)?;
+                self.ensure_chosen_shown()?;
+                tool.transform_on_texture = target != Target::Model;
+            }
+            return Ok(grip.map(Action::Transform));
+        };
+        let old = of(leading).context("the layer has nothing that could be moved")?;
+        let handles = old.handles(sight).filter(|_| hold == Hold::Box && old.target() == target);
+        let handles = handles.filter(|handles| match handles.under(at) {
+            Under::Nothing => false,
+            Under::Knob | Under::Corner => true,
+            // the box is seen from behind as well, through the model
+            Under::Inside => place.is_none_or(|place| place.normal.dot(old.lie.facing) > 0.0),
+        });
+        if handles.is_none() && on_object.is_none() && hold != Hold::Bring {
+            return Ok(None);
+        }
+        self.ensure_drawable(tool)?;
+        ensure_paintable(model, target)?;
+        self.ensure_chosen_shown()?;
+        ensure!(
+            tool.kind == Kind::Transform || chosen.iter().all(|&layer| of(layer).is_some()),
+            "Paint is chosen together with texts or pictures: move them with the Transform tool"
+        );
+        ensure!(
+            chosen.len() == 1 || old.target() == target || on_object.is_some(),
+            "Several texts and pictures are chosen: move them in the view that shows their boxes"
+        );
+        // the one that is grabbed leads: it has the handles, and the others follow it
+        let active = on_object.filter(|_| handles.is_none() && hold != Hold::Bring).unwrap_or(leading);
+        let start = of(active).context("the layer has nothing that could be moved")?.on(model, target)?;
+        let start =
+            place.filter(|_| handles.is_none()).and_then(|place| start.on_side_of(target, &place)).unwrap_or(start);
+        let scene = scene!(self, model, display);
+        let all = chosen.iter().filter_map(|&layer| Some((layer, if layer == active { start } else { of(layer)? })));
+        let others = self.arrangement.followers(&scene, active, all.collect());
+        let start = if others.is_empty() { start } else { self.arrangement.leading(active, start) };
+        let place = place.map(|place| start.place_and_lean(&scene, &place));
+        self.document.lead(active);
+        let grip = match (hold, handles) {
+            (Hold::Bring, _) => to_the_pointer(start),
+            (_, Some(handles)) => handles.grip(start, at, place).context("the box is not where it was")?,
+            _ => Grip::Move { start, grabbed: place },
+        };
+        Ok(Some(Action::Object { grip, others, moved: None }))
+    }
+
+    /// Shows changed texts and pictures on their layers, or none of them if one cannot be made. It is not a step to undo
+    /// yet.
+    fn put(&mut self, model: &Model, display: &Display, tool: &mut Tool, all: Vec<(usize, Placed)>) -> Result<()> {
+        let scene = scene!(self, model, display);
+        let (count, layers) = (all.len(), self.document.layers());
+        let is_changed = |(layer, new): &(usize, Placed)| layers[*layer].object().is_none_or(|old| **old != *new);
+        let all: Vec<_> = all.into_iter().filter(is_changed).collect();
+        let mut done = Vec::new();
+        for (layer, mut object) in all {
+            let rendered = self.placer.render(&scene, &self.textures, &mut tool.placing.fonts, &mut object)?;
+            done.push((layer, object, rendered));
+        }
+        self.placer.keep(count.max(1));
+        let is_gone = |(layer, _, rendered): &(usize, Placed, Rendered)| {
+            *layer == self.document.active() && rendered.tiles.is_empty()
+        };
+        if matches!(self.action, Some(Action::Object { .. })) && done.iter().any(is_gone) {
+            self.is_kept_back = true;
+            return Ok(());
+        }
+        for (layer, object, rendered) in done {
+            if Some(layer) == self.leading(tool) {
+                self.shared = rendered.is_shared.then_some(object.lie);
+            }
+            self.document.change_object(layer, object, rendered);
+        }
         Ok(())
     }
 
-    /// Whether other parts of the model are shown than when the text or picture was placed. It cannot be changed then,
-    /// other than by moving it, as it would get lost on parts that are hidden or elsewhere now.
-    pub fn is_shown_otherwise(&self, tool: &Tool, display: &Display) -> bool {
-        self.edited(tool).is_some_and(|object| object.view != view_for(display, &object.lie))
+    /// What the tool in hand changes: the layers that are chosen, with their texts and pictures.
+    fn all_edited(&self, tool: &Tool) -> Vec<(usize, Arc<Placed>)> {
+        let chosen = if self.edited(tool).is_some() { self.document.chosen() } else { Vec::new() };
+        chosen.into_iter().filter_map(|layer| Some((layer, self.document.layers()[layer].object()?.clone()))).collect()
     }
 
-    /// Changes the text or picture in hand. It is not a step to undo before [`Document::commit`].
+    /// One of those in hand that was placed while other parts of the model were shown. They cannot be changed then, other
+    /// than by moving them, as it would get lost on parts that are hidden or elsewhere now.
+    pub fn shown_otherwise(&self, tool: &Tool, display: &Display) -> Option<Arc<Placed>> {
+        let mut all = self.all_edited(tool).into_iter().map(|(_, object)| object);
+        all.find(|object| object.view != view_for(display, &object.lie))
+    }
+
+    /// The text that gives the colour for those in hand: that of the active layer, or else the topmost.
+    pub fn edited_text(&self, tool: &Tool) -> Option<Text> {
+        let text = |object: &Placed| if let Content::Text(text) = &object.content { Some(text.clone()) } else { None };
+        let leading = self.edited(tool).and_then(|object| text(object));
+        leading.or_else(|| self.all_edited(tool).iter().rev().find_map(|(_, object)| text(object)))
+    }
+
+    /// Changes the text or picture in hand, and with it any others that are chosen: they turn, grow and get the same
+    /// letters and colour. It is not a step to undo before [`Document::commit`].
     pub fn change_object(
         &mut self,
         model: &Model,
@@ -567,13 +871,24 @@ impl Canvas {
         let Some(old) = self.edited(tool).cloned().filter(|_| self.action.is_none()) else { return Ok(()) };
         let mut object = Placed::clone(&old);
         change(&mut object);
-        ensure!(
-            object.view == view_for(display, &object.lie),
-            "Other parts of the model are shown than when this was placed: choose which are right first"
-        );
-        let active = self.document.active();
+        let Some(active) = self.leading(tool) else { return Ok(()) };
         let (old_name, name) = (placing::name_of(&old.content), placing::name_of(&object.content));
-        self.put(model, display, tool, object)?;
+        let scene = scene!(self, model, display);
+        let all: Vec<_> = self
+            .document
+            .chosen()
+            .into_iter()
+            .filter_map(|layer| Some((layer, PlacedBox::of(self.document.layers()[layer].object()?))))
+            .collect();
+        let mut done = vec![(active, object.clone())];
+        for (layer, follower) in self.arrangement.followers(&scene, active, all) {
+            let other =
+                self.document.layers()[layer].object().context("the layer has nothing that could be changed")?;
+            done.push((layer, placing::changed_with(other, follower.follow(&scene, &object.lie).lie, &old, &object)));
+        }
+        self.arrangement.put(done.iter().map(|(layer, object)| (*layer, object.lie)));
+        let all = done;
+        self.change_objects(model, display, tool, all)?;
         // unless the layer was given a name
         if self.document.layers()[active].name == old_name && old_name != name {
             self.document.change_layer(active, |layer| layer.name = name);
@@ -581,23 +896,38 @@ impl Canvas {
         Ok(())
     }
 
-    /// Lets the text or picture lie on what is shown now.
-    pub fn use_view(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
-        self.change_object(model, display, tool, |object| object.view = view_for(display, &object.lie))
+    fn change_objects(
+        &mut self,
+        model: &Model,
+        display: &Display,
+        tool: &mut Tool,
+        all: Vec<(usize, Placed)>,
+    ) -> Result<()> {
+        ensure!(
+            all.iter().all(|(_, object)| object.view == view_for(display, &object.lie)),
+            "Other parts of the model are shown than when this was placed: choose which are right first"
+        );
+        self.put(model, display, tool, all)
     }
 
-    /// Gives the text the colour that was picked.
-    fn colour_text(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
-        let colour = tool.colour;
-        tool.placing.text.colour = colour;
-        let picking = self.action.take();
-        let result = self.change_object(model, display, tool, |object| {
-            if let Content::Text(text) = &mut object.content {
-                text.colour = colour;
-            }
-        });
-        self.action = picking;
-        result
+    /// Lets the texts and pictures in hand lie on what is shown now.
+    pub fn use_view(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
+        let all = self.all_edited(tool).into_iter();
+        let seen = |object: &Placed| Placed { view: view_for(display, &object.lie), ..object.clone() };
+        let all = all.map(|(layer, object)| (layer, seen(&object))).collect();
+        self.change_objects(model, display, tool, all)
+    }
+
+    /// Gives the texts in hand a colour. As [`Self::change_object`].
+    pub fn colour_texts(&mut self, model: &Model, display: &Display, tool: &mut Tool, colour: [u8; 3]) -> Result<()> {
+        let coloured = |(layer, object): (usize, Arc<Placed>)| {
+            let mut object = Placed::clone(&object);
+            let Content::Text(text) = &mut object.content else { return None };
+            text.colour = colour;
+            Some((layer, object))
+        };
+        let all = self.all_edited(tool).into_iter().filter_map(coloured).collect();
+        self.change_objects(model, display, tool, all)
     }
 
     /// Gets the box of the transform tool ready for a view. `is_still`: the camera is not being moved.
@@ -609,7 +939,7 @@ impl Canvas {
         sight: &Sight<'_>,
         is_still: bool,
     ) {
-        let has_object = self.document.layers()[self.document.active()].object().is_some();
+        let has_object = placing::leading(&self.document, Kind::Transform).is_some();
         if has_object || self.is_painting() || !self.document.is_settled() && !self.is_transforming() {
             return;
         }
@@ -634,10 +964,25 @@ impl Canvas {
 
     /// The box that the tool in hand moves.
     pub fn handles(&self, tool: &Tool, target: Target, sight: &Sight<'_>) -> Option<Handles> {
+        if !tool.holds_chosen() {
+            return None;
+        }
         if let Some(object) = self.edited(tool) {
             return Some(PlacedBox::of(object)).filter(|object| object.target() == target)?.handles(sight);
         }
         self.transforming.as_ref().filter(|_| tool.kind == Kind::Transform)?.handles(target, sight)
+    }
+
+    /// The boxes of the others that are chosen with the one that has the handles.
+    pub fn others(&self, tool: &Tool, target: Target, sight: &Sight<'_>) -> Vec<Handles> {
+        if !self.has_in_hand(tool) {
+            return Vec::new();
+        }
+        let leading = self.leading(tool);
+        let others = self.document.chosen().into_iter().filter(|&layer| Some(layer) != leading);
+        let others = others.filter_map(|layer| self.document.layers()[layer].object());
+        let boxes = others.map(|object| PlacedBox::of(object)).filter(|other| other.target() == target);
+        boxes.filter_map(|other| other.handles(sight)).collect()
     }
 
     /// Changes the numbers of the paint in hand. `shown_slot`: the one in the UV view.
@@ -645,16 +990,17 @@ impl Canvas {
         &mut self,
         model: &Model,
         display: &Display,
-        tool: &Tool,
+        tool: &mut Tool,
         shown_slot: usize,
         change: impl FnOnce(&mut Placement),
     ) -> Result<()> {
-        let layer = &self.document.layers()[self.document.active()];
-        ensure!(layer.is_shown(), "\"{}\" is hidden: show it or choose another layer", layer.name);
+        self.ensure_chosen_shown()?;
+        self.ensure_drawable(tool)?;
         if let Some(transforming) = self.transforming.as_mut().filter(|_| self.action.is_none()) {
             let target = transforming.target(tool.transform_on_texture, shown_slot);
             transforming.change(target, change)?;
             transforming.place(&mut self.document, &scene!(self, model, display), &self.textures, true);
+            self.put_along(model, display, tool)?;
         }
         Ok(())
     }
@@ -675,35 +1021,47 @@ impl Canvas {
         }
     }
 
-    /// Keeps the selected paint of the chosen layer for [`Self::paste`].
-    pub fn copy(&mut self) -> Result<()> {
+    /// The selected paint of each chosen layer that has some, for [`Self::paste`].
+    pub fn copy(&mut self) -> Result<Vec<Cutout>> {
         self.settle();
-        let cutout = Cutout::take(&self.document);
-        ensure!(cutout.is_some(), "There is no paint to copy on this layer within the selection");
-        self.copied = cutout;
-        Ok(())
+        let copied = self.document.chosen().into_iter().filter_map(|layer| Cutout::take(&self.document, layer));
+        let copied: Vec<_> = copied.collect();
+        ensure!(!copied.is_empty(), "There is no paint to copy on what is chosen, within the selection");
+        Ok(copied)
     }
 
-    /// Takes the selected paint off the chosen layer.
+    fn ensure_chosen_shown(&self) -> Result<()> {
+        self.document.chosen().into_iter().try_for_each(|layer| ensure_shown(&self.document.layers()[layer]))
+    }
+
+    /// Without its font a text cannot be drawn elsewhere, and would stay behind when the others are moved.
+    fn ensure_drawable(&self, tool: &mut Tool) -> Result<()> {
+        let texts = self.document.chosen().into_iter().filter_map(|layer| {
+            let object = self.document.layers()[layer].object()?;
+            if let Content::Text(text) = &object.content { Some(&text.font) } else { None }
+        });
+        texts.into_iter().try_for_each(|font| tool.placing.fonts.ensure_installed(font))
+    }
+
+    /// Takes the selected paint off the chosen layers.
     pub fn delete_selected(&mut self) -> Result<()> {
         self.settle();
-        let layer = self.document.layers()[self.document.active()].clone();
-        ensure_shown(&layer)?;
-        ensure_paint(&layer)?;
-        ensure!(self.document.delete_selected(), "\"{}\" has no paint within the selection", layer.name);
+        self.ensure_chosen_shown()?;
+        self.document.chosen().into_iter().try_for_each(|layer| ensure_paint(&self.document.layers()[layer]))?;
+        ensure!(self.document.delete_selected(), "There is no paint on what is chosen, within the selection");
         Ok(())
     }
 
-    pub fn has_copy(&self) -> bool {
-        self.copied.is_some()
-    }
-
-    /// Puts the copied paint on a new layer, where it was.
-    pub fn paste(&mut self) {
+    /// Puts copied paint on new layers, where it was. Returns whether all of it is there: it may come from something else
+    /// that was open, which has other textures.
+    pub fn paste(&mut self, copied: &[Cutout]) -> Result<bool> {
         self.settle();
-        if let Some(copied) = &self.copied {
-            self.document.paste(copied);
-        }
+        let fits: Vec<_> = copied.iter().map(|copied| copied.fit(&self.document)).collect();
+        let fitting = copied.iter().zip(&fits).filter(|(_, fit)| **fit != Fit::Nothing).map(|(copied, _)| copied);
+        let fitting: Vec<_> = fitting.collect();
+        ensure!(!fitting.is_empty(), "The copied paint was on textures that this model does not have");
+        self.document.paste(fitting);
+        Ok(fits.iter().all(|fit| *fit == Fit::Everything))
     }
 
     fn choose_clone_source(&mut self, model: &Model, display: &Display, target: Target, place: &Place) -> Result<()> {
@@ -759,7 +1117,7 @@ impl Canvas {
     fn end_action(&mut self) {
         match self.action.take() {
             Some(Action::Stroke(active)) => active.finish(&mut self.document),
-            Some(Action::Object(..)) => self.document.commit(),
+            Some(Action::Object { .. }) => self.document.commit(),
             // it may have given a text its colour
             Some(Action::Pick) if !self.is_transforming() => self.document.commit(),
             _ => {}

@@ -8,11 +8,11 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text};
 
-use crate::canvas::{Canvas, Kind, Tool};
+use crate::canvas::{Canvas, Hand, Kind, Tool};
 use crate::controls::BRUSH_DRAG;
 use crate::editor::{Editor, Wish};
 use crate::lettering::{Fonts, read_png};
-use crate::model::Opened;
+use crate::model::{Display, Model, Opened};
 use crate::palettes::{Colour, Palettes};
 use crate::placing::SIZES;
 use crate::selecting::Shape;
@@ -110,18 +110,26 @@ impl<V: Opened> Editor<'_, V> {
         for (shape, label, hint) in [
             (Shape::Rectangle, "Rectangle", "Drag over what you see of the model, or over the texture"),
             (Shape::Lasso, "Lasso", "Draw around it"),
-            (Shape::Island, "Island", "Click: everything that hangs together on the texture with that place"),
+            (
+                Shape::Island,
+                "Island",
+                "Click parts one by one: each is everything that hangs together on the texture there",
+            ),
             (Shape::Colour, "Colour", "Click: what has much the same colour, all layers together"),
         ] {
             ui.selectable_value(&mut select.shape, shape, label).on_hover_text(hint);
         }
         ui.separator();
-        for (combine, label, hint) in [
-            (Combine::Replace, "New", "Selects this and nothing else"),
-            (Combine::Add, "Add", "Selects this too (or hold Shift)"),
-            (Combine::Subtract, "Subtract", "Takes this out of the selection (or hold Alt)"),
-        ] {
-            ui.selectable_value(&mut select.combine, combine, label).on_hover_text(hint);
+        if select.shape == Shape::Island {
+            ui.weak("Click a part to add it, and again to take it out");
+        } else {
+            for (combine, label, hint) in [
+                (Combine::Replace, "New", "Selects this and nothing else"),
+                (Combine::Add, "Add", "Selects this too (or hold Shift)"),
+                (Combine::Subtract, "Subtract", "Takes this out of the selection (or hold Alt)"),
+            ] {
+                ui.selectable_value(&mut select.combine, combine, label).on_hover_text(hint);
+            }
         }
         if select.shape == Shape::Colour {
             ui.separator();
@@ -134,20 +142,20 @@ impl<V: Opened> Editor<'_, V> {
         ui.separator();
         let canvas = self.open.as_deref().map(|open| &open.canvas);
         let has_selection = canvas.is_some_and(|canvas| canvas.document.selection().is_some());
-        let has_copy = canvas.is_some_and(Canvas::has_copy);
+        let has_copy = !self.tool.copied.is_empty();
         ui.add_enabled_ui(has_selection, |ui| {
             let hint = self.shortcuts.hint("Select everything else", Action::InvertSelection);
             if ui.button("Invert").on_hover_text(hint).clicked() {
                 self.invert_selection();
             }
             self.clear_selection_button(ui);
-            let hint = self.shortcuts.hint("The selected paint of the chosen layer", Action::CopyPaint);
+            let hint = self.shortcuts.hint("The selected paint of the chosen layers", Action::CopyPaint);
             if ui.button("Copy").on_hover_text(hint).clicked() {
                 self.copy(ui.ctx());
             }
         });
         let paste = ui.add_enabled(has_copy, egui::Button::new("Paste"));
-        let hint = self.shortcuts.hint("On a new layer, where it was, ready to be moved", Action::PastePaint);
+        let hint = self.shortcuts.hint("On new layers, where it was, ready to be moved", Action::PastePaint);
         if paste.on_hover_text(hint).clicked() {
             self.paste();
         }
@@ -155,9 +163,20 @@ impl<V: Opened> Editor<'_, V> {
 
     fn transform_options(&mut self, ui: &mut egui::Ui) {
         let Some(canvas) = self.open.as_deref().map(|open| &open.canvas) else { return };
-        if !canvas.has_transformable_paint() {
-            ui.weak("There is no paint on the chosen layer within the selection");
+        if !self.tool.holds_chosen() {
+            ui.weak(
+                "Click a text or a picture, the paint of the chosen layer, or a layer in the list to take hold of it",
+            );
             return;
+        }
+        if !canvas.has_transformable_paint() {
+            ui.weak("There is no paint on what is chosen, within the selection");
+            return;
+        }
+        let count = canvas.document.chosen().len();
+        if count > 1 {
+            ui.strong(format!("{count} chosen"))
+                .on_hover_text("The box is around the paint of all of them, and texts and pictures go along with it");
         }
         let now = canvas.placement();
         let (mut turn, mut scale, mut flips) =
@@ -195,7 +214,8 @@ impl<V: Opened> Editor<'_, V> {
             }
         });
         if now.is_none() {
-            ui.weak("Drag the box, or click where it should go");
+            ui.weak("Drag the box, or Ctrl+click where it should go")
+                .on_hover_text("A click beside the box lets go of it");
         }
         if let Some(open) = self.open.as_deref_mut().filter(|_| is_changed) {
             let (slot, canvas) = (open.slot, &mut open.canvas);
@@ -209,16 +229,37 @@ impl<V: Opened> Editor<'_, V> {
 
     /// For the text or picture on the chosen layer, or for the next one if there is none to change.
     fn object_options(&mut self, ui: &mut egui::Ui, object: Option<&Placed>) {
-        let open = self.open.as_deref();
-        if open.is_some_and(|open| open.canvas.is_shown_otherwise(self.tool, self.display)) {
-            return self.other_view_options(ui, object);
+        let canvas = self.open.as_deref().map(|open| &open.canvas);
+        if let Some(object) = canvas.and_then(|canvas| canvas.shown_otherwise(self.tool, self.display)) {
+            return self.other_view_options(ui, &object);
+        }
+        let count = canvas.filter(|_| object.is_some()).map_or(0, |canvas| canvas.document.chosen().len());
+        let texts_colour = canvas.and_then(|canvas| canvas.edited_text(self.tool)).map(|text| text.colour);
+        if count > 1 {
+            let is_object = |&layer: &usize| canvas.is_some_and(|c| c.document.layers()[layer].object().is_some());
+            let objects = canvas.map_or(0, |canvas| canvas.document.chosen().iter().filter(|l| is_object(l)).count());
+            let (label, hint) = if objects == count {
+                (
+                    format!("{count} chosen"),
+                    "They move, turn and grow with the one that has the handles, and get its letters and colour. What lies \
+                     flat on another texture stays where it is. Shift+click adds one or takes it out, Esc leaves only this \
+                     one",
+                )
+            } else {
+                (
+                    format!("{objects} of {count} chosen"),
+                    "This changes only the texts and pictures. To move, turn or scale the chosen paint with them, use the \
+                     Transform tool",
+                )
+            };
+            ui.strong(label).on_hover_text(hint);
         }
         let settings = &mut self.tool.placing;
         let is_text = object.map_or(self.tool.kind == Kind::Text, |object| matches!(object.content, Content::Text(_)));
         // what is shown, and changed below
         let mut content = object.map(|object| object.content.clone());
         let mut lie = object.map(|object| object.lie);
-        let mut is_changed = false;
+        let (mut is_changed, mut new_colour) = (false, None);
         if is_text {
             let text = match &mut content {
                 Some(Content::Text(text)) => text,
@@ -239,6 +280,10 @@ impl<V: Opened> Editor<'_, V> {
                     Ok(picture) => chosen = picture,
                     Err(error) => *self.error = Some(format!("{error:#}")),
                 }
+            }
+            if let Some(mut colour) = texts_colour.filter(|_| count > 1) {
+                ui.label("Texts");
+                new_colour = self.palettes.button(ui, self.recent, &mut colour).then_some(colour);
             }
             if let Some(picture) = chosen {
                 settings.picture = Some(picture.clone());
@@ -276,36 +321,52 @@ impl<V: Opened> Editor<'_, V> {
             is_changed |= button.on_hover_text("On the left and the right of the model, readable on both").changed();
         }
         ui.separator();
-        if self.tool.kind != Kind::Transform && (object.is_some() || settings.another) {
-            let hint = "The next click puts another one on the model, on a layer of its own";
-            ui.toggle_value(&mut settings.another, "Another").on_hover_text(hint);
+        let mut is_another = self.tool.hand == Hand::Another;
+        if self.tool.kind != Kind::Transform && count < 2 && (object.is_some() || is_another) {
+            let hint = "The next click puts another one on the model, on a layer of its own, even on top of this one";
+            if ui.toggle_value(&mut is_another, "Another").on_hover_text(hint).clicked() {
+                self.tool.hand = if is_another { Hand::Another } else { Hand::Chosen };
+            }
         }
         let mut turn_into_paint = false;
         if object.is_some() {
             let hint = "Makes it ordinary paint: it can be painted on then, but no longer changed as a text or picture";
             turn_into_paint = ui.button("To paint").on_hover_text(hint).clicked();
         } else {
-            ui.weak("Click where it should go");
+            ui.weak("Click where it should go, or one that is there to change it");
         }
 
         if let Some((content, lie)) = content.zip(lie).filter(|_| is_changed) {
-            self.change_object(ui.ctx(), |object| (object.content, object.lie) = (content, lie));
+            let change = |object: &mut Placed| (object.content, object.lie) = (content, lie);
+            self.change_canvas(ui.ctx(), |canvas, model, display, tool| {
+                canvas.change_object(model, display, tool, change)
+            });
+        }
+        if let Some(colour) = new_colour {
+            self.change_canvas(ui.ctx(), |canvas, model, display, tool| {
+                canvas.colour_texts(model, display, tool, colour)
+            });
         }
         if turn_into_paint {
             self.step(Document::turn_into_paint);
         }
     }
 
-    fn change_object(&mut self, ctx: &egui::Context, change: impl FnOnce(&mut Placed)) {
+    /// Changes texts and pictures, as [`Self::change_live`] does it.
+    fn change_canvas(
+        &mut self,
+        ctx: &egui::Context,
+        change: impl FnOnce(&mut Canvas, &Model, &Display, &mut Tool) -> Result<()>,
+    ) {
         let Some(open) = self.open.as_deref_mut() else { return };
-        let result = open.canvas.change_object(&open.vehicle, self.display, self.tool, change);
+        let result = change(&mut open.canvas, &open.vehicle, self.display, self.tool);
         *self.error = result.err().map(|error| format!("{error:#}"));
         *self.unfinished = Some(ctx.input(|input| input.time));
     }
 
     /// Instead of the options of a text or picture that was placed while other parts of the model were shown.
-    fn other_view_options(&mut self, ui: &mut egui::Ui, object: Option<&Placed>) {
-        let model = object.and_then(|object| object.view["model"].as_str());
+    fn other_view_options(&mut self, ui: &mut egui::Ui, object: &Placed) {
+        let model = object.view["model"].as_str();
         let is_elsewhere = model.is_some_and(|model| model != self.display.model);
         if is_elsewhere {
             ui.weak("This was placed on another variant of the model.");
@@ -313,9 +374,7 @@ impl<V: Opened> Editor<'_, V> {
             ui.weak("Other parts of the model are shown than when this was placed.");
         }
         let hint = "Opens, closes, shows and hides parts and slots as they were then, on the variant that was open";
-        if ui.button("Show them as they were").on_hover_text(hint).clicked()
-            && let Some(object) = object
-        {
+        if ui.button("Show them as they were").on_hover_text(hint).clicked() {
             match model.filter(|_| is_elsewhere) {
                 Some(model) => *self.wish = Some(Wish::ShowModel(model.to_owned(), object.view.clone())),
                 None => *self.error = self.display.show_again(&object.view).err().map(|error| format!("{error:#}")),

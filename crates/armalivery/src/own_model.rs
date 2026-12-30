@@ -483,7 +483,8 @@ impl Setup {
         let (mut slots, mut layouts) = (Vec::new(), Vec::new());
         for (number, (image, is_image)) in bases.into_iter().enumerate() {
             let (info, size) = (&shape.slots[number], [image.width, image.height]);
-            let slot = Slot::new(chosen[number].label(), size, image.rgba.as_chunks::<4>().0.to_vec())?;
+            let mut slot = Slot::new(chosen[number].label(), size, image.rgba.as_chunks::<4>().0.to_vec())?;
+            slot.layout = format!("{} of {}", info.origin.key, self.path.display()); // others may have a camo1 too
             slots.push(slot.of(info.origin.clone(), info.number));
             layouts.push(SlotLayout::new(gpu, &shape, number, size, is_image));
         }

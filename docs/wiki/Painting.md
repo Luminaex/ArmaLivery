@@ -12,12 +12,14 @@ The left button paints: in the 3D view across every texture slot under the brush
 | **S** | Clone: **Alt**+click where to copy from, then paint |
 | **G** | Fill: a whole UV island, or the part of it with a similar colour |
 | **I** | Eyedropper (or **Alt**+click with any tool but Clone) |
-| **M** | Select by rectangle, lasso, UV island or colour. **Shift** adds, **Alt** subtracts, **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layer |
+| **M** | Select by rectangle, lasso, UV island or colour. With **Island**, click parts one by one to add them, and click one again to take it out. With the others **Shift** adds and **Alt** subtracts; **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layers |
 | **T** | Transform: move, scale, turn or flip. **Enter** puts it down, **Esc** cancels |
 | **X** | Text: write it at the top, then click where it should go |
 | **P** | Picture: a PNG, placed in the same way |
 
-**Ctrl+C** copies the selected paint and **Ctrl+V** puts it on a new layer, ready to be moved.
+**Ctrl+C** copies the selected paint and **Ctrl+V** puts it on a new layer, ready to be moved. That also works from one
+[tab](Getting-started.md#several-things-at-once) to another, where the other model has the same textures or ones that are laid
+out alike, such as another colour of the same vehicle.
 
 In the 3D view a selection takes what you can see, not what is behind. Brush, eraser, fill and clone stay inside it.
 
@@ -39,7 +41,41 @@ A text or a picture has a layer of its own, lies on the surface across panels an
 layer to change, move, turn, scale or flip it. **Another** puts the next one down, **To paint** turns it into ordinary paint.
 A click in the UV view lays it flat on that texture.
 
+Drag it, or its corners and knob. A click anywhere else, on the model or beside it, only lets go of it: nothing moves, and
+nothing new is placed by that click. After that a click on a text or picture takes hold of it, and with Text or Picture a click
+on a free place puts the next one there. **Ctrl**+click brings what you have in hand to the pointer, also from one view to the
+other. Transform treats paint in the same way: a click beside the box leaves the paint where it is now.
+
+Dragged over a seam or an edge, paint follows the surface. Where less than half of it would find a place it stays at the last one
+that holds it, and the line at the bottom says so. It also says how much is cut off when you put it down, such as over a window or
+past the end of the model. A text or picture that went along to where nothing of it can be seen is still in the list of layers.
+
 You can also drop a PNG onto the window: the Picture tool then has it in hand, and the next click puts it on a new layer.
+
+### Several at once
+
+**Shift** or **Ctrl**+click layers in the list to choose several, of any kind. Texts and pictures can also be chosen in a view, with
+**Shift**+click and Text, Picture or Transform. The same again lets go of one, and **Esc** leaves only the last. The brush and the
+other painting tools work on the brightest one in the list. Everything else goes to all of them, as one step to undo:
+
+- **Transform** has one box around the chosen paint. Texts and pictures go along with it, if they lie where the paint is moved:
+  on the model, or flat on the same texture.
+- **Delete**, **Duplicate**, **Copy** and **Paste**, the tick, opacity, blend mode and **Effects**. A setting that you do not touch in
+  Effects stays what it is on each layer.
+- Drag one in the list and the others move with it, and lie next to each other then.
+- **Merge** makes them one layer. They must lie directly on each other and be shown, and the lowest needs the blend mode Normal;
+  the grey button says what is missing.
+
+With texts and pictures only:
+
+- Drag, turn or scale one, and the others follow as if all were on one sheet that is laid onto the model: round bends and over
+  gaps they keep their distances along the surface, and moved back they lie as before. What is on another side of the model only
+  goes along. Each has its box; the handles are on the one you used last.
+- Font, bold, italic and colour go to all chosen texts. Opacity, blend mode and **Effects** go to all of them; **Hue** there is
+  how to recolour pictures.
+
+They can lie on different slots of the model. What lies flat on another texture than the one you drag, or on the model while you
+drag one that is flat, turns and grows but stays where it is.
 
 **Decals**, with the Picture tool, has ready-made ones and yours: **Keep the picture in use** adds the picture you have.
 
@@ -55,15 +91,20 @@ One stack covers all slots. Each layer has an opacity and a blend mode.
 
 - **Ctrl+Shift+N** adds one, **Ctrl+J** duplicates, **Ctrl+E** merges down, **Delete** deletes. Double click to rename, drag
   to move. A right click on a layer has all of this too, and **Clear**, which takes everything off it.
-- While something is selected, **Delete** only takes the selected paint off the chosen layer, on all slots at once. The button
+- While something is selected, **Delete** only takes the selected paint off the chosen layers, on all slots at once. The button
   then says **Delete selected**, and **Clear** in the right click menu becomes **Delete selected paint**; **Delete layer** is
   still there. A text or picture has to be turned into paint first, with **To paint**.
-- **Alt**+click on a layer's tick shows only that layer. The same again brings back those that were shown before. If you change
+- **Alt**+click on a layer's tick shows only that layer, or all that are chosen. The same again brings back those that were shown before. If you change
   a tick by hand in between, that counts from then on.
 - Deleting the only layer asks first: its paint goes and an empty layer takes its place. Undo brings it back.
 - After merging down, a blend mode of the upper layer only counts where the lower layer has paint.
-- **Effects** has an outline, a shadow, and hue, saturation and brightness. Outline and shadow are measured on the model, so
+- **Effects** opens a small window; a click beside it closes it. It has an outline, a shadow, and hue, saturation and brightness. Outline and shadow are measured on the model, so
   they carry on over seams.
+
+## Menus
+
+A click beside an open menu closes it and does nothing else, so it does not paint. You still have the same tool, and its keys
+work at once. The right and the middle mouse button turn and move the view while a menu is open.
 
 ## Shared places
 

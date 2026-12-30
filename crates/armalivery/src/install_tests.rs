@@ -15,13 +15,13 @@ use eframe::egui::{
 };
 use eframe::wgpu;
 use glam::Vec3;
-use paint_core::{Blend, BuiltIn, Content, Document, OutlineEffect, Picture, Pixel, Placed, ShadowEffect, Text};
+use paint_core::{Blend, BuiltIn, Content, Document, Lie, OutlineEffect, Picture, Pixel, Placed, ShadowEffect, Text};
 use rayon::prelude::*;
 
 use crate::app::{App, OpenVehicle, Panels};
 use crate::brushes::{BrushSettings, TipName};
 use crate::camera::View;
-use crate::canvas::{Canvas, Kind};
+use crate::canvas::{Canvas, Hand, Kind};
 use crate::catalogue::{Catalogue, Category, Subject};
 use crate::controls::Buttons;
 use crate::game_files::GameFiles;
@@ -31,6 +31,7 @@ use crate::mesh::{Hidden, Mesh, PartState, SQUAD_LOGO};
 use crate::model::Display;
 use crate::own_model::{self, Purpose, Setup};
 use crate::settings::Settings;
+use crate::tabs;
 use crate::tasks::{Dialog, Next};
 use crate::textures::{Texture, Use};
 use crate::update::tests::Fake;
@@ -185,7 +186,7 @@ fn is_on_the_back(mesh: &paint_ui::mesh::Mesh) -> Result<()> {
     Ok(())
 }
 
-const SIZE: [u32; 2] = [1600, 900];
+const SIZE: [u32; 2] = [1600, 932];
 
 /// Draws the whole window for one vehicle off screen and saves it as a PNG in the temporary folder, to be looked at.
 /// `ARMALIVERY_CLASS` picks the vehicle; `ARMALIVERY_POINTER` ("x,y") puts the pointer somewhere.
@@ -211,7 +212,7 @@ fn draws_a_vehicle() {
 #[ignore = "reads the installed game"]
 fn the_pointer_moves_the_camera_and_picks_slots() {
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
-    let (door, wheel) = (pos2(494.0, 536.0), pos2(661.0, 658.0));
+    let (door, wheel) = (pos2(494.0, 568.0), pos2(661.0, 690.0));
     let button = |button, pos, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
 
     window.frame(vec![Event::PointerMoved(wheel)]);
@@ -276,7 +277,7 @@ fn paints_two_slots_and_exports_them() {
     let untouched = looks(&window);
 
     // from the door down over the wheel, in one stroke
-    let (door, wheel) = (pos2(494.0, 536.0), pos2(661.0, 658.0));
+    let (door, wheel) = (pos2(494.0, 568.0), pos2(661.0, 690.0));
     let press = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -306,7 +307,7 @@ fn paints_two_slots_and_exports_them() {
     assert!(looks(&window) == after_stroke);
 
     // a stroke in the UV view, and back
-    let (left, right) = (pos2(1176.0, 385.0), pos2(1271.0, 403.0));
+    let (left, right) = (pos2(1176.0, 417.0), pos2(1271.0, 435.0));
     window.frame(vec![Event::PointerMoved(left)]);
     window.frame(vec![press(left, true), Event::PointerMoved(right), press(right, false)]);
     let hover = window.opened().hover.clone().unwrap();
@@ -316,18 +317,18 @@ fn paints_two_slots_and_exports_them() {
     window.frame(key(Key::Z, Modifiers::COMMAND));
     assert!(looks(&window) == after_stroke);
 
-    // opening something else asks first, and saving comes back to it
+    // closing it asks first, and saving comes back to it
     let ctx = window.ctx.clone();
-    window.panels().request(&ctx, Next::OpenClass("C_Hatchback_01_F".into()));
+    window.panels().request(&ctx, Next::CloseTab(0));
     (0..30).for_each(|_| window.frame(vec![])); // it fades in
     window.screen.save(&folder.join("question.png"));
     window.frame(key(Key::Escape, Modifiers::NONE));
     assert!(window.panels().dialog.is_none() && looks(&window) == after_stroke);
     let project = folder.join("van.armalivery");
-    window.panels().request(&ctx, Next::OpenClass("C_Hatchback_01_F".into()));
+    window.panels().request(&ctx, Next::CloseTab(0));
     assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(_))));
     let click = |pos| vec![Event::PointerMoved(pos), press(pos, true), press(pos, false)];
-    let (dont_save, cancel) = (pos2(768.0, 476.0), pos2(841.0, 476.0));
+    let (dont_save, cancel) = (pos2(768.0, 492.0), pos2(841.0, 492.0));
     window.frame(click(cancel));
     assert!(window.panels().dialog.is_none() && looks(&window) == after_stroke);
     window.panels().save_to(&ctx, folder.join("no such folder").join("van.armalivery"), Some(Next::Quit));
@@ -339,11 +340,11 @@ fn paints_two_slots_and_exports_them() {
     window.panels().closing(&ctx);
     assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(Next::Quit))) && !window.panels().may_close);
     window.panels().dialog = None;
-    window.panels().save_to(&ctx, project.clone(), Some(Next::OpenClass("C_Hatchback_01_F".into())));
+    window.panels().save_to(&ctx, project.clone(), Some(Next::CloseTab(0)));
     window.wait();
-    assert_eq!(window.opened().vehicle.class, "C_Hatchback_01_F");
+    assert!(window.panels().open.is_none());
 
-    window.panels().request(&ctx, Next::OpenProject(project.clone()));
+    window.reopen(&project);
     window.wait();
     assert!(looks(&window) == after_stroke && !window.opened().canvas.document.has_unsaved_changes());
     assert_eq!(window.opened().project, Some(project));
@@ -376,11 +377,11 @@ fn paints_two_slots_and_exports_them() {
     window.frame(vec![]);
     window.frame(click(door));
     assert!(window.opened().canvas.document.has_unsaved_changes());
-    window.panels().request(&ctx, Next::OpenClass("C_Hatchback_01_F".into()));
+    window.panels().request(&ctx, Next::CloseTab(0));
     (0..30).for_each(|_| window.frame(vec![]));
     window.frame(click(dont_save));
     window.wait();
-    assert_eq!(window.opened().vehicle.class, "C_Hatchback_01_F");
+    assert!(window.panels().open.is_none());
 }
 
 /// Paints, saves, opens and exports a uniform and a backpack whose texture is not square. The files stay in
@@ -388,7 +389,7 @@ fn paints_two_slots_and_exports_them() {
 #[test]
 #[ignore = "reads the installed game"]
 fn paints_a_uniform_and_a_backpack_and_exports_them() {
-    let middle = pos2(560.0, 344.0);
+    let middle = pos2(560.0, 376.0);
     for (class, name) in [("U_B_CombatUniform_mcam", "uniform"), ("B_Kitbag_mcamo", "backpack")] {
         let folder = std::env::temp_dir().join("ArmaLiveryScratch").join(name);
         if folder.exists() {
@@ -413,15 +414,15 @@ fn paints_a_uniform_and_a_backpack_and_exports_them() {
         let vanilla = look(&window);
 
         // the right sleeve, or across the bag
-        let from = if is_uniform { pos2(473.0, 298.0) } else { middle + vec2(-60.0, 60.0) };
-        let to = if is_uniform { pos2(413.0, 374.0) } else { middle + vec2(60.0, 200.0) };
+        let from = if is_uniform { pos2(473.0, 330.0) } else { middle + vec2(-60.0, 60.0) };
+        let to = if is_uniform { pos2(413.0, 406.0) } else { middle + vec2(60.0, 200.0) };
         window.panels().tool.brush.size = 0.06;
         window.drag(from, to);
         assert!(look(&window) != vanilla);
         window.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         window.key(Key::G, Modifiers::NONE);
         window.panels().tool.colour = [30, 80, 170];
-        window.click(if is_uniform { pos2(1176.0, 176.0) } else { pos2(1223.0, 318.0) });
+        window.click(if is_uniform { pos2(1176.0, 208.0) } else { pos2(1223.0, 350.0) });
         assert_eq!(window.panels().error, None);
         let painted = look(&window);
         window.frame(vec![Event::PointerMoved(from)]);
@@ -437,7 +438,7 @@ fn paints_a_uniform_and_a_backpack_and_exports_them() {
             window.panels().display.shared = false;
             window.panels().backpack.shown = true;
             turn(&mut window, View::RearCorner);
-            let on_bag = pos2(610.0, 323.0);
+            let on_bag = pos2(610.0, 355.0);
             window.frame(vec![Event::PointerMoved(on_bag)]);
             window.frame(vec![]);
             window.screen.save(&folder.join("worn.png"));
@@ -458,14 +459,14 @@ fn paints_a_uniform_and_a_backpack_and_exports_them() {
                 texts.iter().find(|(text, _)| text.contains("insignia")).unwrap().0.clone()
             };
             window.click_label(&title);
-            window.click(pos2(1309.0, 328.0));
+            window.click(pos2(1309.0, 360.0));
             assert!(window.panels().error.as_ref().is_some_and(|error| error.contains("insignia")));
         }
 
         let project = folder.join("project.armalivery");
         window.panels().save_to(&ctx, project.clone(), None);
         window.wait();
-        window.panels().request(&ctx, Next::OpenProject(project));
+        window.reopen(&project);
         window.wait();
         assert!(look(&window) == painted && window.opened().vehicle.class == class);
         window.panels().export_to(&ctx, &folder);
@@ -502,7 +503,7 @@ fn sends_paint_to_a_test_mission() {
         (0..12).for_each(|_| window.frame(vec![]));
         window.screen.save(&base.with_extension(name));
     };
-    window.drag(pos2(494.0, 536.0), pos2(661.0, 658.0)); // over both slots
+    window.drag(pos2(494.0, 568.0), pos2(661.0, 690.0)); // over both slots
     window.click_label("Send to game");
     assert!(window.panels().error.as_ref().is_some_and(|error| error.contains("no Arma 3 profile")));
 
@@ -538,7 +539,7 @@ fn sends_paint_to_a_test_mission() {
     assert!(window.panels().dialog.is_none() && window.panels().notice.is_some());
     let manifest = fs::read_to_string(live.join("manifest_2.txt")).unwrap();
     assert!(manifest.contains(r##"[0,"#reset"],[1,"#reset"]"##) && !manifest.contains(".paa"));
-    window.click(pos2(494.0, 536.0));
+    window.click(pos2(494.0, 568.0));
     assert_eq!(window.panels().notice, None);
 
     // the settings can change it
@@ -633,7 +634,7 @@ fn paints_the_squad_logo() {
     window.panels().tool.placing.text.text = "R".into();
     window.panels().tool.placing.text_size = 0.12;
     window.key(Key::X, Modifiers::NONE);
-    window.click(pos2(1313.0, 330.0));
+    window.click(pos2(1313.0, 362.0));
     assert_eq!(window.panels().error, None);
     assert!(window.opened().canvas.document.is_painted(logo));
     assert!(flat(&window)[..logo] == before, "nothing else is painted");
@@ -643,7 +644,7 @@ fn paints_the_squad_logo() {
         mesh.corners(group.triangles.start)[0]
     };
     println!("a plate at {centre}");
-    window.frame(vec![Event::PointerMoved(pos2(20.0, 800.0))]);
+    window.frame(vec![Event::PointerMoved(pos2(20.0, 832.0))]);
     let camera = &mut window.panels().open.as_mut().unwrap().model_view.camera;
     camera.look_from(if centre.x > 0.0 { View::Right } else { View::Left });
     camera.frame(centre - 0.5, centre + 0.5);
@@ -670,10 +671,10 @@ fn paints_the_squad_logo() {
     let project = folder.join("logo.armalivery");
     window.panels().save_to(&ctx, project.clone(), None);
     window.wait();
-    window.panels().request(&ctx, Next::OpenProject(older));
+    window.reopen(&older);
     window.wait();
     assert_eq!(window.opened().canvas.document.slots().len(), logo, "a project without it opens without it");
-    window.panels().request(&ctx, Next::OpenProject(project));
+    window.reopen(&project);
     window.wait();
     assert!(flat(&window) == painted);
 
@@ -700,7 +701,7 @@ fn builds_a_layered_livery() {
     fs::create_dir_all(&folder).unwrap();
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
     let look = |window: &Window| window.opened().canvas.document.flatten(0);
-    let (vanilla, door) = (look(&window), pos2(494.0, 536.0));
+    let (vanilla, door) = (look(&window), pos2(494.0, 568.0));
     let ctx = window.ctx.clone();
 
     // the whole island under the door, then a stroke over it on a layer of its own
@@ -739,7 +740,7 @@ fn builds_a_layered_livery() {
     window.panels().tool.fill_similar = true;
     let before = look(&window);
     window.change(|document| document.add_layer());
-    window.click(pos2(1223.0, 385.0));
+    window.click(pos2(1223.0, 417.0));
     let error = window.panels().error.clone();
     println!(
         "flood in the UV view: {} texels, {error:?}",
@@ -777,20 +778,20 @@ fn the_layer_panel_does_what_it_says() {
         layers.map(|l| (l.name.clone(), l.visible, (l.opacity * 100.0).round() as u32)).collect()
     };
     let one = |name: &str, visible, opacity| (name.to_owned(), visible, opacity);
-    let (upper, lower) = (pos2(1200.0, 661.0), pos2(1200.0, 688.0));
-    window.click(pos2(1054.0, 602.0)); // New
+    let (upper, lower) = (pos2(1200.0, 693.0), pos2(1200.0, 720.0));
+    window.click(pos2(1054.0, 634.0)); // New
     assert_eq!(layers(&window), [one("Layer 1", true, 100), one("Layer 2", true, 100)]);
 
     // the whole drag is one step, and the keys work right after it
     let version = window.opened().canvas.document.version();
-    window.drag(pos2(1288.0, 626.0), pos2(1241.0, 626.0));
+    window.drag(pos2(1288.0, 658.0), pos2(1241.0, 658.0));
     let opacity = layers(&window)[1].2;
     assert!((40..60).contains(&opacity), "{opacity}");
     assert_eq!(window.opened().canvas.document.version(), version + 1);
     window.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(layers(&window)[1].2, 100);
 
-    window.click(pos2(1041.0, 688.0)); // the lower one's tick
+    window.click(pos2(1041.0, 720.0)); // the lower one's tick
     assert_eq!(layers(&window)[0], one("Layer 1", false, 100));
     (0..30).for_each(|_| window.frame(vec![])); // egui counts clicks in a row wherever they are
     window.click(lower);
@@ -830,13 +831,13 @@ fn the_layer_panel_does_what_it_says() {
     assert_eq!(layers(&window), [one("Layer 2", true, 100), one("Base coat, b", false, 100)]);
     window.key(Key::Z, Modifiers::COMMAND);
 
-    window.click(pos2(1041.0, 688.0));
+    window.click(pos2(1041.0, 720.0));
     window.click(upper);
-    window.click(pos2(1207.0, 602.0)); // Merge down
+    window.click(pos2(1207.0, 634.0)); // Merge down
     assert_eq!(layers(&window), [one("Base coat, b", true, 100)]);
 
     // the name that is being typed goes to its layer, not to the one that takes its number
-    window.click(pos2(1054.0, 602.0)); // New
+    window.click(pos2(1054.0, 634.0)); // New
     window.panels().open.as_mut().unwrap().renaming = Some((1, "Half typed".into()));
     window.frame(vec![]);
     window.click_label("Duplicate");
@@ -856,7 +857,7 @@ fn the_layer_panel_does_what_it_says() {
 fn recovers_painting_after_a_crash() {
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
     let autosaves = window.panels().places.autosaves();
-    let door = pos2(494.0, 536.0);
+    let door = pos2(494.0, 568.0);
     window.drag(door, door + vec2(60.0, 10.0));
     fs::create_dir_all(&autosaves).unwrap(); // the first autosave may not have made it yet
     let project = autosaves.join("the user's own.armalivery");
@@ -889,7 +890,7 @@ fn recovers_painting_after_a_crash() {
     let picture = std::env::temp_dir().join("ArmaLiveryScratch").join("recovery.png");
     window.screen.save(&picture);
     println!("{}", picture.display());
-    window.click(pos2(511.0, 467.0)); // Recover
+    window.click(pos2(511.0, 483.0)); // Recover
     let ctx = window.ctx.clone();
     window.wait();
     let opened = window.opened();
@@ -981,7 +982,7 @@ fn draws_moving_parts() {
             source: MouseWheelSource::Wheel,
             modifiers: Modifiers::NONE,
         };
-        window.frame(vec![Event::PointerMoved(pos2(560.0, 485.0)), zoom]);
+        window.frame(vec![Event::PointerMoved(pos2(560.0, 517.0)), zoom]);
         (0..30).for_each(|_| window.frame(vec![]));
         for state in [PartState::Closed, PartState::Open, PartState::Hidden] {
             window.panels().display.parts.fill(state);
@@ -1013,7 +1014,7 @@ fn paints_what_the_doors_cover() {
     let camera = &mut window.panels().open.as_mut().unwrap().model_view.camera;
     camera.look_from(View::Right);
     camera.frame(min, max);
-    let middle = pos2(560.0, 489.0);
+    let middle = pos2(560.0, 521.0);
     let looks = |window: &Window| -> Vec<Vec<Pixel>> {
         let document = &window.opened().canvas.document;
         (0..document.slots().len()).map(|slot| document.flatten(slot)).collect()
@@ -1068,7 +1069,7 @@ fn paints_what_the_doors_cover() {
     assert!(egui::Popup::is_any_open(&window.ctx));
     (0..20).for_each(|_| window.frame(vec![]));
     window.screen.save(&folder.join("menu.png"));
-    window.click(pos2(453.0, 718.0));
+    window.click(pos2(453.0, 750.0));
     assert_eq!(window.opened().canvas.document.version(), version);
 }
 
@@ -1079,7 +1080,7 @@ fn mirrors_and_clones_on_a_real_vehicle() {
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("brushes");
     fs::create_dir_all(&folder).unwrap();
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
-    let (door, wheel) = (pos2(494.0, 536.0), pos2(661.0, 658.0));
+    let (door, wheel) = (pos2(494.0, 568.0), pos2(661.0, 690.0));
     let look = |window: &Window, slot| window.opened().canvas.document.flatten(slot);
     // where the pointer is on the model
     let place = |window: &mut Window, pos| {
@@ -1096,7 +1097,7 @@ fn mirrors_and_clones_on_a_real_vehicle() {
     let colour = |window: &Window, at: Vec3, normal: Vec3| {
         let (opened, display) =
             (window.opened(), Display { parts: window.opened().vehicle.rig.start(), ..Default::default() });
-        let found = opened.vehicle.nearest(at, normal, 0.05, 0, &display);
+        let found = opened.vehicle.nearest(at, normal, 0.05, 0, &display, |_| true);
         let found = found.unwrap_or_else(|| panic!("nothing at {at} that faces {normal}"));
         let uvs = opened.vehicle.mesh.corner_uvs(found.triangle);
         let uv = (uvs[0] * found.weights[0] + uvs[1] * found.weights[1] + uvs[2] * found.weights[2]).fract_gl();
@@ -1117,7 +1118,7 @@ fn mirrors_and_clones_on_a_real_vehicle() {
     assert!([colour(&window, at, normal).1, colour(&window, mirror(at), mirror(normal)).1].iter().all(|c| *c != red));
 
     // in the UV view
-    let places = (0..400).map(|i| pos2(1140.0 + (i % 20) as f32 * 20.0, 140.0 + (i / 20) as f32 * 20.0));
+    let places = (0..400).map(|i| pos2(1140.0 + (i % 20) as f32 * 20.0, 172.0 + (i / 20) as f32 * 20.0));
     let on_side = places.into_iter().find_map(|pos| {
         window.frame(vec![Event::PointerMoved(pos)]);
         window.opened().hover.as_ref()?;
@@ -1136,10 +1137,10 @@ fn mirrors_and_clones_on_a_real_vehicle() {
     window.key(Key::S, Modifiers::NONE);
     window.click(wheel);
     assert!(window.panels().error.as_ref().is_some_and(|error| error.contains("Alt+click")));
-    let (from, to) = (place(&mut window, pos2(453.0, 556.0)), place(&mut window, wheel));
+    let (from, to) = (place(&mut window, pos2(453.0, 588.0)), place(&mut window, wheel));
     let ((from_slot, source), (to_slot, before)) = (colour(&window, from.0, from.1), colour(&window, to.0, to.1));
     assert!(from_slot != to_slot && source != before);
-    window.click_with(pos2(453.0, 556.0), Modifiers::ALT);
+    window.click_with(pos2(453.0, 588.0), Modifiers::ALT);
     assert_eq!(window.panels().error, None);
     window.click(wheel);
     let copied = colour(&window, to.0, to.1).1;
@@ -1186,7 +1187,7 @@ fn mirrors_and_clones_on_a_real_vehicle() {
 
     // the brush's menu
     window.key(Key::B, Modifiers::NONE);
-    window.click_menu(pos2(153.0, 37.0));
+    window.click_menu(pos2(153.0, 69.0));
     (0..20).for_each(|_| window.frame(vec![]));
     window.screen.save(&folder.join("menu.png"));
 }
@@ -1224,7 +1225,7 @@ fn selects_and_transforms_on_a_real_vehicle() {
         window.opened().canvas.document.selection().map_or(0, |selection| selection.amount(slot, texel))
     };
     let red = [200, 30, 30, 255];
-    let door = pos2(481.0, 531.0);
+    let door = pos2(481.0, 563.0);
 
     // a rectangle on the door, and a stroke right across it
     window.key(Key::M, Modifiers::NONE);
@@ -1246,7 +1247,7 @@ fn selects_and_transforms_on_a_real_vehicle() {
     window.key(Key::T, Modifiers::NONE);
     picture(&mut window, "3_box");
     assert!(window.opened().canvas.has_transformable_paint());
-    let wheel = pos2(661.0, 658.0);
+    let wheel = pos2(661.0, 690.0);
     let (from_slot, to_slot) = (texel(&mut window, door).0, texel(&mut window, wheel).0);
     assert_ne!(from_slot, to_slot);
     let start = Instant::now();
@@ -1260,8 +1261,8 @@ fn selects_and_transforms_on_a_real_vehicle() {
     window.key(Key::Escape, Modifiers::NONE);
     assert!(flat(&window) == painted && window.opened().canvas.document.is_settled());
 
-    // a click puts it there too; turned by the numbers, and put down with another tool
-    window.click(pos2(413.0, 485.0));
+    // Ctrl+click puts it there too; turned by the numbers, and put down with another tool
+    window.click_with(pos2(413.0, 517.0), Modifiers::COMMAND);
     window.change_transform(|placement| (placement.turn, placement.scale) = (0.6, 1.5));
     picture(&mut window, "5_turned");
     let turned = flat(&window);
@@ -1270,7 +1271,7 @@ fn selects_and_transforms_on_a_real_vehicle() {
     assert!(!window.opened().canvas.is_transforming() && window.opened().canvas.document.is_settled());
     assert!(flat(&window) == turned);
     picture(&mut window, "6_applied");
-    assert!(selected(&mut window, pos2(413.0, 485.0)) > 0, "the selection went along");
+    assert!(selected(&mut window, pos2(413.0, 517.0)) > 0, "the selection went along");
     window.key(Key::Z, Modifiers::COMMAND);
     assert!(flat(&window) == painted);
 
@@ -1288,7 +1289,7 @@ fn selects_and_transforms_on_a_real_vehicle() {
     window.frame(vec![]);
     let boxed = |window: &Window| window.opened().canvas.placement();
     let on_texture =
-        (0..60 * 60).map(|i| pos2(1140.0 + (i % 60) as f32 * 7.0, 110.0 + (i / 60) as f32 * 7.0)).find(|&pos| {
+        (0..60 * 60).map(|i| pos2(1140.0 + (i % 60) as f32 * 7.0, 142.0 + (i / 60) as f32 * 7.0)).find(|&pos| {
             window.frame(vec![Event::PointerMoved(pos)]);
             let Some(hover) = &window.opened().hover else { return false };
             let at = hover.uv.fract_gl() * width as f32;
@@ -1314,16 +1315,17 @@ fn selects_and_transforms_on_a_real_vehicle() {
     window.frame(vec![Event::Copy]);
     window.frame(vec![Event::Paste("anything".into())]);
     assert_eq!(window.opened().canvas.document.layers().len(), 2);
-    window.click(pos2(413.0, 485.0));
+    window.click_with(pos2(413.0, 517.0), Modifiers::COMMAND);
     window.key(Key::Enter, Modifiers::NONE);
     picture(&mut window, "8_pasted");
-    assert_eq!([door, pos2(413.0, 485.0)].map(|pos| colour(&mut window, pos)), [red; 2]);
+    assert_eq!([door, pos2(413.0, 517.0)].map(|pos| colour(&mut window, pos)), [red; 2]);
     window.key(Key::Z, Modifiers::COMMAND);
     window.key(Key::Z, Modifiers::COMMAND);
     assert!(flat(&window) == painted && window.opened().canvas.document.layers().len() == 1);
 
     // by island, by colour everywhere, inverted, cleared
     window.key(Key::M, Modifiers::NONE);
+    window.change(|document| document.select(None)); // a click takes out what is selected
     window.panels().tool.select.shape = Shape::Island;
     window.click(door);
     picture(&mut window, "9_island");
@@ -1344,7 +1346,7 @@ fn selects_and_transforms_on_a_real_vehicle() {
     // how long the frames of a large patch take: most of the side
     window.panels().tool.select.shape = Shape::Rectangle;
     let start = Instant::now();
-    window.drag(pos2(271.0, 313.0), pos2(757.0, 739.0));
+    window.drag(pos2(271.0, 345.0), pos2(757.0, 771.0));
     println!("most of the van selected in {:?}", start.elapsed());
     window.key(Key::B, Modifiers::NONE);
     window.panels().tool.brush.size = 5.0;
@@ -1384,11 +1386,11 @@ fn makes_a_gif_of_a_full_turn() {
         window.panels().display.wireframe = true;
         window.panels().backpack.shown = true;
         window.key(Key::M, Modifiers::NONE);
-        window.drag(pos2(413.0, 415.0), pos2(656.0, 617.0));
+        window.drag(pos2(413.0, 447.0), pos2(656.0, 649.0));
         window.key(Key::B, Modifiers::NONE);
         window.panels().tool.colour = [255, 210, 0];
         window.panels().tool.brush.size = 0.4;
-        window.drag(pos2(494.0, 516.0), pos2(615.0, 516.0));
+        window.drag(pos2(494.0, 548.0), pos2(615.0, 548.0));
         let path = folder.join(format!("{class}.gif"));
         let ctx = window.ctx.clone();
         let start = Instant::now();
@@ -1438,8 +1440,8 @@ fn a_patch_goes_to_the_other_side() {
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("transform");
     fs::create_dir_all(&folder).unwrap();
     for (class, from, to, view) in [
-        ("B_Heli_Transport_01_F", pos2(481.0, 531.0), pos2(567.0, 521.0), View::Left),
-        ("U_B_CombatUniform_mcam", pos2(547.0, 344.0), pos2(505.0, 496.0), View::Front),
+        ("B_Heli_Transport_01_F", pos2(481.0, 563.0), pos2(567.0, 553.0), View::Left),
+        ("U_B_CombatUniform_mcam", pos2(547.0, 376.0), pos2(505.0, 528.0), View::Front),
     ] {
         let mut window = Window::open(class);
         let camera = |window: &mut Window, view| {
@@ -1466,14 +1468,14 @@ fn a_patch_goes_to_the_other_side() {
         picture(&mut window, "before");
         let version = window.opened().canvas.document.version();
         camera(&mut window, view);
-        window.click(to);
+        window.click_with(to, Modifiers::COMMAND);
         window.key(Key::Enter, Modifiers::NONE);
         picture(&mut window, "after");
         assert_eq!(window.panels().error, None);
         assert_ne!(window.opened().canvas.document.version(), version);
 
         // saving puts down what is still being moved
-        window.click(from);
+        window.click_with(from, Modifiers::COMMAND);
         assert!(window.opened().canvas.is_transforming());
         let project = folder.join(format!("{class}.armalivery"));
         let ctx = window.ctx.clone();
@@ -1481,7 +1483,7 @@ fn a_patch_goes_to_the_other_side() {
         window.wait();
         let saved = flat(&window);
         assert!(!window.opened().canvas.document.has_unsaved_changes());
-        window.panels().request(&ctx, Next::OpenProject(project));
+        window.reopen(&project);
         window.wait();
         assert!(flat(&window) == saved);
     }
@@ -1521,9 +1523,9 @@ fn puts_texts_and_pictures_on_real_vehicles() {
     };
 
     for (class, on, to) in [
-        ("B_GEN_Van_02_vehicle_F", pos2(494.0, 536.0), pos2(635.0, 577.0)),
-        ("C_Heli_Light_01_civil_F", pos2(514.0, 485.0), pos2(575.0, 475.0)),
-        ("B_Heli_Transport_01_F", pos2(494.0, 531.0), pos2(580.0, 521.0)),
+        ("B_GEN_Van_02_vehicle_F", pos2(494.0, 568.0), pos2(635.0, 609.0)),
+        ("C_Heli_Light_01_civil_F", pos2(514.0, 517.0), pos2(575.0, 507.0)),
+        ("B_Heli_Transport_01_F", pos2(494.0, 563.0), pos2(580.0, 553.0)),
     ] {
         let mut window = Window::open(class);
         look_from(&mut window, View::Right);
@@ -1611,9 +1613,9 @@ fn puts_texts_and_pictures_on_real_vehicles() {
         window.key(Key::P, Modifiers::NONE);
 
         // flat on the texture in the UV view
-        window.panels().tool.placing.another = true;
+        window.panels().tool.hand = Hand::Another;
         window.frame(vec![]);
-        window.click(pos2(1223.0, 290.0));
+        window.click(pos2(1223.0, 322.0));
         assert_eq!(window.panels().error, None);
         let slot = window.opened().slot;
         let object = window.opened().canvas.document.layers()[3].object().unwrap().clone();
@@ -1646,7 +1648,7 @@ fn puts_texts_and_pictures_on_real_vehicles() {
         let project = folder.join(format!("{class}.armalivery"));
         window.panels().save_to(&ctx, project.clone(), None);
         window.wait();
-        window.panels().request(&ctx, Next::OpenProject(project));
+        window.reopen(&project);
         window.wait();
         assert!(flat(&window) == shown);
         window.change(|document| document.select_layer(1));
@@ -1681,9 +1683,1073 @@ fn puts_texts_and_pictures_on_real_vehicles() {
         window.panels().display.hidden_parts = true;
         window.frame(vec![]);
         let panels = window.panels();
-        assert!(panels.open.as_ref().unwrap().canvas.is_shown_otherwise(&panels.tool, &panels.display));
+        assert!(panels.open.as_ref().unwrap().canvas.shown_otherwise(&panels.tool, &panels.display).is_some());
         picture(&mut window, &format!("{class}_7_other_view"));
     }
+}
+
+/// Several things open at once, each as it was left; copied paint goes from one to another; closing and quitting ask about
+/// what is not saved. Pictures go to `%TEMP%\ArmaLiveryScratch\tabs`.
+#[test]
+#[ignore = "reads the installed game"]
+fn several_things_are_open_in_tabs() {
+    const VAN: &str = "B_GEN_Van_02_vehicle_F";
+    const HATCHBACK: &str = "C_Hatchback_01_F";
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("tabs");
+    if folder.exists() {
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    fs::create_dir_all(&folder).unwrap();
+    let picture = |window: &mut Window, name: &str| {
+        (0..12).for_each(|_| window.frame(vec![]));
+        window.screen.save(&folder.join(format!("{name}.png")));
+    };
+    let classes = |window: &mut Window| -> Vec<String> {
+        window.panels().tabs().map(|(_, open)| open.vehicle.class.clone()).collect()
+    };
+    let open = |window: &mut Window, class: &str| {
+        let ctx = window.ctx.clone();
+        window.panels().request(&ctx, Next::OpenClass(class.into()));
+        window.wait();
+    };
+    let mut window = Window::open(VAN);
+    let ctx = window.ctx.clone();
+    let door = pos2(494.0, 568.0);
+    window.drag(door, pos2(661.0, 690.0));
+    let painted = flat(&window);
+    window.panels().open.as_mut().unwrap().slot = 1;
+    let camera = |window: &Window| window.opened().model_view.camera;
+    window.panels().open.as_mut().unwrap().model_view.camera.look_from(View::Right);
+    window.frame(vec![]);
+    let seen = camera(&window);
+
+    // another one leaves it as it is
+    window.key(Key::T, Modifiers::COMMAND);
+    picture(&mut window, "1_new_tab");
+    assert!(window.panels().open.is_none() && window.panels().dialog.is_none());
+    open(&mut window, HATCHBACK);
+    assert_eq!(classes(&mut window), [VAN, HATCHBACK]);
+    window.key(Key::Z, Modifiers::COMMAND); // which has nothing to undo here
+    picture(&mut window, "2_two");
+    window.key(Key::PageUp, Modifiers::COMMAND);
+    assert!(window.opened().vehicle.class == VAN && flat(&window) == painted);
+    assert!(window.opened().slot == 1 && camera(&window) == seen);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(flat(&window) != painted);
+    window.key(Key::Y, Modifiers::COMMAND);
+    assert!(flat(&window) == painted);
+
+    // each has an autosave of its own
+    window.panels().show_tab(1);
+    window.change(Document::add_layer);
+    let autosaves = window.panels().places.autosaves();
+    let start = Instant::now();
+    loop {
+        window.frame(vec![]);
+        let count = fs::read_dir(&autosaves).map_or(0, |files| {
+            files.filter(|file| file.as_ref().unwrap().path().extension().is_some_and(|e| e == "armalivery")).count()
+        });
+        if count == 2 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{count} autosaves");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // the paint fits on another colour of the van, and not on the car
+    window.panels().show_tab(0);
+    window.key(Key::B, Modifiers::NONE);
+    window.frame(vec![Event::Copy]);
+    window.panels().show_tab(1);
+    window.frame(vec![Event::Paste("anything".into())]);
+    assert!(window.panels().error.take().unwrap().contains("does not have"));
+    open(&mut window, "C_Van_02_vehicle_F");
+    let before = flat(&window);
+    window.frame(vec![Event::Paste("anything".into())]);
+    window.frame(vec![]);
+    assert_eq!(window.panels().error, None);
+    assert!(flat(&window) != before && window.opened().canvas.document.layers().len() == 2);
+    picture(&mut window, "3_pasted");
+
+    // a saved project is opened once
+    let project = folder.join("My van.armalivery");
+    window.panels().save_to(&ctx, project.clone(), None);
+    window.wait();
+    window.panels().show_tab(0);
+    window.panels().request(&ctx, Next::OpenProject(project.clone()));
+    assert!(window.panels().busy.is_none() && window.panels().place == 2);
+    window.panels().show_tab(0);
+    window.panels().save_to(&ctx, project.clone(), None);
+    assert!(window.panels().error.take().unwrap().contains("another tab"));
+
+    // without changes a tab goes at once, and the one in front stays there
+    window.panels().request(&ctx, Next::CloseTab(2));
+    assert_eq!((classes(&mut window), window.panels().place), (vec![VAN.to_owned(), HATCHBACK.to_owned()], 0));
+    window.panels().request(&ctx, Next::CloseTab(1));
+    assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(Next::CloseTab(1)))));
+    assert_eq!(window.opened().vehicle.class, HATCHBACK, "one sees what the question is about");
+    picture(&mut window, "4_close");
+    window.click_label("Cancel");
+
+    // quitting asks once about all of them
+    window.panels().closing(&ctx);
+    picture(&mut window, "5_quit");
+    window.click_label("Cancel");
+    assert!(!window.panels().may_close);
+    for (number, name) in ["a", "b"].iter().enumerate() {
+        window.panels().show_tab(number);
+        window.panels().save_to(&ctx, folder.join(format!("{name}.armalivery")), None);
+        window.wait();
+        window.change(Document::add_layer);
+    }
+    window.panels().closing(&ctx);
+    (0..12).for_each(|_| window.frame(vec![]));
+    window.click_label("Save all");
+    window.wait();
+    assert!(window.panels().may_close);
+    assert!(window.panels().tabs().all(|(_, open)| !open.canvas.document.has_unsaved_changes()));
+    window.panels().leave();
+    assert_eq!(classes(&mut window), [""; 0]);
+    assert_eq!(fs::read_dir(&autosaves).unwrap().count(), 0, "no autosave is left");
+
+    // both changes are in the files
+    window.reopen(&folder.join("a.armalivery"));
+    window.wait();
+    assert!(window.opened().vehicle.class == VAN && flat(&window) == painted);
+}
+
+/// Parts are selected click by click, and taken out again.
+#[test]
+#[ignore = "reads the installed game"]
+fn parts_are_selected_by_clicking() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("islands");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let (door, wheel) = (pos2(494.0, 568.0), pos2(661.0, 690.0));
+    let selected = |window: &mut Window, pos| {
+        (0..2).for_each(|_| window.frame(vec![Event::PointerMoved(pos)]));
+        let opened = window.opened();
+        let hover = opened.hover.clone().unwrap();
+        let slot = opened.vehicle.mesh.group_of(hover.triangles[0]).slot.unwrap();
+        let [width, height] = opened.vehicle.slots[slot].size;
+        let at = hover.uv.fract_gl() * glam::Vec2::new(width as f32, height as f32);
+        let texel = [at.x as u32, at.y as u32];
+        window.opened().canvas.document.selection().is_some_and(|selection| selection.amount(slot, texel) > 127)
+    };
+    window.key(Key::M, Modifiers::NONE);
+    window.panels().tool.select.shape = Shape::Island;
+    let both = |window: &mut Window| [door, wheel].map(|pos| selected(window, pos));
+    window.click(door);
+    assert_eq!(both(&mut window), [true, false]);
+    window.click(wheel);
+    assert_eq!(both(&mut window), [true, true], "no key is held");
+    window.screen.save(&folder.join("both.png"));
+    window.click(pos2(120.0, 200.0));
+    assert_eq!(both(&mut window), [true, true], "beside the model nothing changes");
+    window.click(door);
+    assert_eq!(both(&mut window), [false, true]);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(both(&mut window), [true, true], "each click is a step");
+    window.click(door);
+    window.click(wheel);
+    assert!(window.opened().canvas.document.selection().is_none(), "nothing is left");
+    assert_eq!(window.panels().error, None);
+}
+
+/// Texts and pictures that are chosen together are moved, turned, coloured and deleted together, on the model and flat on
+/// textures. Pictures go to `%TEMP%\ArmaLiveryScratch\group`.
+#[test]
+#[ignore = "reads the installed game"]
+fn texts_and_pictures_are_changed_together() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("group");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let picture = |window: &mut Window, name: &str| {
+        (0..12).for_each(|_| window.frame(vec![]));
+        window.screen.save(&folder.join(format!("{name}.png")));
+    };
+    let lies = |window: &Window| -> Vec<Lie> {
+        window.opened().canvas.document.layers().iter().filter_map(|layer| Some(layer.object()?.lie)).collect()
+    };
+    let chosen = |window: &Window| window.opened().canvas.document.chosen();
+    let places = [pos2(400.0, 545.0), pos2(500.0, 545.0), pos2(600.0, 545.0)];
+    window.key(Key::X, Modifiers::NONE);
+    window.panels().tool.placing.text_size = 0.2;
+    for (text, pos) in ["ONE", "TWO", "SIX"].iter().zip(places) {
+        window.panels().tool.hand = Hand::Another;
+        window.panels().tool.placing.text.text = (*text).into();
+        window.click(pos);
+        assert_eq!(window.panels().error, None);
+    }
+    assert_eq!((window.opened().canvas.document.layers().len(), chosen(&window)), (4, vec![3]));
+    window.panels().tool.hand = Hand::Chosen;
+
+    // Shift+click takes more of them, and lets go
+    window.click_with(places[0], Modifiers::SHIFT);
+    assert_eq!(chosen(&window), [1, 3]);
+    window.click_with(places[1], Modifiers::SHIFT);
+    window.click_with(places[2], Modifiers::SHIFT);
+    assert_eq!((chosen(&window), window.panels().error.clone()), (vec![1, 2], None));
+    picture(&mut window, "1_two_chosen");
+
+    // they move as one, in one step
+    let (before, looks) = (lies(&window), flat(&window));
+    window.drag(places[0], places[0] + vec2(10.0, -40.0));
+    let after = lies(&window);
+    let moved: Vec<_> = before.iter().zip(&after).map(|(a, b)| b.centre - a.centre).collect();
+    // seen from the side; the panel leans inwards towards the roof
+    let apart = (moved[0] - moved[1]).with_x(0.0).length();
+    assert!(moved[0].length() > 0.05 && apart < 0.02 && moved[2].length() == 0.0, "{moved:?}");
+    picture(&mut window, "2_moved");
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(lies(&window) == before && flat(&window) == looks);
+
+    // turned and grown about the one that leads
+    window.change(|document| document.lead(1));
+    window.change_object(|object| {
+        object.lie.turn -= 0.2;
+        object.lie.size *= 1.2;
+    });
+    let after = lies(&window);
+    let turned: Vec<_> = before.iter().zip(&after).map(|(a, b)| (b.turn - a.turn, b.size / a.size)).collect();
+    assert!(
+        turned[..2].iter().all(|(turn, size)| (turn + 0.2).abs() < 0.01 && (size - 1.2).abs() < 0.01),
+        "{turned:?}"
+    );
+    assert_eq!(turned[2], (0.0, 1.0));
+    let apart = |lies: &[Lie]| lies[0].centre.distance(lies[1].centre);
+    assert!((apart(&after) / apart(&before) - 1.2).abs() < 0.1, "{} {}", apart(&before), apart(&after));
+    picture(&mut window, "3_turned");
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(lies(&window) == before);
+
+    // one colour for both, their words stay
+    window.change_object(|object| {
+        let Content::Text(text) = &mut object.content else { panic!("no text") };
+        text.colour = [220, 30, 40];
+    });
+    let texts: Vec<_> =
+        window.opened().canvas.document.layers().iter().filter_map(|layer| layer.object().cloned()).collect();
+    let colours = texts.iter().map(|object| match &object.content {
+        Content::Text(text) => (text.text.as_str(), text.colour == [220, 30, 40]),
+        Content::Picture(_) => panic!("no text"),
+    });
+    assert_eq!(colours.collect::<Vec<_>>(), [("ONE", true), ("TWO", true), ("SIX", false)]);
+    picture(&mut window, "4_coloured");
+
+    // on the knob Shift is for turning in steps, not for choosing
+    let (before, knob) = (lies(&window), pos2(406.0, 511.0));
+    let button = |pos, pressed| {
+        let modifiers = Modifiers::SHIFT;
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    };
+    window.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::PointerMoved(knob)]);
+    window.frame(vec![button(knob, true)]);
+    let end = knob + vec2(40.0, 25.0);
+    (1..=5).for_each(|step| window.frame(vec![Event::PointerMoved(knob.lerp(end, step as f32 / 5.0))]));
+    window.frame(vec![button(end, false)]);
+    window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let turns: Vec<_> = lies(&window).iter().zip(&before).map(|(a, b)| (a.turn - b.turn).to_degrees()).collect();
+    assert!(turns[0].abs() > 14.0 && (turns[0] / 15.0 - (turns[0] / 15.0).round()).abs() < 0.01, "{turns:?}");
+    assert!((turns[1] - turns[0]).abs() < 0.01 && turns[2] == 0.0, "{turns:?}");
+    assert_eq!(chosen(&window), [1, 2]);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(lies(&window) == before);
+
+    // in the list
+    let click_layer = |window: &mut Window, name: &str, modifiers| {
+        window.frame(vec![]);
+        let texts = window.screen.texts.borrow().clone();
+        let row = texts.iter().rev().find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name}")).1;
+        window.frame(vec![Event::ModifiersChanged(modifiers)]);
+        window.click_with(row.center(), modifiers);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    click_layer(&mut window, "SIX", Modifiers::COMMAND);
+    assert_eq!(chosen(&window), [1, 2, 3]);
+    window.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(chosen(&window), [3]);
+
+    // one that lies flat on a texture turns with those on the model, but stays where it is
+    window.panels().tool.hand = Hand::Another;
+    window.panels().tool.placing.text.text = "FLAT".into();
+    window.click(pos2(1290.0, 332.0));
+    window.panels().tool.hand = Hand::Chosen;
+    assert_eq!((window.panels().error.clone(), lies(&window).len()), (None, 4));
+    assert!(lies(&window)[3].slot.is_some());
+    click_layer(&mut window, "SIX", Modifiers::COMMAND);
+    let before = lies(&window);
+    window.change_object(|object| {
+        object.lie.turn += 0.3;
+        object.lie.centre.y += 0.02;
+    });
+    let after = lies(&window);
+    assert!((after[3].turn - before[3].turn - 0.3).abs() < 0.01 && after[3].centre == before[3].centre);
+    picture(&mut window, "5_flat_too");
+
+    // Delete takes them all, and one step brings them back
+    window.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(lies(&window).len(), 2);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((lies(&window) == after, chosen(&window)), (true, vec![3, 4]));
+    assert_eq!(window.panels().error, None);
+}
+
+/// How much the distances between several texts have changed at most, as a share of them, and the angles, in degrees. Those
+/// are measured as if the one were rolled over to the other.
+fn changed(start: &[Lie], now: &[Lie]) -> (f32, f32) {
+    let angle = |a: &Lie, b: &Lie| {
+        let right = glam::Quat::from_rotation_arc(a.facing, b.facing) * a.axes().x_axis;
+        right.cross(b.axes().x_axis).dot(b.facing).atan2(right.dot(b.axes().x_axis)).to_degrees()
+    };
+    let (mut spacing, mut most) = (0.0_f32, 0.0_f32);
+    for (i, j) in (0..now.len()).flat_map(|i| (0..i).map(move |j| (i, j))) {
+        let apart = |lies: &[Lie]| lies[i].centre.distance(lies[j].centre);
+        spacing = spacing.max((apart(now) / apart(start) - 1.0).abs());
+        let turned = angle(&now[i], &now[j]) - angle(&start[i], &start[j]);
+        most = most.max((turned - (turned / 360.0).round() * 360.0).abs());
+    }
+    (spacing, most)
+}
+
+/// Four texts that are moved together: over panels and creases, round the edge of a bonnet, and over a hull that bends
+/// everywhere. They keep their arrangement, as far as the surface lets them, and nothing adds up.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_group_moves_as_one() {
+    /// What may change at most: distances, angles, and how far one turns and goes in a step of 2 to 4 points.
+    struct Limits {
+        spacing: f32,
+        angle: f32,
+        step: (f32, f32),
+    }
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("rigid");
+    fs::create_dir_all(&folder).unwrap();
+    for (class, view, nearer, route, limits) in [
+        (
+            "B_GEN_Van_02_vehicle_F",
+            View::Right,
+            0.0,
+            [[545.0, 470.0], [430.0, 500.0], [640.0, 560.0], [700.0, 550.0], [640.0, 480.0]],
+            Limits { spacing: 0.01, angle: 0.5, step: (25.0, 0.06) },
+        ),
+        (
+            "C_Hatchback_01_sport_F",
+            View::FrontCorner,
+            0.0,
+            [[480.0, 540.0], [555.0, 565.0], [690.0, 570.0], [430.0, 520.0], [520.0, 560.0]],
+            Limits { spacing: 0.12, angle: 20.0, step: (50.0, 0.15) },
+        ),
+        // the pointer goes from the hull to the engine, which is a part of its own in front of it
+        (
+            "B_Heli_Transport_01_F",
+            View::Right,
+            7.0,
+            [[540.0, 550.0], [450.0, 545.0], [620.0, 480.0], [700.0, 600.0], [560.0, 600.0]],
+            Limits { spacing: 0.12, angle: 20.0, step: (180.0, 1.0) },
+        ),
+    ] {
+        let mut window = Window::open(class);
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![]);
+        let picture = |window: &mut Window, name: &str| {
+            (0..3).for_each(|_| window.frame(vec![]));
+            window.screen.save(&folder.join(format!("{class}_{name}.png")));
+        };
+        let route = route.map(|[x, y]| pos2(x, y));
+        window.frame(vec![Event::PointerMoved(route[0])]);
+        window.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, nearer),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..30).for_each(|_| window.frame(vec![]));
+        window.key(Key::X, Modifiers::NONE);
+        window.panels().tool.placing.text_size = 0.12;
+        for (text, beside) in
+            [("ONE", vec2(-45.0, 0.0)), ("TWO", vec2(45.0, 0.0)), ("SIX", vec2(-45.0, 40.0)), ("MID", vec2(0.0, 0.0))]
+        {
+            window.panels().tool.hand = Hand::Another;
+            window.panels().tool.placing.text.text = text.into();
+            window.click(route[0] + beside);
+            assert_eq!(window.panels().error, None, "{class} {text}");
+        }
+        window.panels().tool.hand = Hand::Chosen;
+        window.change(|document| {
+            [1, 2, 3].into_iter().for_each(|layer| document.choose_too(layer));
+            document.lead(4);
+        });
+        let lies = |window: &Window| -> Vec<Lie> {
+            window.opened().canvas.document.layers().iter().filter_map(|layer| Some(layer.object()?.lie)).collect()
+        };
+        let first = lies(&window);
+        picture(&mut window, "0");
+        let press = |pos, pressed| {
+            let modifiers = Modifiers::NONE;
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+        };
+        for (leg, ends) in route.windows(2).enumerate() {
+            window.frame(vec![Event::PointerMoved(ends[0])]);
+            window.frame(vec![press(ends[0], true)]);
+            let mut before = lies(&window);
+            for step in 0..=60 {
+                window.frame(vec![Event::PointerMoved(ends[0].lerp(ends[1], step as f32 / 60.0))]);
+                let now = lies(&window);
+                for (old, new) in before.iter().zip(&now) {
+                    let turned = old.axes().transpose() * new.axes();
+                    let trace = turned.x_axis.x + turned.y_axis.y + turned.z_axis.z;
+                    let turned = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees();
+                    let went = old.centre.distance(new.centre);
+                    let is_smooth = turned < limits.step.0 && went < limits.step.1;
+                    assert!(is_smooth, "{class} {leg} {step}: {turned} {went} {old:?} {new:?}");
+                }
+                before = now;
+            }
+            window.frame(vec![press(ends[1], false)]);
+            assert_eq!(window.panels().error, None);
+            let (spacing, angle) = changed(&first, &before);
+            println!("{class} {leg}: distances changed by {:.1} %, angles by {angle:.1} degrees", spacing * 100.0);
+            assert!(spacing < limits.spacing && angle < limits.angle, "{class} {leg}: {spacing} {angle}");
+            picture(&mut window, &(leg + 1).to_string());
+        }
+
+        let assert_back = |window: &Window, what: &str| {
+            let now = lies(window);
+            let off = first.iter().zip(&now).map(|(a, b)| a.centre.distance(b.centre)).fold(0.0, f32::max);
+            let (spacing, angle) = changed(&first, &now);
+            println!("{class} {what}: off by {:.2} mm", off * 1000.0);
+            assert!(off < 0.001 && spacing < 0.002 && angle < 0.05, "{class} {what}: {off} {spacing} {angle}");
+        };
+        window.drag(route[4], route[0]);
+        assert_back(&window, "back");
+        for _ in 0..4 {
+            route.windows(2).for_each(|ends| window.drag(ends[0], ends[1]));
+            window.drag(route[4], route[0]);
+        }
+        assert_back(&window, "after five rounds");
+        for turn in [30.0_f32, -30.0] {
+            (0..5).for_each(|_| window.change_object(|object| object.lie.turn += turn.to_radians()));
+            let (spacing, angle) = changed(&first, &lies(&window));
+            assert!(spacing < limits.spacing && angle < limits.angle, "{class} turned: {spacing} {angle}");
+        }
+        assert_back(&window, "turned there and back");
+        // another one leads
+        window.drag(route[0] + vec2(-45.0, 0.0), route[1]);
+        assert_eq!(window.opened().canvas.document.active(), 1);
+        window.change(|document| document.lead(4));
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert_back(&window, "undone");
+        assert_eq!(window.panels().error, None);
+    }
+}
+
+/// Paint, texts and both together are dragged over seams, creases and ledges, and past the edge of the model and of a
+/// texture. None of it gets lost on the way, or where the button is released, unless one is told so.
+#[test]
+#[ignore = "reads the installed game"]
+fn nothing_is_lost_on_a_seam() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("seam");
+    fs::create_dir_all(&folder).unwrap();
+    let painted = |window: &Window, layer: usize| -> usize {
+        let document = &window.opened().canvas.document;
+        let layer = &document.layers()[layer];
+        let on_slot = |(slot, [width, height]): (usize, [u32; 2])| {
+            let texels = (0..width * height).into_par_iter();
+            texels.filter(|i| layer.is_painted_at(slot, [i % width, i / width])).count()
+        };
+        document.slots().iter().map(|slot| slot.size()).enumerate().map(on_slot).sum()
+    };
+    let note = |window: &mut Window| {
+        let panels = window.panels();
+        panels.open.as_ref().unwrap().canvas.placing_note(&panels.tool)
+    };
+    let press = |pos, pressed| {
+        let modifiers = Modifiers::NONE;
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    };
+    for (class, view, nearer, at, ways) in [
+        (
+            "B_Heli_Transport_01_F",
+            View::Right,
+            9.0,
+            pos2(660.0, 545.0),
+            [vec2(0.0, 150.0), vec2(20.0, -230.0), vec2(-330.0, 60.0), vec2(280.0, 60.0)],
+        ),
+        (
+            "B_GEN_Van_02_vehicle_F",
+            View::Right,
+            4.0,
+            pos2(560.0, 560.0),
+            [vec2(0.0, 160.0), vec2(0.0, -200.0), vec2(-300.0, 40.0), vec2(330.0, 0.0)],
+        ),
+        (
+            "C_Hatchback_01_sport_F",
+            View::FrontCorner,
+            4.0,
+            pos2(520.0, 560.0),
+            [vec2(0.0, 150.0), vec2(40.0, -200.0), vec2(-200.0, -20.0), vec2(330.0, 40.0)],
+        ),
+    ] {
+        let mut window = Window::open(class);
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![]);
+        window.frame(vec![Event::PointerMoved(pos2(560.0, 550.0))]);
+        window.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, nearer),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..30).for_each(|_| window.frame(vec![]));
+        window.panels().tool.brush.size = 0.08;
+        for (from, to) in [([-35.0, -35.0], [-35.0, 35.0]), ([-35.0, 0.0], [35.0, 0.0]), ([35.0, -35.0], [35.0, 35.0])]
+        {
+            window.drag(at + from.into(), at + to.into());
+        }
+        window.key(Key::X, Modifiers::NONE);
+        window.panels().tool.placing.text_size = 0.12;
+        for (text, beside) in [("ONE", vec2(0.0, -16.0)), ("TWO", vec2(0.0, 22.0))] {
+            window.panels().tool.hand = Hand::Another;
+            window.panels().tool.placing.text.text = text.into();
+            window.click(at + beside);
+            assert_eq!(window.panels().error, None, "{class} {text}");
+        }
+        window.panels().tool.hand = Hand::Chosen;
+        window.key(Key::T, Modifiers::NONE);
+        for (what, layers) in [
+            ("paint", vec![0]),
+            ("text", vec![1]),
+            ("texts", vec![2, 1]),
+            ("all", vec![1, 2, 0]),
+            ("selected", vec![0]),
+        ] {
+            window.change(|document| {
+                document.select_layer(layers[0]);
+                layers[1..].iter().for_each(|&layer| document.choose_too(layer));
+            });
+            if what == "selected" {
+                window.key(Key::M, Modifiers::NONE);
+                window.drag(at - vec2(60.0, 60.0), at + vec2(60.0, 60.0));
+                assert!(window.opened().canvas.document.selection().is_some(), "{class}");
+                window.key(Key::T, Modifiers::NONE);
+            }
+            window.panels().tool.hand = Hand::Chosen;
+            window.frame(vec![]);
+            let before = flat(&window);
+            // with paint among them the texts go along with it
+            let leading = *layers.iter().min().filter(|&&layer| layer == 0).unwrap_or(&layers[layers.len() - 1]);
+            let first = painted(&window, leading);
+            let start = at + [vec2(0.0, 0.0), vec2(0.0, -16.0)][leading];
+            for (number, way) in ways.into_iter().enumerate() {
+                window.frame(vec![Event::PointerMoved(start)]);
+                window.frame(vec![press(start, true)]);
+                let (mut least, mut told, mut slowest) = (f32::MAX, None, Duration::ZERO);
+                for step in 0..=60 {
+                    let begun = Instant::now();
+                    window.frame(vec![Event::PointerMoved(start + way * (step as f32 / 60.0))]);
+                    slowest = slowest.max(begun.elapsed());
+                    let now = note(&mut window);
+                    let share = painted(&window, leading) as f32 / first as f32;
+                    least = least.min(share);
+                    // on another texture it can take fewer texels
+                    let enough = if leading == 0 && now.is_none() { 0.55 } else { 0.0 };
+                    assert!(share > enough, "{class} {what} {number} {step}: {share} is left");
+                    told = told.or(now);
+                }
+                window.frame(vec![press(start + way, false)]);
+                window.frame(vec![]);
+                assert!(flat(&window) != before, "{class} {what} {number} did not move");
+                let kept = painted(&window, leading) as f32 / first as f32;
+                assert!(
+                    kept > 0.5 || leading != 0 && kept > 0.0,
+                    "{class} {what} {number}: {kept} is left when released"
+                );
+                println!("{class} {what} {number}: at least {least:.2}, slowest {slowest:?}, {told:?}");
+                (0..2).for_each(|_| window.frame(vec![]));
+                window.screen.save(&folder.join(format!("{class}_{what}_{number}.png")));
+                // undone it is there as before
+                window.key(Key::Enter, Modifiers::NONE);
+                window.key(Key::Z, Modifiers::COMMAND);
+                assert!(flat(&window) == before, "{class} {what} {number}");
+            }
+        }
+
+        // flat in the UV view, past the edge of the texture
+        window.key(Key::D, Modifiers::COMMAND);
+        assert!(window.opened().canvas.document.selection().is_none(), "{class}");
+        window.change(|document| document.select_layer(0));
+        window.panels().tool.hand = Hand::Chosen;
+        window.frame(vec![]);
+        let before = painted(&window, 0);
+        let slot = (0..window.opened().canvas.document.slots().len())
+            .find(|&slot| window.opened().canvas.document.is_painted(slot))
+            .unwrap();
+        window.panels().open.as_mut().unwrap().slot = slot;
+        window.frame(vec![]);
+        // the crossbar of the letter is in the middle of the box
+        let [width, height] = window.opened().canvas.document.slots()[slot].size();
+        let layer = &window.opened().canvas.document.layers()[0];
+        let texels = (0..width * height).map(|i| [i % width, i / width]);
+        let on_paint = texels.filter(|&texel| layer.is_painted_at(slot, texel));
+        let share = |[x, y]: [u32; 2]| pos2(x as f32 / width as f32, y as f32 / height as f32);
+        let bounds = on_paint.fold(Rect::NOTHING, |bounds, texel| bounds.union(Rect::from_pos(share(texel))));
+        let shown = Rect::from_min_max(pos2(1099.0, 154.0), pos2(1521.0, 576.0));
+        let at = shown.lerp_inside(bounds.center().to_vec2());
+        window.drag(at, pos2(at.x, 135.0));
+        let (kept, told) = (painted(&window, 0) as f32 / before as f32, note(&mut window));
+        println!("{class} past the edge of the texture: {kept:.2}, {told:?}");
+        window.screen.save(&folder.join(format!("{class}_flat.png")));
+        assert!(kept > 0.5 && told.is_some(), "{class}: {kept} {told:?}");
+    }
+}
+
+/// Keys that would end a drag in the middle do nothing, a text whose font is missing keeps the paint from moving without it,
+/// and one is told of a text that went along to where nothing of it can be seen.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_drag_is_done_as_a_whole_or_not_at_all() {
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let folder = window.panels().places.data.clone();
+    let ctx = window.ctx.clone();
+    let press = |pos, pressed| {
+        let modifiers = Modifiers::NONE;
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    };
+    let door = pos2(494.0, 568.0);
+    window.panels().tool.brush.size = 0.15;
+    window.drag(door - vec2(20.0, 0.0), door + vec2(20.0, 0.0));
+    let project = folder.join("van.armalivery");
+    window.panels().save_to(&ctx, project.clone(), None);
+    window.wait();
+    let (before, saved) = (flat(&window), fs::read(&project).unwrap());
+
+    window.key(Key::T, Modifiers::NONE);
+    window.drag(door, door + vec2(0.0, -30.0));
+    let once = flat(&window);
+    assert!(once != before);
+    let from = door + vec2(0.0, -30.0);
+    window.frame(vec![Event::PointerMoved(from)]);
+    window.frame(vec![press(from, true)]);
+    window.frame(vec![Event::PointerMoved(from + vec2(20.0, 0.0))]);
+    window.frame(vec![Event::PointerMoved(from + vec2(40.0, 0.0))]);
+    for key in [Key::T, Key::W, Key::S, Key::PageDown] {
+        window.key(key, Modifiers::COMMAND);
+        assert!(window.opened().canvas.is_painting(), "{key:?}");
+    }
+    window.key(Key::Enter, Modifiers::NONE);
+    window.frame(vec![press(from + vec2(40.0, 0.0), false)]);
+    window.frame(vec![]);
+    let twice = flat(&window);
+    assert!(twice != before && twice != once);
+    assert_eq!((window.panels().tabs().count(), fs::read(&project).unwrap() == saved), (1, true));
+    window.key(Key::Enter, Modifiers::NONE);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(flat(&window) == before, "both drags are one step");
+
+    window.key(Key::X, Modifiers::NONE);
+    window.panels().tool.placing.text_size = 0.12;
+    window.panels().tool.placing.text.text = "GONE".into();
+    window.click(door + vec2(0.0, -40.0));
+    window.panels().save_to(&ctx, project.clone(), None);
+    window.wait();
+    let font = window.panels().tool.placing.text.font.clone();
+    let missing = folder.join("missing.armalivery");
+    rewritten(&project, &missing, |description| {
+        let text = description.to_string();
+        assert!(text.contains(&font));
+        *description = serde_json::from_str(&text.replace(&font, "No Such Font")).unwrap();
+    });
+    window.reopen(&missing);
+    window.wait();
+    let before = flat(&window);
+    for kind in [Key::T, Key::X] {
+        window.change(|document| {
+            document.select_layer(0);
+            document.choose_too(1);
+            if kind == Key::X {
+                document.select_layer(1);
+            }
+        });
+        window.key(kind, Modifiers::NONE);
+        window.panels().tool.hand = Hand::Chosen;
+        window.frame(vec![]);
+        let at = if kind == Key::X { door + vec2(0.0, -40.0) } else { door };
+        window.drag(at, at + vec2(0.0, 40.0));
+        assert!(window.panels().error.as_ref().is_some_and(|error| error.contains("not installed")), "{kind:?}");
+        assert!(flat(&window) == before && !window.opened().canvas.is_painting(), "{kind:?}");
+    }
+
+    // flat in the UV view, one of them past the edge of the texture
+    window.reopen(&project);
+    window.wait();
+    window.key(Key::X, Modifiers::NONE);
+    for (text, at) in [("HIGH", pos2(1300.0, 170.0)), ("LOW", pos2(1300.0, 230.0))] {
+        window.panels().tool.hand = Hand::Another;
+        window.panels().tool.placing.text.text = text.into();
+        window.click(at);
+        assert_eq!(window.panels().error, None);
+    }
+    window.change(|document| {
+        document.select_layer(3);
+        document.choose_too(2);
+    });
+    window.panels().tool.hand = Hand::Chosen;
+    window.frame(vec![]);
+    let note = |window: &mut Window| {
+        let panels = window.panels();
+        panels.open.as_ref().unwrap().canvas.placing_note(&panels.tool)
+    };
+    assert_eq!(note(&mut window), None);
+    window.drag(pos2(1300.0, 230.0), pos2(1300.0, 180.0));
+    println!("{:?}", note(&mut window));
+    assert!(note(&mut window).is_some_and(|note| note.contains("\"HIGH\" lies where nothing")));
+}
+
+/// Layers of paint, a text and an empty one that are chosen together in the list, and what is done with all of them.
+/// Pictures go to `%TEMP%\ArmaLiveryScratch\chosen`.
+#[test]
+#[ignore = "reads the installed game"]
+fn any_layers_are_changed_together() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("chosen");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let picture = |window: &mut Window, name: &str| {
+        (0..12).for_each(|_| window.frame(vec![]));
+        window.screen.save(&folder.join(format!("{name}.png")));
+    };
+    let chosen = |window: &Window| window.opened().canvas.document.chosen();
+    let names =
+        |window: &Window| window.opened().canvas.document.layers().iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let row = |window: &mut Window, name: &str| {
+        window.frame(vec![]);
+        let texts = window.screen.texts.borrow();
+        let found = texts.iter().rev().find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name}"));
+        found.1.left_center() + vec2(10.0, 0.0)
+    };
+    let click_layer = |window: &mut Window, name: &str, modifiers| {
+        let at = row(window, name);
+        (0..30).for_each(|_| window.frame(vec![])); // two clicks in a row would rename it
+        window.frame(vec![Event::ModifiersChanged(modifiers)]);
+        window.click_with(at, modifiers);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    let door = pos2(494.0, 568.0);
+    window.panels().tool.brush.size = 0.15;
+    window.drag(door - vec2(20.0, 0.0), door + vec2(20.0, 0.0));
+    window.change(Document::add_layer);
+    window.panels().tool.colour = [30, 60, 200];
+    window.drag(door + vec2(-20.0, 30.0), door + vec2(20.0, 30.0));
+    window.key(Key::X, Modifiers::NONE);
+    window.panels().tool.placing.text.text = "TEXT".into();
+    window.click(door + vec2(-40.0, -30.0));
+    assert_eq!(
+        (window.panels().error.clone(), names(&window)),
+        (None, vec!["Layer 1".into(), "Layer 2".into(), "TEXT".into()])
+    );
+
+    // paint and a text with the transform tool: all of it moves, in one step
+    click_layer(&mut window, "Layer 1", Modifiers::SHIFT);
+    click_layer(&mut window, "Layer 2", Modifiers::COMMAND);
+    assert_eq!((chosen(&window), window.opened().canvas.document.active()), (vec![0, 1, 2], 1));
+    window.key(Key::T, Modifiers::NONE);
+    picture(&mut window, "1_chosen");
+    let middle = |window: &Window, layer: usize| -> Vec3 {
+        let open = window.opened();
+        let layer = &open.canvas.document.layers()[layer];
+        if let Some(object) = layer.object() {
+            return object.lie.centre;
+        }
+        let mesh = &open.vehicle.mesh;
+        let corners = (0..mesh.triangles.len()).filter_map(|triangle| {
+            let slot = mesh.group_of(triangle).slot?;
+            let uv = mesh.uvs_in_square(triangle).iter().copied().sum::<glam::Vec2>() / 3.0;
+            let [width, height] = open.vehicle.slots[slot].size;
+            let texel = [(uv.x * width as f32) as u32, (uv.y * height as f32) as u32];
+            let is_on = uv.min_element() >= 0.0 && uv.max_element() < 1.0 && layer.is_painted_at(slot, texel);
+            is_on.then(|| mesh.corners(triangle).iter().copied().sum::<Vec3>() / 3.0)
+        });
+        let corners: Vec<_> = corners.collect();
+        corners.iter().copied().sum::<Vec3>() / corners.len().max(1) as f32
+    };
+    let (before, text) = (flat(&window), middle(&window, 2));
+    let version = window.opened().canvas.document.version();
+    window.drag(door, door - vec2(60.0, 0.0));
+    picture(&mut window, "2_moved");
+    assert_eq!(window.panels().error, None);
+    let moved = middle(&window, 2) - text;
+    println!("the text moved by {moved:?}");
+    assert!(moved.length() > 0.1);
+    let shown = flat(&window);
+    let on = |window: &Window, layer: usize| {
+        let open = window.opened();
+        let hover = open.hover.as_ref().expect("on the model");
+        let slot = open.vehicle.mesh.group_of(hover.triangles[0]).slot.unwrap();
+        let at = hover.uv.fract_gl() * glam::Vec2::from(open.vehicle.slots[slot].size.map(|side| side as f32));
+        open.canvas.document.layers()[layer].is_painted_at(slot, [at.x as u32, at.y as u32])
+    };
+    for (layer, pos) in [(0, door), (1, door + vec2(0.0, 30.0))] {
+        for (x, expected) in [(15.0, false), (-60.0, true)] {
+            let pos = pos + vec2(x, 0.0);
+            window.frame(vec![Event::PointerMoved(pos)]);
+            window.frame(vec![]);
+            assert_eq!(on(&window, layer), expected, "layer {layer} at {x}");
+        }
+    }
+    window.key(Key::Enter, Modifiers::NONE);
+    assert!(flat(&window) == shown && window.opened().canvas.document.version() == version + 1);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(flat(&window) == before && middle(&window, 2) == text && chosen(&window) == [0, 1, 2]);
+
+    // turned and grown by the numbers, and put back with Escape; grabbed at the text it moves too
+    window.key(Key::T, Modifiers::NONE);
+    window.frame(vec![]);
+    window.change_transform(|placement| (placement.turn, placement.scale) = (0.4, 1.3));
+    picture(&mut window, "3_turned");
+    let lie = window.opened().canvas.document.layers()[2].object().unwrap().lie;
+    assert!((lie.turn - 0.4).abs() < 0.05, "{lie:?}");
+    window.key(Key::Escape, Modifiers::NONE);
+    assert!(flat(&window) == before && window.opened().canvas.document.is_settled() && chosen(&window) == [0, 1, 2]);
+    window.frame(vec![]);
+    window.drag(door + vec2(-40.0, -30.0), door + vec2(-40.0, -50.0));
+    assert!(window.opened().canvas.is_transforming() && flat(&window) != before);
+    window.key(Key::Escape, Modifiers::NONE);
+    assert!(flat(&window) == before);
+
+    // with the text tool only texts move, and it says so
+    window.key(Key::X, Modifiers::NONE);
+    window.frame(vec![]);
+    picture(&mut window, "4_text_tool");
+    window.drag(door + vec2(-40.0, -30.0), door + vec2(-40.0, -50.0));
+    assert!(window.panels().error.take().unwrap().contains("Transform tool"));
+    assert!(flat(&window) == before && chosen(&window) == [0, 1, 2]);
+
+    // hidden together, dragged together, merged into one, and brought back
+    let tick = pos2(1041.0, row(&mut window, "Layer 2").y);
+    window.click(tick);
+    let shown = |window: &Window| window.opened().canvas.document.layers().iter().filter(|l| l.visible).count();
+    assert_eq!(shown(&window), 0);
+    window.click(tick);
+    assert_eq!(shown(&window), 3);
+    window.key(Key::Z, Modifiers::COMMAND);
+    window.key(Key::Z, Modifiers::COMMAND);
+    window.change(Document::add_layer);
+    click_layer(&mut window, "Layer 1", Modifiers::NONE);
+    click_layer(&mut window, "TEXT", Modifiers::COMMAND);
+    window.key(Key::B, Modifiers::NONE);
+    window.key(Key::E, Modifiers::COMMAND);
+    assert!(window.panels().error.take().unwrap().contains("between"));
+    let (from, to) = (row(&mut window, "TEXT"), row(&mut window, "Layer 2"));
+    window.drag(from, to);
+    window.frame(vec![]);
+    assert_eq!(
+        (names(&window), chosen(&window)),
+        (vec!["Layer 1", "TEXT", "Layer 2", "Layer 4"].into_iter().map(String::from).collect(), vec![0, 1])
+    );
+    let looks = flat(&window);
+    window.click_label("Merge");
+    assert_eq!((names(&window).len(), chosen(&window), window.panels().error.clone()), (3, vec![0], None));
+    assert!(flat(&window) == looks);
+    window.key(Key::Z, Modifiers::COMMAND);
+
+    // the last ones go after a question
+    for name in ["Layer 2", "Layer 4"] {
+        click_layer(&mut window, name, Modifiers::COMMAND);
+    }
+    assert_eq!(chosen(&window), [0, 1, 2, 3]);
+    window.panels().effects_open = true;
+    picture(&mut window, "5_all");
+    window.panels().effects_open = false;
+    window.key(Key::Delete, Modifiers::NONE);
+    assert!(matches!(window.panels().dialog, Some(Dialog::DeleteLastLayer)));
+    window.click_label("Cancel");
+    assert_eq!(names(&window).len(), 4);
+}
+
+/// A click beside a text, a picture or moved paint lets go of it and changes nothing: on the model, beside it and in the
+/// UV view. Pictures go to `%TEMP%\ArmaLiveryScratch\beside`.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_click_beside_a_box_only_lets_go() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("beside");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let (door, empty, texture) = (pos2(494.0, 568.0), pos2(300.0, 300.0), pos2(1290.0, 332.0));
+    let state = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        (
+            document.version(),
+            document.layers().iter().map(|layer| layer.object().map(|object| object.lie)).collect::<Vec<_>>(),
+        )
+    };
+    let holds = |window: &mut Window| {
+        let panels = window.panels();
+        panels.open.as_ref().unwrap().canvas.has_in_hand(&panels.tool)
+    };
+    window.key(Key::X, Modifiers::NONE);
+    window.panels().tool.placing.text.text = "TEXT".into();
+    window.click(door);
+    window.frame(vec![]);
+    let placed = state(&window);
+    assert!(placed.1.len() == 2 && holds(&mut window));
+
+    for tool in [Key::X, Key::T] {
+        for beside in [door + vec2(150.0, 0.0), empty, texture] {
+            for end in [beside, beside + vec2(30.0, 20.0)] {
+                window.key(tool, Modifiers::NONE);
+                window.drag(beside, end);
+                assert_eq!(
+                    (state(&window), window.panels().error.clone()),
+                    (placed.clone(), None),
+                    "{tool:?} {beside:?}"
+                );
+                assert!(!holds(&mut window));
+                // the same text again: by itself the click does not move it
+                window.click(door);
+                assert_eq!(state(&window), placed);
+                assert!(holds(&mut window), "{tool:?} {beside:?}");
+            }
+        }
+    }
+    window.click(door + vec2(150.0, 0.0));
+    (0..12).for_each(|_| window.frame(vec![]));
+    window.screen.save(&folder.join("1_let_go.png"));
+    // pressed and dragged at once it moves, and with Ctrl it comes to the pointer
+    window.drag(door, door + vec2(0.0, 40.0));
+    assert!(state(&window).1[1] != placed.1[1]);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(state(&window), placed);
+    window.click_with(door + vec2(150.0, 0.0), Modifiers::COMMAND);
+    let there = state(&window);
+    assert!(there.1.len() == 2 && there.1[1] != placed.1[1]);
+    window.key(Key::Z, Modifiers::COMMAND);
+
+    // with nothing in hand the text tool places the next one, and several are let go together
+    window.key(Key::X, Modifiers::NONE);
+    window.click(empty);
+    window.click(door + vec2(150.0, 0.0));
+    assert_eq!(state(&window).1.len(), 3);
+    window.click_with(door, Modifiers::SHIFT);
+    assert_eq!(window.opened().canvas.document.chosen(), [1, 2]);
+    let two = state(&window);
+    window.click(empty);
+    assert_eq!((state(&window), window.opened().canvas.document.chosen().len()), (two, 1));
+
+    // paint in the box of the transform tool is put down where it is
+    window.change(|document| document.select_layer(0));
+    window.key(Key::B, Modifiers::NONE);
+    let wheel = pos2(661.0, 690.0);
+    window.drag(wheel, wheel + vec2(20.0, 0.0));
+    window.key(Key::T, Modifiers::NONE);
+    window.frame(vec![]);
+    assert!(holds(&mut window));
+    window.drag(wheel, wheel - vec2(60.0, 0.0));
+    assert!(window.opened().canvas.is_transforming());
+    let moved = flat(&window);
+    window.click(empty);
+    assert!(!window.opened().canvas.is_transforming() && !holds(&mut window) && flat(&window) == moved);
+    window.frame(vec![]);
+    window.click(wheel - vec2(50.0, 0.0));
+    assert!(holds(&mut window) && flat(&window) == moved && window.panels().error.is_none());
+}
+
+/// Every menu closes by a click on a view, which does nothing else, and the keys work at once. Pictures go to
+/// `%TEMP%\ArmaLiveryScratch\menus`.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_click_on_a_view_closes_any_menu_and_nothing_else() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("menus");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let (door, texture) = (pos2(494.0, 618.0), pos2(1290.0, 332.0));
+    let look = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        (document.version(), document.layers().len(), document.chosen(), document.selection().is_some())
+    };
+    let find = |window: &mut Window, label: &str| {
+        window.frame(vec![]);
+        let texts = window.screen.texts.borrow();
+        let found = texts.iter().find(|(text, _)| text.starts_with(label));
+        let all = || texts.iter().map(|(text, _)| text.clone()).collect::<Vec<_>>();
+        found.unwrap_or_else(|| panic!("there is no {label} in {:?}", all())).1
+    };
+    let check = |window: &mut Window, tool: Key, label: &str, open: &dyn Fn(&mut Window)| {
+        for view in [door, texture] {
+            window.key(tool, Modifiers::NONE);
+            let kind = window.panels().tool.kind;
+            open(window);
+            window.frame(vec![]);
+            let before = look(window);
+            assert!(egui::Popup::is_any_open(&window.ctx), "{label} did not open");
+            window.screen.save(&folder.join(format!("{}.png", label.trim().replace([':', ' ', '"'], "_"))));
+            window.drag(view, view + vec2(15.0, 10.0));
+            assert!(!egui::Popup::is_any_open(&window.ctx), "{label} is still open");
+            assert_eq!((look(window), window.panels().tool.kind), (before, kind), "{label}");
+            assert!(!window.ctx.egui_wants_keyboard_input(), "{label} keeps the keys");
+            window.key(Key::G, Modifiers::NONE);
+            assert_eq!(window.panels().tool.kind, Kind::Fill, "{label}: the keys");
+        }
+    };
+    window.key(Key::X, Modifiers::NONE);
+    window.click(door);
+    let labels = ["File", "Van", "Show", "Parts", "View"];
+    let more: Vec<_> = {
+        window.frame(vec![]);
+        let texts = window.screen.texts.borrow();
+        let is_list = |text: &str| text.contains(" variants") || text.starts_with("Colour: ");
+        texts.iter().map(|(text, _)| text.clone()).filter(|text| is_list(text)).collect()
+    };
+    println!("{more:?}");
+    assert!(!more.is_empty());
+    let all =
+        labels.iter().map(|label| (Key::B, (*label).to_owned())).chain(more.into_iter().map(|label| (Key::B, label)));
+    let of_tools = [(Key::B, "Round"), (Key::X, "Arial"), (Key::P, "Decals"), (Key::B, "Normal")];
+    for (tool, label) in all.chain(of_tools.map(|(tool, label)| (tool, label.to_owned()))) {
+        check(&mut window, tool, &label, &|window| {
+            let at = find(window, &label).center();
+            window.click(at);
+        });
+    }
+    check(&mut window, Key::B, "a colour", &|window| {
+        let at = find(window, "Colour").right_center() + vec2(25.0, 0.0);
+        window.click(at);
+    });
+    check(&mut window, Key::X, "the menu of a layer", &|window| {
+        let at = find(window, "Layer 1").center();
+        window.click_button(PointerButton::Secondary, at, Modifiers::NONE);
+    });
+    // with the cursor in a field of a menu, and in one beside it
+    check(&mut window, Key::B, "a search", &|window| {
+        let at = find(window, "Van").center();
+        window.click(at);
+        (0..3).for_each(|_| window.frame(vec![]));
+        assert!(window.ctx.egui_wants_keyboard_input(), "one can type at once");
+    });
+
+    // the window with the effects closes in the same way, and then the click after it paints
+    window.key(Key::B, Modifiers::NONE);
+    window.change(|document| document.select_layer(0));
+    let before = look(&window);
+    window.click_label("Effects");
+    (0..12).for_each(|_| window.frame(vec![]));
+    assert!(window.panels().effects_open);
+    window.click(door);
+    assert!(!window.panels().effects_open && look(&window) == before);
+    window.click(door);
+    assert_eq!(look(&window).0, before.0 + 1);
+
+    // a click on a view ends typing
+    window.key(Key::X, Modifiers::NONE);
+    window.change(|document| document.select_layer(1));
+    let field = find(&mut window, "Text").center();
+    window.click(field);
+    println!("typing: {}", window.ctx.egui_wants_keyboard_input());
+    window.click(pos2(300.0, 300.0));
+    assert!(!window.ctx.egui_wants_keyboard_input());
+    window.key(Key::B, Modifiers::NONE);
+    assert_eq!((window.panels().tool.kind, window.panels().error.clone()), (Kind::Brush, None));
 }
 
 /// From the start screen to a model, and every tool's options, in a small and in a large window: all of it must fit.
@@ -1726,7 +2792,7 @@ fn everything_fits_in_the_window() {
         let fits = |window: &Window, tool: &str| {
             let texts = window.screen.texts.borrow();
             let (_, views) = texts.iter().find(|(text, _)| text == "3D").unwrap();
-            assert!(views.top() < 70.0, "the options of {tool} take more than a row");
+            assert!(views.top() < 70.0 + tabs::HEIGHT, "the options of {tool} take more than a row");
             let mut bar = texts.iter().filter(|(_, rect)| rect.bottom() < views.top());
             assert!(bar.all(|(_, rect)| rect.right() < size[0] as f32), "the options of {tool} are cut off");
         };
@@ -1747,7 +2813,7 @@ fn everything_fits_in_the_window() {
             fits(&window, name);
         }
         window.key(Key::X, Modifiers::NONE);
-        window.click(pos2(size[0] as f32 * 0.33, size[1] as f32 * 0.55));
+        window.click(pos2(size[0] as f32 * 0.33, size[1] as f32 * 0.55 + tabs::HEIGHT / 2.0));
         assert_eq!(window.panels().error, None);
         assert_eq!(window.opened().canvas.document.layers().len(), 2);
         window.panels().effects_open = true;
@@ -1756,16 +2822,28 @@ fn everything_fits_in_the_window() {
         window.panels().effects_open = false;
         window.click_label("Show");
         picture(&mut window, "5_show");
+        window.key(Key::Escape, Modifiers::NONE);
         window.click_label("UH-80 Ghost Hawk     ");
         picture(&mut window, "6_models");
-        // there is unsaved work now, so it asks
+        // it goes to a tab of its own, and the unsaved work stays
         window.panels().search = "hatchback".into();
         window.frame(vec![]);
         window.click_label("Hatchback");
         window.click_row("C_Hatchback_01_sport_F");
-        assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(Next::OpenClass(_)))));
-        picture(&mut window, "7_asks");
+        window.wait();
+        assert_eq!(window.opened().vehicle.class, "C_Hatchback_01_sport_F");
+        assert_eq!(window.panels().tabs().count(), 2);
+        picture(&mut window, "7_second_tab");
+        window.panels().new_tab();
+        picture(&mut window, "8_new_tab");
+        window.panels().show_tab(0);
         assert_eq!(window.opened().vehicle.class, "B_Heli_Transport_01_F");
+        assert!(window.opened().canvas.document.has_unsaved_changes());
+        window.key(Key::X, Modifiers::NONE);
+        window.change(|document| document.duplicate_layer());
+        window.change(|document| document.choose_too(1));
+        picture(&mut window, "9_two_chosen");
+        fits(&window, "two texts");
     }
 }
 
@@ -1835,7 +2913,7 @@ fn settings_work_at_once_and_are_kept() {
     window.panels().settings.now.look.scale = 1.0;
     window.frame(vec![]);
 
-    let door = pos2(494.0, 536.0);
+    let door = pos2(494.0, 568.0);
     for (dragged, modifiers, expected) in [
         (PointerButton::Secondary, Modifiers::NONE, (false, false)),
         (PointerButton::Middle, Modifiers::NONE, (true, true)),
@@ -1854,7 +2932,7 @@ fn settings_work_at_once_and_are_kept() {
 
     // the only layer goes after a question, and undo brings it back
     window.key(Key::Num1, Modifiers::NONE);
-    window.drag(door, pos2(661.0, 658.0));
+    window.drag(door, pos2(661.0, 690.0));
     let painted = flat(&window);
     window.key(Key::Delete, Modifiers::NONE);
     assert!(matches!(window.panels().dialog, Some(Dialog::DeleteLastLayer)));
@@ -1939,7 +3017,7 @@ fn palettes_and_decals_are_used_and_shared() {
     (0..3).for_each(|_| window.frame(vec![]));
     let chosen = window.panels().tool.placing.picture.clone().expect("a decal was chosen");
     assert!(!egui::Popup::is_any_open(&window.ctx));
-    window.click(pos2(494.0, 536.0));
+    window.click(pos2(494.0, 568.0));
     assert_eq!(window.panels().error, None);
     assert_eq!(window.opened().canvas.document.layers().len(), 2);
     // another picture takes its place on the model, and is kept for the next time
@@ -1965,10 +3043,10 @@ fn layers_are_shown_alone_and_have_a_menu() {
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("at_hand");
     fs::create_dir_all(&folder).unwrap();
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
-    let door = pos2(494.0, 536.0);
-    window.drag(door, pos2(661.0, 658.0));
+    let door = pos2(494.0, 568.0);
+    window.drag(door, pos2(661.0, 690.0));
     (0..2).for_each(|_| window.change(Document::add_layer));
-    window.change(|document| document.set_visible(1, false));
+    window.change(|document| document.set_visible(&[1], false));
     let shown =
         |window: &Window| window.opened().canvas.document.layers().iter().map(|l| l.visible).collect::<Vec<_>>();
     let names =
@@ -2016,7 +3094,8 @@ fn layers_are_shown_alone_and_have_a_menu() {
     assert_eq!(names(&window), ["Layer 1", "Layer 2", "Layer 3"]);
     choose(&mut window, "Layer 2", "Merge down"); // it is hidden, so that is grey
     assert_eq!(names(&window).len(), 3);
-    window.click(pos2(1200.0, 900.0)); // which leaves the menu open
+    window.click(pos2(1200.0, 932.0)); // which leaves the menu open, and this closes it
+    assert!(!egui::Popup::is_any_open(&window.ctx));
     choose(&mut window, "Layer 3", "Rename");
     window.frame(vec![]);
     window.key(Key::A, Modifiers::COMMAND);
@@ -2047,7 +3126,7 @@ fn layers_are_shown_alone_and_have_a_menu() {
     assert!(rest != painted);
     window.change(Document::add_layer);
     window.key(Key::Delete, Modifiers::NONE);
-    assert!(window.panels().error.take().unwrap().contains("no paint within the selection"));
+    assert!(window.panels().error.take().unwrap().contains("no paint on what is chosen"));
     (0..2).for_each(|_| window.key(Key::Z, Modifiers::COMMAND));
     assert!(flat(&window) == painted);
     choose(&mut window, "Layer 1", "Delete selected paint");
@@ -2081,7 +3160,7 @@ fn a_drag_changes_the_size_of_the_brush() {
         window.screen.save(&folder.join("brush_size.png"));
         window.frame(vec![button(from + vec2(by, 0.0), false)]);
     };
-    let (door, texture) = (pos2(494.0, 536.0), pos2(1290.0, 300.0));
+    let (door, texture) = (pos2(494.0, 568.0), pos2(1290.0, 332.0));
     for buttons in [Buttons::RightOrbits, Buttons::MiddleOrbits, Buttons::Blender] {
         window.panels().settings.now.mouse.buttons = buttons;
         for place in [door, texture] {
@@ -2149,9 +3228,9 @@ fn what_was_used_is_at_hand_the_next_time() {
     window.panels().request(&ctx, Next::OpenClass(class.into()));
     window.wait();
     assert!(window.panels().remembered.now.painted.is_empty(), "it was only looked at");
-    let door = pos2(494.0, 536.0);
+    let door = pos2(494.0, 568.0);
     window.panels().tool.colour = [10, 20, 30];
-    window.drag(door, pos2(661.0, 658.0));
+    window.drag(door, pos2(661.0, 690.0));
     window.key(Key::G, Modifiers::NONE);
     window.panels().tool.colour = [40, 50, 60];
     window.click(door);
@@ -2180,11 +3259,13 @@ fn what_was_used_is_at_hand_the_next_time() {
     }
     window.change(Document::add_layer);
     window.drop_files(&[&second]);
-    assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(Next::OpenProject(_)))));
-    window.click_label("Don't save");
     window.wait();
     assert_eq!(window.opened().project.as_ref(), Some(&second));
     assert_eq!(window.opened().canvas.document.layers().len(), 3);
+    window.drop_files(&[&first]);
+    assert!(window.panels().busy.is_none(), "it is open already");
+    assert_eq!(window.opened().canvas.document.layers().len(), 4);
+    window.panels().show_tab(1);
 
     window.key(Key::B, Modifiers::NONE);
     window.frame(vec![]);
@@ -2254,7 +3335,7 @@ fn a_crash_can_be_reported() {
     };
     let mut window = Window::open("B_GEN_Van_02_vehicle_F");
     let data = window.panels().places.data.clone();
-    window.drag(pos2(494.0, 536.0), pos2(661.0, 658.0));
+    window.drag(pos2(494.0, 568.0), pos2(661.0, 690.0));
     window.key(Key::G, Modifiers::NONE);
     window.panels().error = Some("the paint has run out".into());
     window.frame(vec![]);
@@ -2333,7 +3414,7 @@ fn a_text_crosses_two_slots() {
     window.panels().tool.placing.text.text = "AIR AMBULANCE".into();
     window.panels().tool.placing.text_size = 0.35;
     window.key(Key::X, Modifiers::NONE);
-    window.click(pos2(544.0, 528.0));
+    window.click(pos2(544.0, 560.0));
     assert_eq!(window.panels().error, None);
     (0..3).for_each(|_| window.frame(vec![]));
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("placing");
@@ -2352,7 +3433,7 @@ fn a_text_crosses_two_slots() {
 #[test]
 #[ignore = "reads the installed game"]
 fn draws_the_pictures_for_the_readme() {
-    const SIZE: [u32; 2] = [1440, 810];
+    const SIZE: [u32; 2] = [1440, 842];
     let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("media");
     if folder.exists() {
         fs::remove_dir_all(&folder).unwrap();
@@ -2440,30 +3521,31 @@ fn draws_the_pictures_for_the_readme() {
     look_from(&mut window, View::Right, 1.4);
     new_layer(&mut window, "Navy stripe", Blend::Normal);
     brush(&mut window, navy, 0.3, TipName::Round);
-    window.drag_along(&line(pos2(120.0, 480.0), pos2(890.0, 480.0), 60, 18.0));
+    window.drag_along(&line(pos2(120.0, 512.0), pos2(890.0, 512.0), 60, 18.0));
     new_layer(&mut window, "Chalk line", Blend::Normal);
     brush(&mut window, white, 0.07, TipName::BuiltIn(BuiltIn::Chalk));
-    let chalk = line(pos2(120.0, 442.0), pos2(650.0, 442.0), 40, 14.0);
+    let chalk = line(pos2(120.0, 474.0), pos2(650.0, 474.0), 40, 14.0);
     window.drag_along(&chalk);
     look_from(&mut window, View::FrontCorner, 1.25);
-    window.frame(vec![Event::PointerMoved(pos2(400.0, 470.0))]);
+    window.frame(vec![Event::PointerMoved(pos2(400.0, 502.0))]);
     picture(&mut window, "painting");
     look_from(&mut window, View::Right, 1.4);
     window.panels().tool.placing.picture = Some(star);
     window.panels().tool.placing.picture_size = 0.75;
     window.panels().tool.placing.both_sides = true;
     window.key(Key::P, Modifiers::NONE);
-    window.click(pos2(230.0, 400.0));
+    window.click(pos2(230.0, 432.0));
     window.change(|document| {
         document.change_layer(document.active(), |layer| {
             layer.effects.shadow = Some(ShadowEffect::default());
         });
     });
-    film(&mut window, "decal", &line(pos2(230.0, 400.0), pos2(600.0, 385.0), 45, 0.0));
+    film(&mut window, "decal", &line(pos2(230.0, 432.0), pos2(600.0, 417.0), 45, 0.0));
     assert_eq!(window.panels().error, None);
     look_from(&mut window, View::FrontCorner, 1.0);
     window.panels().gif_to(&ctx, folder.join("turntable.gif"));
     window.wait();
+    window.panels().dialog = None; // it says where the GIF is, and nothing can be painted meanwhile
 
     open(&mut window, "I_Heli_Transport_02_F");
     look_from(&mut window, View::Right, 2.8);
@@ -2474,15 +3556,15 @@ fn draws_the_pictures_for_the_readme() {
     }
     new_layer(&mut window, "Navy", Blend::Normal);
     brush(&mut window, navy, 1.2, TipName::Round);
-    window.drag_along(&line(pos2(110.0, 560.0), pos2(915.0, 560.0), 40, 0.0));
+    window.drag_along(&line(pos2(110.0, 592.0), pos2(915.0, 592.0), 40, 0.0));
     window.key(Key::P, Modifiers::NONE);
     window.panels().tool.placing.picture_size = 0.9;
-    window.click(pos2(310.0, 485.0));
+    window.click(pos2(310.0, 517.0));
     window.panels().tool.placing.text =
         Text { text: "SKYLINE AIR".into(), font: "Arial".into(), bold: true, italic: true, colour: [235, 120, 20] };
     window.panels().tool.placing.text_size = 0.5;
     window.key(Key::X, Modifiers::NONE);
-    window.click(pos2(590.0, 470.0));
+    window.click(pos2(590.0, 502.0));
     window.change(|document| {
         document.change_layer(document.active(), |layer| {
             layer.effects.outline = Some(OutlineEffect { colour: navy, width: 0.03 });
@@ -2497,7 +3579,7 @@ fn draws_the_pictures_for_the_readme() {
     new_layer(&mut window, "Dye", Blend::Multiply);
     window.key(Key::G, Modifiers::NONE);
     window.panels().tool.colour = [70, 130, 190];
-    window.click(pos2(480.0, 250.0));
+    window.click(pos2(480.0, 282.0));
     new_layer(&mut window, "Chalk stripes", Blend::Normal);
     brush(&mut window, white, 0.05, TipName::BuiltIn(BuiltIn::Chalk));
     for y in [225.0, 262.0] {
@@ -2767,7 +3849,7 @@ fn paint_goes_from_one_colour_to_another() {
     window.panels().tool.colour = [250, 10, 200];
     window.panels().tool.brush.opacity = 1.0;
     window.frame(vec![]);
-    window.drag(pos2(560.0, 420.0), pos2(700.0, 440.0));
+    window.drag(pos2(560.0, 452.0), pos2(700.0, 472.0));
     let count = window.opened().canvas.document.slots().len();
     let sand = flat(&window);
     let is_painted: Vec<_> = (0..count).map(|slot| window.opened().canvas.document.is_painted(slot)).collect();
@@ -2854,7 +3936,7 @@ fn paint_goes_from_one_colour_to_another() {
     for (name, class, looks) in
         [("sand", SAND, &sand), ("olive", OLIVE, &olive), ("version_4", SAND, &sand), ("olive", OLIVE, &olive)]
     {
-        window.panels().request(&ctx, Next::OpenProject(folder.join(format!("{name}.armalivery"))));
+        window.reopen(&folder.join(format!("{name}.armalivery")));
         window.wait();
         assert_eq!((window.opened().vehicle.class.clone(), window.panels().error.clone()), (class.to_owned(), None));
         assert!(flat(&window) == *looks, "{name}");
@@ -2875,7 +3957,7 @@ fn paint_goes_from_one_colour_to_another() {
     let tank = window.opened().canvas.document.slots().iter().rposition(|slot| slot.origin.number == 2).unwrap();
     window.panels().open.as_mut().unwrap().select_slot(tank);
     window.frame(vec![]);
-    window.drag(pos2(1250.0, 300.0), pos2(1370.0, 360.0));
+    window.drag(pos2(1250.0, 332.0), pos2(1370.0, 392.0));
     assert!(window.opened().canvas.document.is_painted(tank));
     switch(&mut window, SAND);
     assert!(window.panels().notice.as_ref().is_some_and(|notice| notice.contains("kept")));
@@ -2902,6 +3984,14 @@ fn paint_goes_from_one_colour_to_another() {
 
 /// A project as the version before colours went together wrote it.
 fn as_version_4(from: &Path, to: &Path) {
+    rewritten(from, to, |description| {
+        assert_eq!(description["version"], 5);
+        description["version"] = 4.into();
+    });
+}
+
+/// A project with a changed description.
+fn rewritten(from: &Path, to: &Path, change: impl Fn(&mut serde_json::Value)) {
     let mut project = zip::ZipArchive::new(fs::File::open(from).unwrap()).unwrap();
     let mut older = zip::ZipWriter::new(fs::File::create(to).unwrap());
     for number in 0..project.len() {
@@ -2911,8 +4001,7 @@ fn as_version_4(from: &Path, to: &Path) {
         let name = file.name().unwrap().into_owned();
         if name == "project.json" {
             let mut description: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(description["version"], 5);
-            description["version"] = 4.into();
+            change(&mut description);
             bytes = serde_json::to_vec(&description).unwrap();
         }
         older.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
@@ -3001,7 +4090,7 @@ fn variants_share_their_paint() {
         window.panels().open.as_mut().unwrap().select_slot(slot);
         window.panels().tool.kind = Kind::Brush;
         window.frame(vec![]);
-        window.drag(pos2(1250.0, 300.0), pos2(1370.0, 360.0));
+        window.drag(pos2(1250.0, 332.0), pos2(1370.0, 392.0));
         assert!(window.opened().canvas.document.is_painted(slot), "slot {slot}");
     };
 
@@ -3075,10 +4164,10 @@ fn variants_share_their_paint() {
     let all = folder.join("all.armalivery");
     window.panels().save_to(&ctx, all.clone(), None);
     window.wait();
-    window.panels().request(&ctx, Next::OpenProject(project));
+    window.reopen(&project);
     window.wait();
     assert!(window.opened().vehicle.class == COVERED && flat(&window) == covered);
-    window.panels().request(&ctx, Next::OpenProject(all));
+    window.reopen(&all);
     window.wait();
     assert!(window.opened().vehicle.class == FUEL && flat(&window) == both);
     assert_eq!(slot_of(&window, COVERED, 2), 2);
@@ -3088,7 +4177,7 @@ fn variants_share_their_paint() {
     window.panels().tool.placing.text.text = "FUEL".into();
     window.panels().open.as_mut().unwrap().model_view.camera.look_from(View::Right);
     window.frame(vec![]);
-    window.click(pos2(560.0, 540.0));
+    window.click(pos2(560.0, 572.0));
     assert_eq!(window.panels().error, None);
     let with_text = flat(&window);
     assert!(with_text != both);
@@ -3224,7 +4313,7 @@ fn paints_a_model_of_the_users_own() {
     assert_eq!(names(&window), expected.map(|(name, size)| (name.to_owned(), size)));
 
     // on the 3D view, whatever is in its middle
-    window.drag(pos2(450.0, 500.0), pos2(560.0, 480.0));
+    window.drag(pos2(450.0, 532.0), pos2(560.0, 512.0));
     let painted = |window: &Window| -> Vec<usize> {
         let document = &window.opened().canvas.document;
         (0..document.slots().len()).filter(|&slot| document.is_painted(slot)).collect()
@@ -3232,7 +4321,7 @@ fn paints_a_model_of_the_users_own() {
     let slots = painted(&window);
     assert!(!slots.is_empty(), "nothing was painted");
     // and on the texture of the sides
-    window.drag(pos2(1200.0, 330.0), pos2(1300.0, 330.0));
+    window.drag(pos2(1200.0, 362.0), pos2(1300.0, 362.0));
     assert!(painted(&window).contains(&0), "{:?}", painted(&window));
     window.screen.save(&base.join("3_painted.png"));
     let ctx = window.ctx.clone();
@@ -3262,8 +4351,7 @@ fn paints_a_model_of_the_users_own() {
 
     // the project opens again as it was
     let open = |window: &mut Window| {
-        let ctx = window.ctx.clone();
-        window.panels().request(&ctx, Next::OpenProject(project.clone()));
+        window.reopen(&project);
         while window.panels().busy.is_some() {
             window.frame(vec![]);
             std::thread::sleep(Duration::from_millis(5));
@@ -3288,6 +4376,9 @@ fn paints_a_model_of_the_users_own() {
     open(&mut window);
     let error = window.panels().error.take().unwrap();
     assert!(error.contains("could not open the model") && error.contains("van.p3d"), "{error}");
+
+    fs::rename(&away, &model).unwrap();
+    open(&mut window);
 
     // the model was changed: its sides are called something else now, and their paint is kept
     let mut data = van();
@@ -3438,6 +4529,16 @@ impl Window {
         self.app.opened().unwrap()
     }
 
+    /// Reads a project from its file, also when it is open.
+    fn reopen(&mut self, project: &Path) {
+        let ctx = self.ctx.clone();
+        let panels = self.panels();
+        if let Some(number) = panels.tab_of(project) {
+            panels.close_tab(number);
+        }
+        panels.request(&ctx, Next::OpenProject(project.to_owned()));
+    }
+
     /// Until nothing is being opened, saved or exported.
     fn wait(&mut self) {
         while self.panels().busy.is_some() {
@@ -3531,7 +4632,7 @@ impl Window {
         let panels = self.panels();
         let open = panels.open.as_mut().unwrap();
         let (vehicle, slot) = (&open.vehicle, open.slot);
-        open.canvas.change_transform(vehicle, &panels.display, &panels.tool, slot, change).unwrap();
+        open.canvas.change_transform(vehicle, &panels.display, &mut panels.tool, slot, change).unwrap();
         self.frame(vec![]);
     }
 

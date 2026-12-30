@@ -55,6 +55,10 @@ pub enum Action {
     ViewRight,
     ViewTop,
     ViewBottom,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
     Settings,
 }
 
@@ -115,6 +119,10 @@ pub const GROUPS: [(&str, &[Row]); 6] = [
             (Action::Export, "Export", CTRL_SHIFT, Key::E),
             (Action::SendToGame, "Send to game", NONE, Key::F5),
             (Action::ExportGif, "Export GIF", CTRL_SHIFT, Key::G),
+            (Action::NewTab, "New tab", CTRL, Key::T),
+            (Action::CloseTab, "Close the tab", CTRL, Key::W),
+            (Action::NextTab, "Next tab", CTRL, Key::PageDown),
+            (Action::PreviousTab, "Previous tab", CTRL, Key::PageUp),
         ],
     ),
     (

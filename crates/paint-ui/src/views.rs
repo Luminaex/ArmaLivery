@@ -58,8 +58,6 @@ pub struct Work<'a, V> {
     pub worn: Option<&'a Arc<Worn>>,
     /// Why nothing was painted.
     pub error: &'a mut Option<String>,
-    /// A menu was open as the frame began, so a click beside it closes it and does nothing else.
-    pub menu_open: bool,
     pub mouse: &'a Mouse,
     /// Behind the model.
     pub background: [u8; 3],
@@ -68,7 +66,7 @@ pub struct Work<'a, V> {
 impl<V: Opened> Work<'_, V> {
     fn paint(&mut self, target: Target, sight: &Sight<'_>, moves: &[Move]) {
         let result = self.canvas.paint(self.model, self.display, self.tool, target, sight, moves);
-        if moves.iter().any(|step| matches!(step, Move::Begin { .. })) {
+        if result.is_err() || moves.iter().any(|step| matches!(step, Move::Begin { .. })) {
             *self.error = result.err().map(|error| format!("{error:#}"));
         }
     }
@@ -81,7 +79,7 @@ impl<V: Opened> Work<'_, V> {
         between: impl Fn(Pen, Pen) -> Vec<Move>,
     ) -> Vec<Move> {
         let rope = if self.tool.is_brush() { self.tool.smoothing } else { 0.0 };
-        trail.moves(ui, response, rope, !self.menu_open, between)
+        trail.moves(ui, response, rope, between)
     }
 
     /// The marks of the selection and whether to tint it. While paint is being moved, the box shows where it is.
@@ -105,6 +103,11 @@ impl<V: Opened> Work<'_, V> {
             let points: Vec<_> = points.iter().copied().map(on_screen).collect();
             // a lasso is closed with a straight line
             ring(ui, rect, Some(points), RING);
+        }
+        if self.tool.kind.has_box() {
+            for other in self.canvas.others(self.tool, target, sight) {
+                ring(ui, rect, Some(other.corners.map(on_screen).to_vec()), HIGHLIGHT_LINE);
+            }
         }
         if self.tool.kind.has_box()
             && let Some(handles) = self.canvas.handles(self.tool, target, sight)
@@ -448,11 +451,10 @@ impl Trail {
         ui: &egui::Ui,
         response: &Response,
         rope: f32,
-        may_begin: bool,
         between: impl Fn(Pen, Pen) -> Vec<Move>,
     ) -> Vec<Move> {
         // on this view and not on something in front of it, also when the button was released within the same frame
-        let is_ours = may_begin && (response.is_pointer_button_down_on() || response.contains_pointer());
+        let is_ours = response.is_pointer_button_down_on() || response.contains_pointer();
         let mut out = Vec::new();
         let events = ui.input(|input| input.events.clone());
         for event in events {
@@ -464,7 +466,7 @@ impl Trail {
                     let pen = Pen { pos, pressure: self.stylus.pressure() };
                     self.brush = Some(pen);
                     self.rope = if modifiers.alt { 0.0 } else { rope };
-                    out.push(Move::Begin { alt: modifiers.alt, shift: modifiers.shift });
+                    out.push(Move::Begin { alt: modifiers.alt, shift: modifiers.shift, command: modifiers.command });
                     out.extend(between(pen, pen));
                 }
                 Event::PointerMoved(pos) => {
@@ -616,7 +618,7 @@ mod tests {
     }
 
     /// The moves that a view makes of some frames of events. The way between two events is not split up.
-    fn moves_of(frames: Vec<Vec<Event>>, rope: f32, may_begin: bool) -> Vec<Move> {
+    fn moves_of(frames: Vec<Vec<Event>>, rope: f32) -> Vec<Move> {
         let ctx = egui::Context::default();
         let (mut trail, mut out) = (Trail::default(), Vec::new());
         // the first frame only makes the view known
@@ -625,7 +627,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
                 let (_, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                out.extend(trail.moves(ui, &response, rope, may_begin, |_, to| {
+                out.extend(trail.moves(ui, &response, rope, |_, to| {
                     let at = Vec3::new(to.pos.x, to.pos.y, 0.0);
                     let place = Place { at, normal: Vec3::Z, jump: 0.0, uv: Vec2::ZERO, triangle: None };
                     vec![Move::To { at: Vec2::ZERO, place: Some(place), pressure: to.pressure }]
@@ -674,13 +676,13 @@ mod tests {
             vec![touch(120.0, TouchPhase::End, None), button(120.0, false), Event::PointerGone],
         ];
         let mouse = vec![vec![moved(200.0), button(200.0, true)], vec![moved(210.0)], vec![button(210.0, false)]];
-        let moves = moves_of(pen.into_iter().chain(mouse).collect(), 0.0, true);
+        let moves = moves_of(pen.into_iter().chain(mouse).collect(), 0.0);
         assert_eq!(way(&moves), [(100.0, 0.0), (110.0, 0.25), (120.0, 0.75), (200.0, 1.0), (210.0, 1.0)]);
         assert_eq!(moves.iter().filter(|step| **step == Move::End).count(), 2);
 
         // a finger without force
         let finger = vec![vec![touch(50.0, TouchPhase::Start, None), moved(50.0), button(50.0, true)]];
-        assert_eq!(way(&moves_of(finger, 0.0, true)), [(50.0, 1.0)]);
+        assert_eq!(way(&moves_of(finger, 0.0)), [(50.0, 1.0)]);
     }
 
     #[test]
@@ -691,14 +693,8 @@ mod tests {
             vec![moved(130.0), moved(125.0), moved(150.0)],
             vec![button(150.0, false)],
         ];
-        let xs = |rope| way(&moves_of(stroke.clone(), rope, true)).iter().map(|(x, _)| *x).collect::<Vec<_>>();
+        let xs = |rope| way(&moves_of(stroke.clone(), rope)).iter().map(|(x, _)| *x).collect::<Vec<_>>();
         assert_eq!(xs(20.0), [100.0, 110.0, 130.0]);
         assert_eq!(xs(0.0), [100.0, 115.0, 95.0, 130.0, 125.0, 150.0]);
-    }
-
-    #[test]
-    fn the_click_that_closes_a_menu_does_not_paint() {
-        let click = vec![vec![moved(100.0), button(100.0, true)], vec![button(100.0, false)]];
-        assert!(moves_of(click, 0.0, false).is_empty());
     }
 }

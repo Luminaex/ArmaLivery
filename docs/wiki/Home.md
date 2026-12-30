@@ -2,7 +2,7 @@
 
 A native Arma 3 texture editor for Windows with a live 3D preview. These pages describe what is on `master`.
 
-- [Getting started](Getting-started.md): install it, pick something, move around, save
+- [Getting started](Getting-started.md): install it, pick something, move around, tabs, save
 - [Painting](Painting.md): tools, brushes, layers, texts and pictures
 - [Exporting to the game](Exporting.md): see it while you paint, and use it in a mission
 - [Settings and shortcuts](Settings.md)

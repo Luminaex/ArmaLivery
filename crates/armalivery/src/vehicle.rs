@@ -150,7 +150,9 @@ impl Vehicle {
             problems.extend(problem);
             let size = [image.width, image.height];
             let info = &mesh.slots[index];
-            let slot = Slot::new(info.selection.clone(), size, image.rgba.as_chunks::<4>().0.to_vec())?;
+            let mut slot = Slot::new(info.selection.clone(), size, image.rgba.as_chunks::<4>().0.to_vec())?;
+            let layout = catalogue.layouts.of(object.category, &info.origin.key);
+            slot.layout = layout.map_or_else(|| info.origin.key.clone(), |layout| format!("layout {layout}"));
             slots.push(slot.of(info.origin.clone(), info.number));
             layouts.push(SlotLayout::new(gpu, &mesh, index, size, has_image));
         }

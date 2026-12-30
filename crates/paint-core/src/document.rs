@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,8 @@ pub struct Slot {
     pub origin: Origin,
     /// What the open model knows it by; `None` when only other variants of the model have it.
     pub number: Option<usize>,
+    /// Paint fits on every slot that says the same here, in other documents too. The program that opens the model sets it.
+    pub layout: String,
     size: [u32; 2],
     base: Arc<Vec<Pixel>>,
 }
@@ -71,6 +74,8 @@ struct Stack {
     layers: Vec<Arc<Layer>>,
     /// The layer that tools work on.
     active: usize,
+    /// Others that were chosen together with it.
+    also: BTreeSet<usize>,
     /// What tools may change; `None` when that is everything.
     selection: Option<Arc<Selection>>,
 }
@@ -111,7 +116,7 @@ impl Slot {
         );
         ensure!(base.len() == width as usize * height as usize, "the texture of {name} has the wrong number of pixels");
         let origin = Origin { key: name.clone(), ..Origin::default() };
-        Ok(Self { name, origin, number: Some(0), size, base: Arc::new(base) })
+        Ok(Self { layout: name.clone(), name, origin, number: Some(0), size, base: Arc::new(base) })
     }
 
     /// Says which one of the game's it is.
@@ -157,6 +162,18 @@ impl Layer {
 
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Whether it has paint on a texel.
+    pub fn is_painted_at(&self, slot: usize, [x, y]: [u32; 2]) -> bool {
+        let tiles = &self.slots[slot];
+        let tile = tiles.get((y / TILE * tiles_across(tiles.width()) + x / TILE) as usize);
+        tile.is_some_and(|tile| tile[(y % TILE * TILE + x % TILE) as usize][3] > 0)
+    }
+
+    /// Whether anything of it is on a texture. A text or picture beside the model has nothing there.
+    pub fn has_pixels(&self) -> bool {
+        self.tiles().next().is_some()
     }
 
     /// Whether there is nothing on it, neither paint nor a text or picture.
@@ -260,6 +277,12 @@ impl Layer {
 }
 
 impl Stack {
+    /// Makes it the active layer, with no other one chosen.
+    fn choose(&mut self, layer: usize) {
+        self.active = layer;
+        self.also.clear();
+    }
+
     fn has_same_selection(&self, other: &Self) -> bool {
         match (&self.selection, &other.selection) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.is_same(b),
@@ -335,7 +358,12 @@ impl Document {
         Self {
             changed: all.collect(),
             slots,
-            stack: Stack { layers: layers.into_iter().map(Arc::new).collect(), active, selection: None },
+            stack: Stack {
+                layers: layers.into_iter().map(Arc::new).collect(),
+                active,
+                also: BTreeSet::new(),
+                selection: None,
+            },
             pending: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -436,7 +464,34 @@ impl Document {
     /// Choosing a layer is not a change to undo or save.
     pub fn select_layer(&mut self, layer: usize) {
         assert!(layer < self.stack.layers.len());
-        self.stack.active = layer;
+        self.stack.choose(layer);
+    }
+
+    /// The active layer and those that were chosen with it, bottom first.
+    pub fn chosen(&self) -> Vec<usize> {
+        let also = self.stack.also.iter().copied();
+        also.chain([self.stack.active]).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Chooses a layer together with those that are chosen already, and makes it the active one; or lets go of it again.
+    pub fn choose_too(&mut self, layer: usize) {
+        assert!(layer < self.stack.layers.len());
+        let mut chosen = self.chosen();
+        let is_new = !chosen.contains(&layer);
+        chosen.retain(|other| *other != layer);
+        let active = if is_new { Some(layer) } else { chosen.pop() };
+        if let Some(active) = active {
+            self.stack.active = active;
+            self.stack.also = chosen.into_iter().collect();
+        }
+    }
+
+    /// Makes one of the chosen layers the active one. The others stay chosen.
+    pub fn lead(&mut self, layer: usize) {
+        if self.stack.also.remove(&layer) {
+            self.stack.also.insert(self.stack.active);
+            self.stack.active = layer;
+        }
     }
 
     /// Whether there is something on the slot that can be seen.
@@ -519,6 +574,11 @@ impl Document {
         }
     }
 
+    /// Puts a layer back as it was. A step only after [`Document::commit`].
+    pub(crate) fn put_back(&mut self, layer: usize, original: Arc<Layer>) {
+        self.change(|stack| stack.layers[layer] = original);
+    }
+
     fn change(&mut self, change: impl FnOnce(&mut Stack)) {
         let before = self.stack.clone();
         change(&mut self.stack);
@@ -576,15 +636,21 @@ impl Document {
         names.find(is_free).unwrap_or_default() // the numbers do not run out
     }
 
-    /// Puts a cut-out of this document on a new layer above the active one, where it was, and selects nothing.
-    pub fn paste(&mut self, cutout: &Cutout) {
+    /// Puts cut-outs, of this document or another one, where they were on new layers above the active one, which are chosen
+    /// then, and selects nothing. The first one lies lowest. What was on textures that this document does not have is left
+    /// out; [`Cutout::fit`] tells.
+    pub fn paste<'a>(&mut self, cutouts: impl IntoIterator<Item = &'a Cutout>) {
         self.commit();
-        let layer = cutout.layer(self.free_name());
-        self.change(|stack| {
-            stack.active += 1;
-            stack.layers.insert(stack.active, Arc::new(layer));
-            stack.selection = None;
-        });
+        let first = self.active() + 1;
+        for cutout in cutouts {
+            let layer = cutout.layer(self.free_name(), &self.slots);
+            self.change(|stack| {
+                stack.choose(stack.active + 1);
+                stack.layers.insert(stack.active, Arc::new(layer));
+                stack.selection = None;
+            });
+        }
+        self.stack.also = (first..self.active()).collect();
         self.commit();
     }
 
@@ -592,7 +658,7 @@ impl Document {
     pub fn add_object(&mut self, name: String, object: Placed, rendered: Rendered) {
         let layer = Layer::empty(name, &self.slots);
         self.change(|stack| {
-            stack.active += 1;
+            stack.choose(stack.active + 1);
             stack.layers.insert(stack.active, Arc::new(layer));
         });
         self.change_object(self.active(), object, rendered);
@@ -608,35 +674,56 @@ impl Document {
         self.change_layer(layer, |layer| (layer.slots, layer.object) = (slots, Some(Arc::new(object))));
     }
 
-    /// Makes the active layer's text or picture ordinary paint, which can be painted on but not changed as such.
+    /// Makes the texts and pictures of the chosen layers ordinary paint, which can be painted on but not changed as such.
     pub fn turn_into_paint(&mut self) {
         self.commit();
-        self.change_layer(self.active(), |layer| layer.object = None);
+        for layer in self.chosen() {
+            if self.stack.layers[layer].object.is_some() {
+                self.change_layer(layer, |layer| layer.object = None);
+            }
+        }
         self.commit();
     }
 
+    /// Copies the chosen layers. The copies lie above them in the same order, and are chosen then.
     pub fn duplicate_layer(&mut self) {
-        let layer = &self.stack.layers[self.stack.active];
-        self.insert_layer(Layer { name: format!("{} copy", layer.name), ..Layer::clone(layer) });
+        self.commit();
+        let chosen = self.chosen();
+        let copy = |&layer: &usize| {
+            let layer = &self.stack.layers[layer];
+            Arc::new(Layer { name: format!("{} copy", layer.name), ..Layer::clone(layer) })
+        };
+        let copies: Vec<_> = chosen.iter().map(copy).collect();
+        let above = chosen[chosen.len() - 1] + 1;
+        self.change(|stack| {
+            stack.layers.splice(above..above, copies);
+            let copy_of = |layer: usize| above + chosen.partition_point(|&other| other < layer);
+            stack.also = stack.also.iter().map(|&layer| copy_of(layer)).collect();
+            stack.active = copy_of(stack.active);
+        });
+        self.commit();
     }
 
     /// Above the active one, whose place it takes.
     fn insert_layer(&mut self, layer: Layer) {
         self.commit();
         self.change(|stack| {
-            stack.active += 1;
+            stack.choose(stack.active + 1);
             stack.layers.insert(stack.active, Arc::new(layer));
         });
         self.commit();
     }
 
-    /// Deletes the active layer; the one below it becomes active. A fresh one takes the place of the last one.
+    /// Deletes the chosen layers; the one below them becomes active. A fresh one takes the place of the last one.
     pub fn delete_layer(&mut self) {
         self.commit();
         let fresh = Arc::new(Self::first_layer(&self.slots));
+        let chosen = self.chosen();
         self.change(|stack| {
-            stack.layers.remove(stack.active);
-            stack.active = stack.active.saturating_sub(1);
+            for &layer in chosen.iter().rev() {
+                stack.layers.remove(layer);
+            }
+            stack.choose(chosen[0].saturating_sub(1));
             if stack.layers.is_empty() {
                 stack.layers.push(fresh);
             }
@@ -644,20 +731,31 @@ impl Document {
         self.commit();
     }
 
-    /// Takes everything off the active layer, whatever is selected. Its name and settings stay.
+    /// Takes everything off the chosen layers, whatever is selected. Their names and settings stay.
     pub fn clear_layer(&mut self) {
         self.commit();
         let Layer { slots, .. } = Layer::empty(String::new(), &self.slots);
-        self.change_layer(self.active(), |layer| (layer.slots, layer.object) = (slots, None));
+        for layer in self.chosen() {
+            self.change_layer(layer, |layer| (layer.slots, layer.object) = (slots.clone(), None));
+        }
         self.commit();
     }
 
-    /// Takes the selected paint off the active layer, on all slots; half of it where half is selected. Returns whether there
-    /// was any: without a selection there is none.
+    /// Takes the selected paint off the chosen layers, on all slots; half of it where half is selected. Returns whether
+    /// there was any: without a selection there is none.
     pub fn delete_selected(&mut self) -> bool {
         self.commit();
         let Some(selection) = self.selection().cloned() else { return false };
-        let layer = self.stack.layers[self.stack.active].clone();
+        let mut is_any = false;
+        for layer in self.chosen() {
+            is_any |= self.delete_within(layer, &selection);
+        }
+        self.commit();
+        is_any
+    }
+
+    fn delete_within(&mut self, number: usize, selection: &Selection) -> bool {
+        let layer = self.stack.layers[number].clone();
         assert!(layer.object.is_none(), "a text or a picture is no paint");
         let painted: Vec<_> = layer.tiles().collect();
         let left = painted.into_par_iter().filter_map(|(slot, number, tile)| {
@@ -668,34 +766,33 @@ impl Document {
         });
         let left: Vec<_> = left.collect();
         let is_any = !left.is_empty();
-        self.change_layer(self.active(), |layer| {
+        self.change_layer(number, |layer| {
             for (slot, number, rest) in left {
                 // a tile without paint is no tile, so that the slot can count as unpainted
                 layer.slots[slot].replace(number, has_paint(&rest).then_some(rest));
             }
         });
-        self.commit();
         is_any
     }
 
-    /// Shows or hides a layer. What was visible before one was shown alone does not come back then.
-    pub fn set_visible(&mut self, layer: usize, visible: bool) {
+    /// Shows or hides layers. What was visible before some were shown alone does not come back then.
+    pub fn set_visible(&mut self, layers: &[usize], visible: bool) {
         self.commit();
         self.change(|stack| {
             for other in stack.layers.iter_mut().filter(|other| other.visible_before.is_some()) {
                 Arc::make_mut(other).visible_before = None;
             }
-            Arc::make_mut(&mut stack.layers[layer]).visible = visible;
+            layers.iter().for_each(|&layer| Arc::make_mut(&mut stack.layers[layer]).visible = visible);
         });
         self.commit();
     }
 
-    /// Shows this layer and no other one; if that is so already, those that were visible before.
-    pub fn show_alone(&mut self, alone: usize) {
+    /// Shows these layers and no other ones; if that is so already, those that were visible before.
+    pub fn show_alone(&mut self, alone: &[usize]) {
         self.commit();
         let is_alone = self.stack.layers.iter().enumerate().all(|(number, layer)| {
-            let is_restorable = number != alone || layer.visible_before.is_some();
-            layer.visible == (number == alone) && is_restorable
+            let is_one = alone.contains(&number);
+            layer.visible == is_one && (!is_one || layer.visible_before.is_some())
         });
         self.change(|stack| {
             for (number, layer) in stack.layers.iter_mut().enumerate() {
@@ -704,20 +801,29 @@ impl Document {
                     layer.visible = layer.visible_before.take().unwrap_or(layer.visible);
                 } else {
                     layer.visible_before.get_or_insert(layer.visible);
-                    layer.visible = number == alone;
+                    layer.visible = alone.contains(&number);
                 }
             }
         });
         self.commit();
     }
 
-    /// Moves a layer to where another one is now, and makes it the active one.
+    /// Moves a layer to where another one is now, and makes it the active one. If it is chosen together with others they go
+    /// with it, and lie on each other then; `to` is none of them.
     pub fn move_layer(&mut self, from: usize, to: usize) {
         self.commit();
+        let chosen = self.chosen();
+        let is_group = chosen.contains(&from);
+        let moved = if is_group { chosen } else { vec![from] };
+        assert!(!moved.contains(&to) || from == to);
+        let mut order: Vec<_> = (0..self.stack.layers.len()).filter(|layer| !moved.contains(layer)).collect();
+        let below = order.iter().filter(|&&layer| if from < to { layer <= to } else { layer < to }).count();
+        order.splice(below..below, moved.iter().copied());
         self.change(|stack| {
-            let layer = stack.layers.remove(from);
-            stack.layers.insert(to, layer);
-            stack.active = to;
+            stack.layers = order.iter().map(|&layer| stack.layers[layer].clone()).collect();
+            let active = if is_group { stack.active } else { from };
+            stack.choose(below + moved.partition_point(|&layer| layer < active));
+            stack.also = (below..below + moved.len()).filter(|&layer| layer != stack.active).collect();
         });
         self.commit();
     }
@@ -727,25 +833,52 @@ impl Document {
         self.change(|stack| change(Arc::make_mut(&mut stack.layers[layer])));
     }
 
-    /// The active layer can be merged into a normal one below it, when both can be seen. With another blend mode below
-    /// there is no single layer that looks like the two.
-    pub fn can_merge_down(&self) -> bool {
-        let Stack { layers, active, .. } = &self.stack;
-        *active > 0 && {
-            let (above, below) = (&layers[*active], &layers[*active - 1]);
-            above.is_shown() && below.is_shown() && below.blend == Blend::Normal
+    /// The layers that [`Document::merge_down`] makes a single one: those that are chosen, or a single one and that below it.
+    /// Otherwise why they cannot be. With another blend mode at the bottom there is no single layer that looks like them.
+    pub fn merging(&self) -> Result<RangeInclusive<usize>> {
+        let chosen = self.chosen();
+        let (mut first, last) = (chosen[0], chosen[chosen.len() - 1]);
+        if first == last {
+            ensure!(first > 0, "There is no layer below this one to merge it with");
+            first -= 1;
+        } else {
+            let is_block = last - first + 1 == chosen.len();
+            ensure!(is_block, "Other layers lie between the chosen ones: drag them together first, then merge them");
         }
+        let layers = &self.stack.layers[first..=last];
+        if let Some(hidden) = layers.iter().find(|layer| !layer.is_shown()) {
+            bail!("\"{}\" cannot be seen, so it cannot be merged: show it first", hidden.name);
+        }
+        let lowest = &layers[0];
+        ensure!(
+            lowest.blend == Blend::Normal,
+            "\"{}\", the lowest of them, must have the blend mode Normal for that",
+            lowest.name
+        );
+        Ok(first..=last)
     }
 
-    /// Makes the active layer and the one below it a single one, which keeps the lower one's name.
+    /// Makes the chosen layers, or a single one and that below it, one layer, which keeps the lowest one's name.
     ///
-    /// The picture stays the same, with one exception: a blend mode of the active layer only has an effect on what the
-    /// lower layer has painted, no longer on what is under both. Effects, texts and pictures become paint.
-    pub fn merge_down(&mut self) {
-        assert!(self.can_merge_down());
+    /// The picture stays the same, with one exception: a blend mode of an upper layer only has an effect on what the lower
+    /// ones have painted, no longer on what is under all of them. Effects, texts and pictures become paint.
+    pub fn merge_down(&mut self) -> Result<()> {
+        let merging = self.merging()?;
         self.commit();
-        let active = self.stack.active;
-        let (above, below) = (&self.stack.layers[active], &self.stack.layers[active - 1]);
+        let first = *merging.start();
+        let mut merged = self.stack.layers[first].clone();
+        for above in &self.stack.layers[first + 1..=*merging.end()] {
+            merged = Arc::new(self.merged(above, &merged));
+        }
+        self.change(|stack| {
+            stack.layers.splice(merging, [merged]);
+            stack.choose(first);
+        });
+        self.commit();
+        Ok(())
+    }
+
+    fn merged(&self, above: &Layer, below: &Layer) -> Layer {
         let mut merged = Layer::empty(below.name.clone(), &self.slots);
         let numbers: BTreeSet<_> = above.seen_tiles().chain(below.seen_tiles()).collect();
         let tiles = numbers.into_par_iter().map(|(slot, tile)| {
@@ -768,12 +901,7 @@ impl Document {
             // a tile without paint is no tile
             merged.slots[slot].replace(tile, Some(content).filter(|pixels| pixels.iter().any(|pixel| pixel[3] > 0)));
         }
-        self.change(|stack| {
-            stack.layers[active - 1] = Arc::new(merged);
-            stack.layers.remove(active);
-            stack.active = active - 1;
-        });
-        self.commit();
+        merged
     }
 
     pub fn can_undo(&self) -> bool {
@@ -933,7 +1061,7 @@ mod tests {
         paint(&mut document, 2, [3; 4]);
         assert_eq!(document.changed_elsewhere(), None);
         // what is copied or moved is only what can be seen
-        let cutout = Cutout::take(&document).unwrap();
+        let cutout = Cutout::take(&document, document.active()).unwrap();
         assert_eq!([0, 1, 2].map(|slot| cutout.is_on(slot)), [true, false, true]);
 
         document.undo();
@@ -981,6 +1109,144 @@ mod tests {
     }
 
     #[test]
+    fn texts_and_pictures_are_chosen_together() {
+        let mut document = crate::placed::tests::with_an_object(crate::placed::tests::on_the_right());
+        let object = document.layers()[1].object().unwrap().clone();
+        for name in ["second", "third"] {
+            let rendered = Rendered { tiles: Vec::new(), is_shared: false };
+            document.add_object(name.into(), Placed::clone(&object), rendered);
+            document.commit();
+        }
+        let state = |document: &Document| (document.chosen(), document.active());
+        assert_eq!(state(&document), (vec![3], 3), "a new one is chosen alone");
+        document.choose_too(1);
+        document.choose_too(2);
+        assert_eq!(state(&document), (vec![1, 2, 3], 2));
+        document.lead(3);
+        assert_eq!(state(&document), (vec![1, 2, 3], 3));
+        document.lead(0);
+        document.choose_too(3);
+        assert_eq!(state(&document), (vec![1, 2], 2), "chosen again, it is let go");
+        document.choose_too(1);
+        document.choose_too(2);
+        assert_eq!(state(&document), (vec![2], 2), "the last one stays");
+
+        // paint too
+        document.choose_too(0);
+        assert_eq!(state(&document), (vec![0, 2], 0));
+        document.select_layer(1);
+        document.choose_too(3);
+        let version = document.version();
+        assert!(document.is_settled(), "choosing is no change");
+        document.delete_layer();
+        assert_eq!((names(&document), state(&document)), (vec!["Layer 1", "second"], (vec![0], 0)));
+        document.undo();
+        assert_eq!((document.version(), state(&document)), (version, (vec![1, 3], 3)));
+        document.turn_into_paint();
+        assert!([1, 3].iter().all(|&layer| document.layers()[layer].object().is_none()));
+        assert_eq!(state(&document), (vec![1, 3], 3));
+        document.undo();
+        document.add_layer();
+        assert_eq!(state(&document), (vec![4], 4));
+        document.undo();
+        document.move_layer(3, 0);
+        assert_eq!(
+            (names(&document), state(&document)),
+            (vec!["Crest", "third", "Layer 1", "second"], (vec![0, 1], 1))
+        );
+    }
+
+    /// Four layers with a tile of their own colour each: "Layer 1" at the bottom, to "Layer 4".
+    fn four() -> Document {
+        let mut document = document([1024, 256]);
+        for number in 0..4 {
+            if number > 0 {
+                document.add_layer();
+            }
+            fill(&mut document, number, [number as u8 + 1, 0, 0, 255]);
+        }
+        document
+    }
+
+    #[test]
+    fn what_is_done_with_chosen_layers_is_done_with_all_and_one_step() {
+        let start = {
+            let mut document = four();
+            document.select_layer(3);
+            document.choose_too(1);
+            document
+        };
+        type Act = fn(&mut Document);
+        let acts: [(Act, &[&str], &[usize], usize); 6] = [
+            (
+                Document::duplicate_layer,
+                &["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 2 copy", "Layer 4 copy"],
+                &[4, 5],
+                4,
+            ),
+            (Document::delete_layer, &["Layer 1", "Layer 3"], &[0], 0),
+            (Document::clear_layer, &["Layer 1", "Layer 2", "Layer 3", "Layer 4"], &[1, 3], 1),
+            (|document| document.move_layer(1, 2), &["Layer 1", "Layer 3", "Layer 2", "Layer 4"], &[2, 3], 2),
+            (|document| document.move_layer(3, 0), &["Layer 2", "Layer 4", "Layer 1", "Layer 3"], &[0, 1], 0),
+            // one that is not chosen goes alone
+            (|document| document.move_layer(0, 3), &["Layer 2", "Layer 3", "Layer 4", "Layer 1"], &[3], 3),
+        ];
+        for (act, layers, chosen, active) in acts {
+            let mut document = start.clone();
+            act(&mut document);
+            assert_eq!(
+                (names(&document), document.chosen(), document.active()),
+                (layers.to_vec(), chosen.to_vec(), active)
+            );
+            document.undo();
+            assert_eq!((names(&document), document.chosen()), (names(&start), vec![1, 3]));
+            assert!(document.version() == start.version() && document.flatten(0) == start.flatten(0));
+        }
+        let mut document = start.clone();
+        document.clear_layer();
+        assert_eq!([0, 1, 2, 3].map(|layer| document.layers()[layer].is_empty()), [false, true, false, true]);
+        document.undo();
+        document.set_visible(&document.chosen(), false);
+        assert_eq!([0, 1, 2, 3].map(|layer| document.layers()[layer].visible), [true, false, true, false]);
+        document.undo();
+        document.show_alone(&document.chosen());
+        assert_eq!([0, 1, 2, 3].map(|layer| document.layers()[layer].visible), [false, true, false, true]);
+        document.show_alone(&document.chosen());
+        assert!(document.layers().iter().all(|layer| layer.visible));
+    }
+
+    #[test]
+    fn several_layers_become_one() {
+        let mut document = four();
+        document.select_layer(1);
+        document.choose_too(3);
+        let problem = document.merge_down().unwrap_err().to_string();
+        assert!(problem.contains("between"), "{problem}");
+        document.choose_too(2);
+        document.change_layer(3, |layer| layer.opacity = 0.5);
+        document.commit();
+        let before = document.flatten(0);
+        document.merge_down().unwrap();
+        assert_eq!((names(&document), document.chosen()), (vec!["Layer 1", "Layer 2"], vec![1]));
+        assert!(document.flatten(0) == before);
+        document.undo();
+        assert_eq!((names(&document).len(), document.chosen()), (4, vec![1, 2, 3]));
+        document.set_visible(&[2], false);
+        let problem = document.merging().unwrap_err().to_string();
+        assert!(problem.contains("\"Layer 3\""), "{problem}");
+    }
+
+    #[test]
+    fn a_layer_knows_where_it_has_paint() {
+        let mut document = document([512, 256]);
+        let mut tile = vec![[0; 4]; TILE_PIXELS];
+        tile[(3 * TILE + 5) as usize] = [9, 9, 9, 1];
+        document.replace_tile(0, 0, 1, Some(Arc::new(tile)));
+        let at = |x, y| document.layers()[0].is_painted_at(0, [x, y]);
+        assert_eq!([at(261, 3), at(260, 3), at(5, 3)], [true, false, false]);
+    }
+
+    #[test]
     fn layers_lie_over_the_texture_with_their_opacity() {
         let mut document = document([512, 256]);
         fill(&mut document, 1, [200, 0, 0, 255]);
@@ -1020,7 +1286,7 @@ mod tests {
             |document| document.change_layer(0, |layer| layer.blend = Blend::Normal),
             |document| {
                 document.select_layer(1);
-                document.merge_down();
+                document.merge_down().unwrap();
             },
         ];
         let look = |document: &Document| {
@@ -1068,14 +1334,14 @@ mod tests {
     fn a_layer_is_shown_alone_and_the_others_come_back() {
         let mut document = document([256, 256]);
         (0..3).for_each(|_| document.add_layer());
-        document.set_visible(1, false);
+        document.set_visible(&[1], false);
         let shown = |document: &Document| document.layers().iter().map(|layer| layer.visible).collect::<Vec<_>>();
         let before = [true, false, true, true];
-        document.show_alone(2);
+        document.show_alone(&[2]);
         assert_eq!(shown(&document), [false, false, true, false]);
-        document.show_alone(1); // a hidden one, while another is alone
+        document.show_alone(&[1]); // a hidden one, while another is alone
         assert_eq!(shown(&document), [false, true, false, false]);
-        document.show_alone(1);
+        document.show_alone(&[1]);
         assert_eq!(shown(&document), before);
 
         // each is one step
@@ -1083,27 +1349,27 @@ mod tests {
         assert_eq!(shown(&document), [false, true, false, false]);
         document.undo();
         assert_eq!(shown(&document), [false, false, true, false]);
-        document.show_alone(2);
+        document.show_alone(&[2]);
         assert_eq!(shown(&document), before);
 
         // layers may come and move meanwhile
-        document.show_alone(0);
+        document.show_alone(&[0]);
         document.move_layer(1, 3);
         document.add_layer();
-        document.show_alone(0);
-        document.show_alone(0);
+        document.show_alone(&[0]);
+        document.show_alone(&[0]);
         assert_eq!(shown(&document), [true, true, true, false, true]);
 
         // what is ticked by hand counts from then on
-        document.show_alone(0);
-        document.set_visible(1, true);
-        document.show_alone(0);
-        document.show_alone(0);
+        document.show_alone(&[0]);
+        document.set_visible(&[1], true);
+        document.show_alone(&[0]);
+        document.show_alone(&[0]);
         assert_eq!(shown(&document), [true, true, false, false, false]);
 
         let mut one = self::document([256, 256]);
-        one.show_alone(0);
-        one.show_alone(0);
+        one.show_alone(&[0]);
+        one.show_alone(&[0]);
         assert!(shown(&one) == [true] && !one.can_undo() && !one.has_unsaved_changes());
     }
 
@@ -1182,7 +1448,7 @@ mod tests {
             document.change_layer(1, |layer| (layer.blend, layer.opacity) = (blend, 0.7));
             document.commit();
             let before = document.flatten(0);
-            document.merge_down();
+            document.merge_down().unwrap();
             assert_eq!((names(&document), document.active()), (vec!["Layer 1"], 0));
             let after = document.flatten(0);
             let off = before.as_flattened().iter().zip(after.as_flattened()).map(|(a, b)| a.abs_diff(*b)).max();
@@ -1193,9 +1459,9 @@ mod tests {
     #[test]
     fn only_layers_that_can_be_one_are_merged() {
         let mut document = document([256, 256]);
-        assert!(!document.can_merge_down(), "nothing below but the texture");
+        assert!(document.merging().is_err(), "nothing below but the texture");
         document.add_layer();
-        assert!(document.can_merge_down());
+        assert_eq!(document.merging().unwrap(), 0..=1);
         type Change = fn(&mut Layer);
         let changes: [(usize, Change); 4] = [
             (0, |layer| layer.visible = false),
@@ -1205,7 +1471,7 @@ mod tests {
         ];
         for (layer, change) in changes {
             document.change_layer(layer, change);
-            assert!(!document.can_merge_down());
+            assert!(document.merging().is_err());
             document.undo();
         }
     }

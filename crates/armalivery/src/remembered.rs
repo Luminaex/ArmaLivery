@@ -16,6 +16,8 @@ impl Panels {
     }
 
     pub fn remember_project(&mut self, path: &Path) {
+        self.recent_projects.retain(|other| other != path);
+        self.recent_projects.insert(0, path.to_owned());
         if self.remembered.now.note_project(path) {
             self.keep_remembered();
         }

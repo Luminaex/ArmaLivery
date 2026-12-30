@@ -86,14 +86,21 @@ impl Default for Seen {
     }
 }
 
+impl Seen {
+    /// Another document is shown from now on, which is no change to one.
+    pub fn forget_document(&mut self) {
+        self.document = None;
+    }
+}
+
 impl Panels {
     /// Writes down what is new since the last frame. Names of layers are the user's own business.
     pub fn keep_log(&mut self) {
+        let error = self.error.clone().or_else(|| self.autosave_problem().cloned());
         let Self { log, seen, tool, open, .. } = self;
-        let error = self.error.as_ref().or(open.as_ref().and_then(|open| open.autosave.problem.as_ref()));
-        if seen.error.as_ref() != error {
-            seen.error = error.cloned();
-            if let Some(error) = error {
+        if seen.error != error {
+            seen.error = error;
+            if let Some(error) = &seen.error {
                 log.write(&format!("ERROR {error}"));
             }
         }

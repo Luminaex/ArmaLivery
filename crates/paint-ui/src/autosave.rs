@@ -6,6 +6,7 @@
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
@@ -150,7 +151,10 @@ impl Files {
         const LONGEST: usize = 60;
         let class = about.class.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "-");
         let class = &class[class.len().saturating_sub(LONGEST)..];
-        let name = format!("{class}_{now}_{}.{ABOUT_ENDING}", std::process::id());
+        // several documents can begin at the same moment
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{class}_{now}_{}_{count}.{ABOUT_ENDING}", std::process::id());
         let about_path = folder.join(name);
         whole_file::write(&about_path, |file| Ok(file.write_all(&serde_json::to_vec_pretty(about)?)?))?;
         Ok(Self { about: lock(&about_path, format)?, project: about_path.with_extension(format.ending), about_path })
@@ -389,6 +393,23 @@ mod tests {
 
     fn look(orphan: &Orphan) -> Vec<paint_core::Pixel> {
         Project::open(FORMAT, File::open(orphan.project()).unwrap()).unwrap().into_document(slots()).unwrap().flatten(0)
+    }
+
+    #[test]
+    fn several_open_documents_have_an_autosave_each() {
+        let folder = Folder::new("several");
+        let mut documents = [1, 2, 3].map(|red| {
+            let mut document = Document::new(slots());
+            paint(&mut document, red);
+            (document, Autosave::new(FORMAT, &folder.0))
+        });
+        let ctx = egui::Context::default();
+        documents.iter_mut().for_each(|(document, autosave)| autosave.keep(&ctx, document, PAUSE, about));
+        documents.iter_mut().for_each(|(document, autosave)| keep(autosave, document));
+        assert_eq!(folder.files(), 6);
+        let looks = documents.map(|(document, _)| document.flatten(0));
+        let orphans = folder.orphans();
+        assert!(looks.iter().all(|wanted| orphans.iter().any(|orphan| look(orphan) == *wanted)));
     }
 
     #[test]

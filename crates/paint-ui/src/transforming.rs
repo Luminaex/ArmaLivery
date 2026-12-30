@@ -1,5 +1,5 @@
-//! The transform tool: a box around the selected paint of the active layer, which moves, turns, scales and flips it, on the
-//! surface of the model or flat on a slot's texture.
+//! The transform tool: a box around the selected paint of the chosen layers, which moves, turns, scales and flips it, on the
+//! surface of the model or flat on a slot's texture. Texts and pictures that are chosen with it go along.
 //!
 //! Both work the same way. A [`Placement`] says where each place of the target gets its paint from; the texels there look up
 //! the texel they show. On the model that place is rarely exactly on the surface, so the nearest one counts, as for the
@@ -8,12 +8,16 @@
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec3};
-use paint_core::{Alignment, Cutout, Document, Layer, Moving, Selection, Spots, Surface, spots, upright};
+use paint_core::{
+    Alignment, Cutout, Document, Layer, Moving, Placed, Selection, Spots, Squares, Surface, spots, upright,
+};
 use rayon::prelude::*;
 
+use crate::bvh::Ray;
 use crate::canvas::{Place, Target};
+use crate::placing::PlacedBox;
 use crate::selecting::Sight;
 use crate::strokes::Scene;
 
@@ -27,6 +31,16 @@ pub const SCALES: std::ops::RangeInclusive<f32> = 0.05..=20.0;
 /// Two surfaces that are laid on each other are not alike: they may be this many metres apart, or this share of the paint's
 /// size.
 const UNLIKE_SURFACES: (f32, f32) = (0.05, 0.25);
+/// Beyond an edge the surface bends away from the paint: this much for each metre from where the pointer holds it, on what
+/// nothing is in front of. Enough for 56 degrees.
+const BENT_AWAY: f32 = 1.5;
+/// Metres. What lies this close over a place is not in front of it.
+const NOT_IN_FRONT: f32 = 0.002;
+/// Paint is not moved to where less than this share of what was held before finds a place.
+const LEAST_HELD: f32 = 0.5;
+/// A smaller share of the paint than this is lost along edges anyway, and nothing to speak of.
+const LITTLE: f32 = 0.02;
+pub const NO_PAINT: &str = "There is no paint to transform on what is chosen, within the selection";
 /// This many texels are looked up exactly while the pointer is dragged.
 const QUICK_TEXELS: f32 = 50_000.0;
 
@@ -52,6 +66,8 @@ pub struct Placement {
     /// This place of the source comes to lie on `to`.
     from: Vec3,
     to: Vec3,
+    /// The place of the source that lies on the surface: where the pointer holds it, or else its middle.
+    touches: Vec3,
     /// From the directions on the source to those at the new place, before turning.
     lie: Mat3,
     /// Clockwise, in radians.
@@ -68,6 +84,15 @@ pub struct Handles {
     pub corners: [Vec2; 4],
     pub knob: Vec2,
     middle: Vec2,
+}
+
+/// What of a box is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    Knob,
+    Corner,
+    Inside,
+    Nothing,
 }
 
 /// Something in a box that the pointer can take hold of.
@@ -94,11 +119,20 @@ pub trait Held: Copy {
     }
 }
 
+/// How the pointer takes hold of something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// By what is under it: a handle, or a place in the box.
+    Box,
+    /// By a place that is known to belong to it.
+    Place,
+    /// Its middle comes to where the pointer is.
+    Bring,
+}
+
 /// What the pointer holds.
 #[derive(Clone, Copy)]
 pub enum Grip<P> {
-    /// Nothing yet: the button has only just been pressed.
-    New,
     Move {
         start: P,
         /// The place that stays under the pointer, and the direction the surface faces there; `None` until the pointer is on
@@ -119,10 +153,11 @@ pub enum Grip<P> {
 
 /// The paint that the transform tool has in hand.
 pub struct Transforming {
-    /// The layer and the selection it was made for.
-    basis: (Arc<Layer>, Option<Arc<Selection>>),
-    /// `None` when there is nothing to transform.
-    cutout: Option<Arc<Cutout>>,
+    /// The chosen layers and the selection it was made for.
+    layers: Vec<(usize, Arc<Layer>)>,
+    selection: Option<Arc<Selection>>,
+    /// The paint of each layer that has some.
+    cutouts: Vec<(usize, Arc<Cutout>)>,
     on_model: Option<OnModel>,
     /// The slot whose paint is moved on the texture.
     texture_source: Option<usize>,
@@ -131,9 +166,19 @@ pub struct Transforming {
     /// What is in the document: the placement and whether it is exact.
     placed: Option<(Placement, bool)>,
     spots: Spots,
+    /// Of the paint: for how large ones they are wanted depends on the placement.
+    squares: Option<Squares>,
+    /// The share of the paint that has a place on a target where it was.
+    first_held: Option<(Target, f32)>,
+    /// The share that has one now.
+    held: f32,
+    /// Whether it was to go where it finds no place, and stayed where it was before.
+    pub is_kept_back: bool,
 }
 
 struct OnModel {
+    /// Per triangle of the mesh whether the paint is on it.
+    is_painted: Vec<bool>,
     /// `None` when the paint is on no shown part.
     frame: Option<Frame>,
     /// From where it was looked at, if that matters: of parts with the same paint the one that is seen counts.
@@ -143,7 +188,8 @@ struct OnModel {
 impl Placement {
     fn new(target: Target, source: Option<usize>, frame: Frame) -> Self {
         let (from, to) = (frame.centre, frame.centre);
-        Self { target, source, frame, from, to, lie: Mat3::IDENTITY, turn: 0.0, scale: 1.0, flips: [false; 2] }
+        let touches = from;
+        Self { target, source, frame, from, to, touches, lie: Mat3::IDENTITY, turn: 0.0, scale: 1.0, flips: [false; 2] }
     }
 
     /// How ways on the source change.
@@ -166,7 +212,7 @@ impl Placement {
             Target::Model => {
                 let from = self.from + self.linear().inverse() * (grabbed - self.to);
                 let lie = Alignment::new((grabbed, faced), (to, faces)).turn() * self.lie;
-                Self { from, to, lie, ..*self }
+                Self { from, to, touches: from, lie, ..*self }
             }
         }
     }
@@ -184,7 +230,14 @@ impl Placement {
 
     /// Where every texel of the new place gets its paint from. If it need not be `exact`, large paint on the model is
     /// looked up more roughly, to keep up with the pointer.
-    fn spots(&self, scene: &Scene<'_>, textures: &Surface, cutout: &Cutout, exact: bool) -> Spots {
+    /// `is_painted`: gets the numbers of the mesh's triangles.
+    fn spots(
+        &self,
+        scene: &Scene<'_>,
+        textures: &Surface,
+        is_painted: impl Fn(usize) -> bool + Sync,
+        exact: bool,
+    ) -> Spots {
         let Frame { centre, axes, min, max } = self.frame;
         let back = self.linear().inverse();
         let to_frame = axes.transpose();
@@ -205,6 +258,18 @@ impl Placement {
                 let limit = UNLIKE_SURFACES.0.max((max - min).truncate().length() * UNLIKE_SURFACES.1);
                 let beside = Vec3::new(0.01, 0.01, limit);
                 let (min, max) = (min - beside, max + beside);
+                let held = to_frame * (self.touches - centre);
+                let bent = |within: Vec3| BENT_AWAY * within.truncate().distance(held.truncate());
+                let facing = self.lie * axes.z_axis;
+                let is_in_front = |place: Vec3, within: Vec3| {
+                    let ray = Ray { origin: place + facing * NOT_IN_FRONT, direction: facing };
+                    let hit = scene.model.pick(ray, scene.display);
+                    hit.is_none_or(|hit| hit.distance > (max.z - within.z) * self.scale)
+                };
+                let flat = (min, max);
+                let deepest = [min.truncate(), max.truncate(), Vec2::new(min.x, max.y), Vec2::new(max.x, min.y)];
+                let deepest = deepest.map(|corner| bent(corner.extend(0.0))).into_iter().fold(0.0, f32::max);
+                let min = min.with_z(min.z - deepest);
                 let middle = self.there(centre + axes * ((min + max) / 2.0));
                 let radius = min.distance(max) / 2.0 * self.scale;
                 let density = |slot: &crate::model::SlotLayout| slot.density.unwrap_or(0.0) / self.scale;
@@ -226,8 +291,14 @@ impl Placement {
                     if within.cmplt(min).any() || within.cmpgt(max).any() {
                         return None;
                     }
+                    let deeper = flat.0.z - within.z;
+                    if deeper > 0.0
+                        && (deeper > bent(within) || normal.dot(facing) <= 0.0 || !is_in_front(place, within))
+                    {
+                        return None;
+                    }
                     let faces = (back * normal).normalize();
-                    scene.texel_near(from, faces, limit, guess).filter(|(slot, _)| cutout.is_on(*slot))
+                    scene.texel_near(from, faces, limit + deeper.max(0.0), guess, &is_painted)
                 })
             }
         }
@@ -285,35 +356,49 @@ impl Handles {
         sides.iter().all(|&side| side >= 0.0) || sides.iter().all(|&side| side <= 0.0)
     }
 
-    /// What the pointer takes hold of. `place`: as for [`Grip::Move`].
-    pub fn grip<P: Held>(&self, start: P, at: Vec2, place: Option<(Vec3, Vec3)>) -> Grip<P> {
-        let middle = self.middle;
+    pub fn under(&self, at: Vec2) -> Under {
         // the corners of a small box leave some of it to take hold of
         let shortest =
             (0..4).map(|i| self.corners[i].distance(self.corners[(i + 1) % 4])).fold(f32::INFINITY, f32::min);
         let catch = if self.holds(at) { CATCH.min(shortest / 4.0) } else { CATCH };
         if at.distance(self.knob) <= CATCH {
-            Grip::Turn { start: start.about_middle(), middle, pressed: at }
+            Under::Knob
         } else if self.corners.iter().any(|corner| corner.distance(at) <= catch) {
-            Grip::Scale { start: start.about_middle(), middle, pressed: at }
+            Under::Corner
         } else if self.holds(at) {
-            Grip::Move { start, grabbed: place }
+            Under::Inside
         } else {
-            to_the_pointer(start)
+            Under::Nothing
+        }
+    }
+
+    /// What the pointer takes hold of; `None` beside the box. `place`: as for [`Grip::Move`].
+    pub fn grip<P: Held>(&self, start: P, at: Vec2, place: Option<(Vec3, Vec3)>) -> Option<Grip<P>> {
+        let middle = self.middle;
+        match self.under(at) {
+            Under::Knob => Some(Grip::Turn { start: start.about_middle(), middle, pressed: at }),
+            Under::Corner => Some(Grip::Scale { start: start.about_middle(), middle, pressed: at }),
+            Under::Inside => Some(Grip::Move { start, grabbed: place }),
+            Under::Nothing => None,
         }
     }
 }
 
-/// The middle of the box goes where one clicks.
+/// The middle of the box goes to where the pointer is.
 pub fn to_the_pointer<P: Held>(start: P) -> Grip<P> {
     Grip::Move { start, grabbed: Some(start.middle()) }
 }
 
 impl<P: Held> Grip<P> {
+    /// Where it was when the pointer took hold of it.
+    pub fn start(&self) -> P {
+        let (Self::Move { start, .. } | Self::Turn { start, .. } | Self::Scale { start, .. }) = self;
+        *start
+    }
+
     /// Follows the pointer. `None` while there is nothing to follow it with.
     pub fn drag(&mut self, scene: &Scene<'_>, sight: &Sight<'_>, at: Vec2, place: Option<Place>) -> Option<P> {
         match self {
-            Self::New => None,
             Self::Move { start, grabbed } => {
                 let place = start.place_and_lean(scene, &place?);
                 Some(start.moved(scene, *grabbed.get_or_insert(place), place))
@@ -332,44 +417,103 @@ impl<P: Held> Grip<P> {
 
 impl Transforming {
     pub fn new(document: &Document) -> Self {
-        let cutout = Cutout::take(document).map(Arc::new);
+        let layers: Vec<_> =
+            document.chosen().into_iter().map(|number| (number, document.layers()[number].clone())).collect();
+        let paint = layers.iter().filter(|(_, layer)| layer.object().is_none());
+        let cutouts = paint.filter_map(|&(number, _)| Some((number, Arc::new(Cutout::take(document, number)?))));
         Self {
-            basis: (document.layers()[document.active()].clone(), document.selection().cloned()),
-            cutout,
+            cutouts: cutouts.collect(),
+            layers,
+            selection: document.selection().cloned(),
             on_model: None,
             texture_source: None,
             placement: None,
             moving: None,
             placed: None,
             spots: Spots::new(),
+            squares: None,
+            first_held: None,
+            held: 1.0,
+            is_kept_back: false,
         }
     }
 
     /// Whether the paint is still the one it was made for.
     pub fn is_current(&self, document: &Document) -> bool {
-        let is_same_selection = match (&self.basis.1, document.selection()) {
+        let is_same_selection = match (&self.selection, document.selection()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
+        let is_same = |(number, layer): &(usize, Arc<Layer>)| {
+            document.layers().get(*number).is_some_and(|now| Arc::ptr_eq(now, layer))
+        };
         self.placement.is_some()
-            || is_same_selection && Arc::ptr_eq(&self.basis.0, &document.layers()[document.active()])
+            || is_same_selection
+                && self.layers.iter().map(|(number, _)| *number).eq(document.chosen())
+                && self.layers.iter().all(is_same)
     }
 
     pub fn has_paint(&self) -> bool {
-        self.cutout.is_some()
+        !self.cutouts.is_empty()
+    }
+
+    fn is_on(&self, slot: usize) -> bool {
+        self.cutouts.iter().any(|(_, cutout)| cutout.is_on(slot))
+    }
+
+    /// The texts and pictures that go along with the paint, as they were.
+    fn along(&self) -> impl Iterator<Item = (usize, &Layer, &Placed)> {
+        self.layers.iter().filter_map(|(number, layer)| Some((*number, &**layer, &**layer.object()?)))
+    }
+
+    /// They cannot if they lie on something else than the paint.
+    fn ensure_all_go_along(&self, placement: &Placement) -> Result<()> {
+        for (_, layer, object) in self.along() {
+            let why = match (placement.source, object.lie.slot) {
+                (None, Some(_)) => "lies flat on a texture: move them in the UV view",
+                (Some(_), None) => "lies on the model: move them in the 3D view",
+                _ => "lies on another texture than the paint",
+            };
+            ensure!(
+                object.lie.slot == placement.source,
+                "\"{}\" {why}, or take it out with Ctrl+click in the list of layers",
+                layer.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Where the texts and pictures come to lie that go along with the paint.
+    pub fn moved_along(&self, scene: &Scene<'_>) -> Vec<(usize, Placed)> {
+        let Some(placement) = self.placement else { return Vec::new() };
+        let moved = |(number, _, object): (usize, &Layer, &Placed)| {
+            let mut object = object.clone();
+            if !placement.is_where_it_was()
+                || placement.source.is_some_and(|slot| placement.target != Target::Texture(slot))
+            {
+                let slot = if let Target::Texture(slot) = placement.target { Some(slot) } else { None };
+                let centre = placement.there(object.lie.centre);
+                let about = placement.middle().0;
+                object.lie = PlacedBox::of(&object).carried(scene, slot, centre, placement.linear(), about).lie;
+            }
+            (number, object)
+        };
+        self.along().map(moved).collect()
     }
 
     /// Gets the box for a view ready. `is_still`: the camera is not being moved.
     pub fn look_from(&mut self, scene: &Scene<'_>, target: Target, sight: &Sight<'_>, is_still: bool) {
-        let Some(cutout) = self.cutout.as_ref().filter(|_| self.placement.is_none()) else { return };
+        if !self.has_paint() || self.placement.is_some() {
+            return;
+        }
         match (target, sight.eye) {
-            (Target::Texture(slot), _) if cutout.is_on(slot) => self.texture_source = Some(slot),
+            (Target::Texture(slot), _) if self.is_on(slot) => self.texture_source = Some(slot),
             (Target::Model, Some(eye)) => {
                 let is_ready =
                     self.on_model.as_ref().is_some_and(|on| on.eye.is_none_or(|old| old == eye || !is_still));
                 if !is_ready {
-                    self.on_model = Some(OnModel::find(scene, cutout, eye));
+                    self.on_model = Some(OnModel::find(scene, &self.cutouts, eye));
                 }
             }
             _ => {}
@@ -381,8 +525,7 @@ impl Transforming {
         if let Some(placement) = self.placement.filter(|placement| placement.target == target) {
             return Ok(placement);
         }
-        let cutout =
-            self.cutout.as_ref().context("There is no paint to transform on this layer within the selection")?;
+        ensure!(self.has_paint(), "{NO_PAINT}");
         let mut placement = match target {
             Target::Model => {
                 let frame = self.on_model.as_ref().and_then(|on| on.frame);
@@ -391,10 +534,12 @@ impl Transforming {
                 Placement::new(target, None, frame)
             }
             Target::Texture(shown) => {
-                let count = self.basis.0.slot_count();
-                let slot = self.texture_source.or_else(|| (0..count).find(|&slot| cutout.is_on(slot)));
+                let count = self.layers[0].1.slot_count();
+                let slot = self.texture_source.or_else(|| (0..count).find(|&slot| self.is_on(slot)));
                 let slot = slot.unwrap_or(shown); // there is paint, so there is a slot with some
-                let [min, max] = cutout.bounds(slot).context("This texture has no paint to transform")?;
+                let bounds = self.cutouts.iter().filter_map(|(_, cutout)| cutout.bounds(slot));
+                let bounds = bounds.reduce(|[min, max], [low, high]| [min.min(low), max.max(high)]);
+                let [min, max] = bounds.context("This texture has no paint to transform")?;
                 // about a corner between texels, so that they come to lie on others after a quarter turn
                 let centre = ((min + max) / 2.0).floor();
                 let [min, max] = [min, max].map(|corner| (corner - centre).extend(0.0));
@@ -412,13 +557,13 @@ impl Transforming {
     pub fn handles(&self, target: Target, sight: &Sight<'_>) -> Option<Handles> {
         let is_here = match (self.placement, target) {
             (Some(placement), _) => placement.target == target,
-            (None, Target::Texture(slot)) => self.cutout.as_ref()?.is_on(slot),
+            (None, Target::Texture(slot)) => self.is_on(slot),
             (None, Target::Model) => true,
         };
         if is_here { self.on(target).ok()?.handles(sight) } else { None }
     }
 
-    /// What the pointer takes hold of. `place`: as for [`Grip::Move`].
+    /// What the pointer takes hold of; `None` when that is nothing. `place`: as for [`Grip::Move`].
     pub fn grip(
         &self,
         scene: &Scene<'_>,
@@ -426,12 +571,19 @@ impl Transforming {
         sight: &Sight<'_>,
         at: Vec2,
         place: Option<Place>,
-    ) -> Result<Grip<Placement>> {
+        hold: Hold,
+    ) -> Result<Option<Grip<Placement>>> {
+        let handles = self.handles(target, sight).filter(|handles| handles.under(at) != Under::Nothing);
+        if hold == Hold::Box && handles.is_none() {
+            return Ok(None);
+        }
         let start = self.on(target)?;
+        self.ensure_all_go_along(&start)?;
         let place = place.map(|place| start.place_and_lean(scene, &place));
-        Ok(match self.handles(target, sight) {
-            Some(handles) => handles.grip(start, at, place),
-            None => to_the_pointer(start),
+        Ok(match hold {
+            Hold::Box => handles.and_then(|handles| handles.grip(start, at, place)),
+            Hold::Place => Some(Grip::Move { start, grabbed: place }),
+            Hold::Bring => Some(to_the_pointer(start)),
         })
     }
 
@@ -445,15 +597,16 @@ impl Transforming {
         place: Option<Place>,
     ) {
         if let Some(placement) = grip.drag(scene, sight, at, place) {
-            self.placement = Some(placement);
+            (self.placement, self.is_kept_back) = (Some(placement), false);
         }
     }
 
     /// Turns, scales or flips it about its middle, or puts it back on another target.
     pub fn change(&mut self, target: Target, change: impl FnOnce(&mut Placement)) -> Result<()> {
         let mut placement = self.on(target)?.about_middle();
+        self.ensure_all_go_along(&placement)?;
         change(&mut placement);
-        self.placement = Some(placement);
+        (self.placement, self.is_kept_back) = (Some(placement), false);
         Ok(())
     }
 
@@ -466,22 +619,68 @@ impl Transforming {
         }
     }
 
-    /// Brings the document up to date with the placement. `exact`: not only while the pointer is dragged.
+    /// The share of the paint that finds no place where it is now, and is lost once it is put down; `None` if that is
+    /// nothing to speak of.
+    pub fn lost(&self) -> Option<f32> {
+        Some(1.0 - self.held).filter(|lost| self.placement.is_some() && *lost > LITTLE)
+    }
+
+    fn spots_of(&self, placement: &Placement, scene: &Scene<'_>, textures: &Surface, exact: bool) -> Spots {
+        let is_painted = |triangle: usize| self.on_model.as_ref().is_some_and(|on| on.is_painted[triangle]);
+        placement.spots(scene, textures, is_painted, exact)
+    }
+
+    /// The share of the paint that comes to some spot.
+    fn share(&mut self, spots: &Spots, source: Option<usize>, exact: bool) -> f32 {
+        let side = Squares::side(spots, exact);
+        let squares = self.squares.take().filter(|squares| squares.is_for(side, source));
+        self.squares.insert(squares.unwrap_or_else(|| Squares::new(&self.cutouts, side, source))).held(spots)
+    }
+
+    /// Brings the document up to date with the placement, unless too little of the paint would be left: then it stays where
+    /// it was before. `exact`: not only while the pointer is dragged.
     pub fn place(&mut self, document: &mut Document, scene: &Scene<'_>, textures: &Surface, exact: bool) {
-        let (Some(placement), Some(cutout)) = (self.placement, &self.cutout) else { return };
+        let Some(mut placement) = self.placement.filter(|_| self.has_paint()) else { return };
         if self.placed.is_some_and(|(placed, was_exact)| placed == placement && (was_exact || !exact)) {
             return;
         }
+        let mut spots = self.spots_of(&placement, scene, textures, exact);
+        self.held = self.share(&spots, placement.source, exact);
+        let last = self.placed.map(|(placed, _)| placed);
+        if last != Some(placement) && self.held < LEAST_HELD * self.first_share(&placement, scene, textures) {
+            (self.placement, self.is_kept_back) = (last, true);
+            let Some(last) = last else { return self.held = 1.0 };
+            placement = last;
+            spots = self.spots_of(&placement, scene, textures, exact);
+            self.held = self.share(&spots, placement.source, exact);
+        }
         self.placed = Some((placement, exact));
-        let moving = self.moving.get_or_insert_with(|| Moving::new(document, cutout.clone()));
+        let moving = self.moving.take().unwrap_or_else(|| {
+            let along: Vec<_> = self.along().map(|(number, ..)| number).collect();
+            Moving::new(document, self.cutouts.clone(), &along)
+        });
+        let moving = self.moving.insert(moving);
         if placement.is_where_it_was() && placement.source.is_none_or(|slot| placement.target == Target::Texture(slot))
         {
             moving.restore(document);
             self.spots.clear();
+            self.held = 1.0;
         } else {
-            self.spots = placement.spots(scene, textures, cutout, exact);
+            self.spots = spots;
             moving.place(document, &self.spots, |slot| placement.source.is_none_or(|source| source == slot));
         }
+    }
+
+    /// The share of the paint that has a place on the target of a placement, if it is not moved there.
+    fn first_share(&mut self, placement: &Placement, scene: &Scene<'_>, textures: &Surface) -> f32 {
+        if let Some((_, share)) = self.first_held.filter(|(target, _)| *target == placement.target) {
+            return share;
+        }
+        let first = Placement::new(placement.target, placement.source, placement.frame);
+        let spots = self.spots_of(&first, scene, textures, true);
+        let share = self.share(&spots, placement.source, true);
+        self.first_held = Some((placement.target, share));
+        share
     }
 
     /// Makes it one step to undo, unless it is where it was. In the middle of a drag, when it is not exact yet, it is put
@@ -505,7 +704,7 @@ impl Transforming {
 }
 
 impl OnModel {
-    fn find(scene: &Scene<'_>, cutout: &Cutout, eye: Vec3) -> Self {
+    fn find(scene: &Scene<'_>, cutouts: &[(usize, Arc<Cutout>)], eye: Vec3) -> Self {
         /// Metres; further than any model is long.
         const TURNED_AWAY: f32 = 1000.0;
         /// When the directions have less than this in common on average, the paint is all around the model.
@@ -514,11 +713,19 @@ impl OnModel {
         let rank = |place: Vec3, normal: Vec3| {
             place.distance(eye) + if normal.dot(eye - place) > 0.0 { 0.0 } else { TURNED_AWAY }
         };
-        let (texels, is_shared) = cutout.on_surface(scene.surface, &shown.collect::<Vec<_>>(), rank);
+        let shown: Vec<_> = shown.collect();
+        let (mut texels, mut is_shared) = (Vec::new(), false);
+        for (_, cutout) in cutouts {
+            let (found, is_found_shared) = cutout.on_surface(scene.surface, &shown, rank);
+            texels.extend(found);
+            is_shared |= is_found_shared;
+        }
         let eye_matters = is_shared.then_some(eye);
         if texels.is_empty() {
-            return Self { frame: None, eye: eye_matters };
+            return Self { is_painted: Vec::new(), frame: None, eye: eye_matters };
         }
+        let mut is_painted = vec![false; scene.model.mesh.triangles.len()];
+        texels.iter().for_each(|texel| is_painted[scene.mesh_numbers[texel.triangle]] = true);
         let sum: Vec3 = texels.iter().map(|texel| scene.surface.normal(texel.triangle)).sum();
         let faces = if sum.length() > ALL_AROUND * texels.len() as f32 {
             sum.normalize()
@@ -539,7 +746,7 @@ impl OnModel {
         let height = nearest.map_or(middle.z, |texel| within(texel.place).z);
         let centre = Vec3::new(middle.x, middle.y, height);
         let frame = Frame { centre: texels[0].place + axes * centre, axes, min: min - centre, max: max - centre };
-        Self { frame: Some(frame), eye: eye_matters }
+        Self { is_painted, frame: Some(frame), eye: eye_matters }
     }
 }
 
@@ -611,11 +818,11 @@ mod tests {
         near(handles.corners[0].extend(0.0), Vec3::new(-50.0, -30.0, 0.0));
         near(handles.knob.extend(0.0), Vec3::new(0.0, -56.0, 0.0));
         let grip = |x: f32, y: f32| handles.grip(start, Vec2::new(x, y), Some((Vec3::new(x, y, 0.0), Vec3::Z)));
-        assert!(matches!(grip(3.0, -57.0), Grip::Turn { .. }));
-        assert!(matches!(grip(52.0, 33.0), Grip::Scale { .. }));
-        assert!(matches!(grip(10.0, 10.0), Grip::Move { grabbed: Some((Vec3 { x: 10.0, .. }, _)), .. }));
-        // beside the box: the middle goes there
-        let Grip::Move { start, grabbed: Some(grabbed) } = grip(-150.0, 0.0) else { panic!() };
+        assert!(matches!(grip(3.0, -57.0), Some(Grip::Turn { .. })));
+        assert!(matches!(grip(52.0, 33.0), Some(Grip::Scale { .. })));
+        assert!(matches!(grip(10.0, 10.0), Some(Grip::Move { grabbed: Some((Vec3 { x: 10.0, .. }, _)), .. })));
+        assert!(grip(-150.0, 0.0).is_none(), "beside the box");
+        let Grip::Move { start, grabbed: Some(grabbed) } = to_the_pointer(start) else { panic!() };
         near(
             start.brought(grabbed, (Vec3::new(50.4, 100.0, 0.0), Vec3::Z)).there(frame.centre),
             Vec3::new(50.0, 100.0, 0.0),
@@ -623,6 +830,6 @@ mod tests {
         // a small box can still be moved
         let small = Frame { min: half / -10.0, max: half / 10.0, ..frame };
         let handles = Placement::new(Target::Texture(0), Some(0), small).handles(&sight()).unwrap();
-        assert!(matches!(handles.grip(start, Vec2::ZERO, None), Grip::Move { .. }));
+        assert!(matches!(handles.grip(start, Vec2::ZERO, None), Some(Grip::Move { .. })));
     }
 }

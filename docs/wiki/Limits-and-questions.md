@@ -14,6 +14,8 @@
 - **Posing**: soldiers stand in the model's rest pose, without head, vest, helmet and weapon.
 - Text and pictures do not reach the far side, hidden parts or what lies behind something. They stretch where the surface
   bends away steeply.
+- Moved paint is laid on in a straight line: beyond a sharp edge it looks stretched, and over a window or past the end of the model
+  it is cut off. The line at the bottom says how much, as a rough figure, before you put it down.
 - An outline or shadow follows a stroke when it ends, not during it, and paint that is less than half opaque gets no outline.
 
 Pen pressure has not been tried with a real tablet, and the program has been tried on few PCs.
@@ -44,6 +46,8 @@ does not open files that are encrypted.
 [Releases](https://github.com/Luminaex/ArmaLivery/releases) and unpack it over the old folder.
 
 **It closed by itself.** Start it again: it offers the painting that was not saved, and to report what went wrong.
+
+**Can I open several vehicles?** Yes, each in a [tab](Getting-started.md#several-things-at-once) of its own.
 
 **Can I open two windows?** Yes, but the settings, favourites and recent projects of the one that changes them last are kept.
 

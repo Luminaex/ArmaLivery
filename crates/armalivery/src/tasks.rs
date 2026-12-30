@@ -28,6 +28,7 @@ use crate::local_files;
 use crate::mesh::{Mesh, SQUAD_LOGO, Slot};
 use crate::own_model::{self, Answer, Purpose, Setup};
 use crate::report::Report;
+use crate::tabs;
 use crate::turntable::Turntable;
 use crate::update::{self, Release};
 use crate::vehicle::{Base, Vehicle};
@@ -48,6 +49,8 @@ pub struct Busy {
 
 pub enum Done {
     Opened(Box<OpenVehicle>),
+    /// As `Opened`, from an autosave that was left behind. There may be more of them.
+    Recovered(Box<OpenVehicle>),
     /// A model of the user's own was read, and its textures are to be chosen.
     Asks(Box<Setup>),
     /// The same painting on another variant, or with the squad logo or without it. What is to be shown of it, as it was kept
@@ -63,7 +66,7 @@ pub enum Done {
     Updated,
 }
 
-/// What gives up the open document.
+/// What the user wants to be done, as far as something else can come before it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     OpenClass(String),
@@ -71,6 +74,10 @@ pub enum Next {
     OpenModel(PathBuf),
     OpenProject(PathBuf),
     Recover(Orphan),
+    /// By its number in the strip.
+    CloseTab(usize),
+    /// Saves everything that this would lose, one after the other, and then does it.
+    AfterSaving(Box<Next>),
     PickArmaFolder,
     /// Puts it in the place of this version, and starts it.
     Update(Release),
@@ -78,7 +85,7 @@ pub enum Next {
 }
 
 pub enum Dialog {
-    /// The document has changes that are not saved.
+    /// It would lose changes that are not saved.
     Unsaved(Next),
     /// Some of the files exist already.
     Overwrite(Export, Vec<String>),
@@ -130,7 +137,9 @@ fn open(
         }
         Next::OpenProject(path) => path.clone(),
         Next::Recover(orphan) => orphan.project(),
-        Next::PickArmaFolder | Next::Update(_) | Next::Quit => unreachable!("these open nothing"),
+        Next::CloseTab(_) | Next::AfterSaving(_) | Next::PickArmaFolder | Next::Update(_) | Next::Quit => {
+            unreachable!("these open nothing")
+        }
     };
     let project = Project::open(PROJECT, BufReader::new(File::open(&path)?))?;
     let (vehicle, slots) = if own_model::is_path(project.class()) {
@@ -153,7 +162,7 @@ fn open(
         let autosave = Autosave::adopt(orphan, &document)?;
         let mut opened = opened(vehicle, document, autosave);
         opened.recovered_from = orphan.about.project.clone();
-        return done(opened);
+        return Ok(Done::Recovered(Box::new(opened)));
     }
     let mut opened = opened(vehicle, document, Autosave::new(PROJECT, autosaves));
     opened.project = Some(path);
@@ -161,22 +170,43 @@ fn open(
 }
 
 impl Panels {
-    /// Does what the user asked for, after asking about unsaved changes.
+    /// Does what the user asked for, after asking about unsaved changes that would be lost.
     pub fn request(&mut self, ctx: &egui::Context, next: Next) {
         self.error = None;
-        if self.has_unsaved_changes() {
-            self.dialog = Some(Dialog::Unsaved(next));
-        } else {
+        let unsaved = self.unsaved_before(&next);
+        if unsaved.is_empty() {
             self.perform(ctx, next);
+        } else {
+            if !unsaved.contains(&self.place) {
+                self.show_tab(unsaved[0]); // so that one sees what the question is about
+            }
+            self.dialog = Some(Dialog::Unsaved(next));
         }
     }
 
-    /// Changes include a stroke that is still being painted.
-    fn has_unsaved_changes(&mut self) -> bool {
-        self.open.as_mut().is_some_and(|open| {
-            open.canvas.settle();
-            open.canvas.document.has_unsaved_changes()
-        })
+    /// The tabs whose changes something would lose. Changes include a stroke that is still being painted.
+    fn unsaved_before(&mut self, next: &Next) -> Vec<usize> {
+        self.tabs_mut().for_each(|open| open.canvas.settle());
+        let is_lost = |number: usize| match next {
+            Next::CloseTab(closed) => number == *closed,
+            Next::PickArmaFolder | Next::Update(_) | Next::Quit => true,
+            _ => false,
+        };
+        let unsaved = |(number, open): (usize, &OpenVehicle)| {
+            (is_lost(number) && open.canvas.document.has_unsaved_changes()).then_some(number)
+        };
+        self.tabs().filter_map(unsaved).collect()
+    }
+
+    /// Saves the first tab that something would lose and comes back for the next one, until it can be done.
+    fn save_before(&mut self, ctx: &egui::Context, next: Next) {
+        match self.unsaved_before(&next).first() {
+            Some(&number) => {
+                self.show_tab(number);
+                self.save(ctx, false, Some(Next::AfterSaving(Box::new(next))));
+            }
+            None => self.perform(ctx, next),
+        }
     }
 
     fn perform(&mut self, ctx: &egui::Context, next: Next) {
@@ -184,10 +214,17 @@ impl Panels {
     }
 
     fn perform_with(&mut self, ctx: &egui::Context, next: Next, setup: Option<Box<Setup>>) {
+        if let Next::OpenProject(path) = &next
+            && let Some(number) = self.tab_of(path)
+        {
+            return self.show_tab(number);
+        }
         let what = match &next {
             Next::OpenClass(class) => class.clone(),
             Next::OpenProject(path) | Next::OpenModel(path) => path.display().to_string(),
             Next::Recover(orphan) => format!("the autosave of {}", orphan.about.name),
+            Next::CloseTab(number) => return self.close_tab(*number),
+            Next::AfterSaving(next) => return self.save_before(ctx, (**next).clone()),
             Next::PickArmaFolder => {
                 self.pick_arma_folder = true;
                 return;
@@ -243,32 +280,36 @@ impl Panels {
 
     /// Asks about autosaves that a crash left behind, or only offers to report it.
     pub fn offer_recovery(&mut self) {
+        self.offer_orphans();
+        if self.dialog.is_none() && std::mem::take(&mut self.has_crashed) {
+            self.dialog = Some(Dialog::Crashed);
+        }
+    }
+
+    /// Asks about autosaves that a crash left behind, as long as there are any.
+    fn offer_orphans(&mut self) {
         match Orphan::find(PROJECT, &self.places.autosaves()) {
             Ok((orphans, problems)) => {
                 self.error = problems.first().map(|problem| format!("{problem:#}"));
-                self.dialog = if !orphans.is_empty() {
-                    Some(Dialog::Recover(Recovery::new(orphans)))
-                } else {
-                    std::mem::take(&mut self.has_crashed).then_some(Dialog::Crashed)
-                };
+                self.dialog = (!orphans.is_empty()).then(|| Dialog::Recover(Recovery::new(orphans)));
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
 
-    /// Lets go of the open document, once it is saved or the user does not want it.
-    pub fn give_up_document(&mut self) {
-        if let Some(open) = self.open.take()
-            && let Err(error) = open.autosave.discard()
-        {
-            self.error = Some(format!("{error:#}"));
+    /// Lets go of everything that is open, once it is saved or the user does not want it.
+    pub fn close_all(&mut self) {
+        while self.open.is_some() || !self.behind.is_empty() {
+            self.close_tab(self.place);
         }
     }
 
     /// Called as the program ends. Unsaved changes that nobody was asked about keep their autosave.
     pub fn leave(&mut self) {
-        if self.may_close || !self.has_unsaved_changes() {
-            self.give_up_document();
+        let kept = if self.may_close { Vec::new() } else { self.unsaved_before(&Next::Quit) };
+        let all: Vec<_> = self.tabs().map(|(number, _)| number).collect();
+        for number in all.into_iter().rev().filter(|number| !kept.contains(number)) {
+            self.close_tab(number);
         }
     }
 
@@ -296,8 +337,8 @@ impl Panels {
         }
         if let Some(busy) = &mut self.busy {
             busy.then = Some(Next::Quit);
-        } else if self.has_unsaved_changes() {
-            self.dialog = Some(Dialog::Unsaved(Next::Quit));
+        } else if !self.unsaved_before(&Next::Quit).is_empty() {
+            self.request(ctx, Next::Quit);
         } else {
             return;
         }
@@ -311,24 +352,10 @@ impl Panels {
         let Some(result) = self.busy.as_ref().and_then(|busy| busy.job.finished()) else { return };
         let Some(Busy { what, then, .. }) = self.busy.take() else { return };
         match result {
-            Ok(Done::Opened(opened)) => {
-                self.display.switched_off_slots.clear();
-                self.display.parts = opened.vehicle.rig.start();
-                self.display.model = opened.vehicle.model.clone();
-                self.give_up_document();
-                let subject = opened.vehicle.category.subject();
-                if subject == Subject::Backpack {
-                    self.backpack.choose(&opened.vehicle.class);
-                }
-                self.subject = subject;
-                self.unfolded = self.catalogue.object(&opened.vehicle.class).ok().map(|object| object.family);
-                self.log.write(&format!("Opened {}: {}", opened.vehicle.class, describe_slots(&opened)));
-                if let Some(path) = &opened.project {
-                    self.remember_project(path);
-                }
-                let is_own = opened.vehicle.is_own();
-                let open = self.open.insert(*opened);
-                open.is_remembered |= is_own; // the list of what was painted has the game's classes only
+            Ok(Done::Opened(opened)) => self.show_opened(*opened),
+            Ok(Done::Recovered(opened)) => {
+                self.show_opened(*opened);
+                self.offer_orphans();
             }
             Ok(Done::Asks(setup)) => self.dialog = Some(Dialog::OwnModel(setup)),
             Ok(Done::Refitted(refitted)) => {
@@ -390,6 +417,22 @@ impl Panels {
         }
     }
 
+    fn show_opened(&mut self, mut opened: OpenVehicle) {
+        let subject = opened.vehicle.category.subject();
+        if subject == Subject::Backpack {
+            self.backpack.choose(&opened.vehicle.class);
+        }
+        self.subject = subject;
+        self.unfolded = self.catalogue.object(&opened.vehicle.class).ok().map(|object| object.family);
+        self.log.write(&format!("Opened {}: {}", opened.vehicle.class, describe_slots(&opened)));
+        let project = opened.project.clone();
+        opened.is_remembered |= opened.vehicle.is_own(); // the list of what was painted has the game's classes only
+        self.add_tab(opened);
+        if let Some(path) = project {
+            self.remember_project(&path);
+        }
+    }
+
     /// Gives the open vehicle a canvas for the squad's logo, with sides of this many pixels, or takes it away.
     pub fn set_logo(&mut self, ctx: &egui::Context, side: Option<u32>) {
         let Some(open) = &mut self.open else { return };
@@ -436,6 +479,10 @@ impl Panels {
     }
 
     pub fn save_to(&mut self, ctx: &egui::Context, path: PathBuf, then: Option<Next>) {
+        if self.tab_of(&path).is_some_and(|number| number != self.place) {
+            let problem = format!("{} is open in another tab. Save this one as another file", path.display());
+            return self.error = Some(problem);
+        }
         let Some(open) = &mut self.open else { return };
         open.canvas.settle();
         let (document, class) = (open.canvas.document.clone(), open.vehicle.class.clone());
@@ -625,14 +672,26 @@ impl Panels {
             }
             dialog => dialog,
         };
+        let unsaved: Vec<_> = match &dialog {
+            Dialog::Unsaved(next) => {
+                let numbers = self.unsaved_before(next);
+                self.tabs().filter(|(number, _)| numbers.contains(number)).map(|(_, open)| tabs::title(open)).collect()
+            }
+            _ => Vec::new(),
+        };
         let mut answer = None;
         let shown = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
             ui.set_max_width(640.0);
             match &mut dialog {
                 Dialog::Unsaved(_) => {
-                    let name = self.open.as_ref().map(|open| open.vehicle.name.as_str()).unwrap_or_default();
                     ui.heading("Save your painting?");
-                    ui.label(format!("The changes to {name} are not saved."));
+                    match unsaved.as_slice() {
+                        [name] => drop(ui.label(format!("The changes to {name} are not saved."))),
+                        names => {
+                            ui.label("There are changes that are not saved in:");
+                            names.iter().for_each(|name| drop(ui.strong(name)));
+                        }
+                    }
                 }
                 Dialog::Overwrite(export, existing) => {
                     ui.heading("Replace these files?");
@@ -672,10 +731,12 @@ impl Panels {
                     }
                 }
                 Dialog::DeleteLastLayer => {
-                    ui.heading("Delete the only layer?");
-                    ui.label(
-                        "Everything painted on it goes, and a new, empty layer takes its place. Undo brings it back.",
-                    );
+                    let layers = self.open.as_ref().map_or(1, |open| open.canvas.document.layers().len());
+                    let (which, them) = if layers == 1 { ("the only layer", "it") } else { ("every layer", "them") };
+                    ui.heading(format!("Delete {which}?"));
+                    ui.label(format!(
+                        "Everything painted on {them} goes, and a new, empty layer is left. Undo brings {them} back."
+                    ));
                 }
                 Dialog::MadeGif(path) => {
                     ui.heading("GIF saved");
@@ -696,6 +757,7 @@ impl Panels {
             }
             ui.add_space(8.0);
             let labels: &[&str] = match &dialog {
+                Dialog::Unsaved(_) if unsaved.len() > 1 => &["Save all", "Don't save", "Cancel"],
                 Dialog::Unsaved(_) => &["Save", "Don't save", "Cancel"],
                 Dialog::Overwrite(..) => &["Replace", "Cancel"],
                 Dialog::Exported(export) if export.codes.is_empty() => &["Open folder", "Close"],
@@ -718,7 +780,7 @@ impl Panels {
             return;
         }
         match (dialog, answer) {
-            (Dialog::Unsaved(next), Some("Save")) => self.save(ctx, false, Some(next)),
+            (Dialog::Unsaved(next), Some("Save" | "Save all")) => self.save_before(ctx, next),
             (Dialog::Unsaved(next), Some("Don't save")) => self.perform(ctx, next),
             (Dialog::Overwrite(export, _), Some("Replace")) => self.export(ctx, export),
             (Dialog::DeleteLastLayer, Some("Delete")) => self.step(Document::delete_layer),

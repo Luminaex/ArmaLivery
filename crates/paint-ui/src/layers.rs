@@ -1,9 +1,11 @@
 //! The layer panel.
 
 use eframe::egui::{self, Align2, Key, Sense, Stroke, TextStyle};
-use paint_core::{Blend, Content, Document, Effects, Layer};
+use paint_core::{Blend, Content, Document, Effects, Layer, OutlineEffect, ShadowEffect};
 
+use crate::canvas::Hand;
 use crate::editor::{Editor, Wish};
+use crate::menus::Menus;
 use crate::model::Opened;
 use crate::open::Open;
 use crate::palettes::{Colour, Palettes};
@@ -27,31 +29,34 @@ struct Dragged(usize);
 impl<V: Opened> Editor<'_, V> {
     pub fn layers(&mut self, ui: &mut egui::Ui) {
         let Some(open) = self.open.as_deref() else { return };
-        let can_merge = open.canvas.document.can_merge_down();
-        let has_selection = open.canvas.document.selection().is_some();
+        let merging = open.canvas.document.merging().map_err(|error| format!("{error:#}"));
+        let count = open.canvas.document.chosen().len();
+        let deletes_paint = deletes_paint(&open.canvas.document);
         let hint = |shortcuts: &Shortcuts, text, action| shortcuts.hint(text, action);
         ui.horizontal_wrapped(|ui| {
             let new = hint(self.shortcuts, "An empty layer above the chosen one", Action::NewLayer);
             if ui.button("New").on_hover_text(new).clicked() {
                 self.step(Document::add_layer);
             }
-            let duplicate = hint(self.shortcuts, "A copy of this layer above it", Action::DuplicateLayer);
+            let duplicate = hint(self.shortcuts, "A copy of each chosen layer above them", Action::DuplicateLayer);
             if ui.button("Duplicate").on_hover_text(duplicate).clicked() {
-                self.step(Document::duplicate_layer);
+                self.duplicate_layer();
             }
-            let merge = ui.add_enabled(can_merge, egui::Button::new("Merge down"));
-            let merge = merge.on_disabled_hover_text(
-                "Needs a layer below. Both must be shown, and the lower one must have the blend mode Normal.",
-            );
-            let text = "Make this layer and the one below it a single one. A blend mode of this layer then no longer \
-                        changes the game's texture or layers further down. Texts, pictures and effects become paint";
+            let label = if count > 1 { "Merge" } else { "Merge down" };
+            let merge = ui.add_enabled(merging.is_ok(), egui::Button::new(label));
+            let merge = merge.on_disabled_hover_text(merging.err().unwrap_or_default());
+            let text = "Make this layer and the one below it, or the chosen ones, a single one. A blend mode of an upper \
+                        one then no longer changes the game's texture or layers further down. Texts, pictures and effects \
+                        become paint";
             if merge.on_hover_text(hint(self.shortcuts, text, Action::MergeDown)).clicked() {
                 self.merge_down();
             }
-            let (label, text) = if has_selection {
-                let text = "Delete the selected paint on this layer. For the whole layer, clear the selection first or \
-                            right click the layer";
+            let (label, text) = if deletes_paint {
+                let text = "Delete the selected paint on the chosen layers. For whole layers, clear the selection first \
+                            or right click one";
                 ("Delete selected", text)
+            } else if count > 1 {
+                ("Delete", "Delete the chosen layers")
             } else {
                 ("Delete", "Delete this layer")
             };
@@ -73,19 +78,22 @@ impl<V: Opened> Editor<'_, V> {
         });
     }
 
-    /// Does nothing where the button for it is grey.
+    /// Says why not where the button for it is grey.
     pub fn merge_down(&mut self) {
-        self.step(|document| {
-            if document.can_merge_down() {
-                document.merge_down();
-            }
-        });
+        let mut result = Ok(());
+        self.step(|document| result = document.merge_down());
+        *self.error = result.err().map(|error| format!("{error:#}"));
     }
 
-    /// The selected paint, or the layer when nothing is selected.
+    pub fn duplicate_layer(&mut self) {
+        self.tool.hand = Hand::Chosen;
+        self.step(Document::duplicate_layer);
+    }
+
+    /// The selected paint, or the chosen layers when nothing is selected.
     pub fn delete(&mut self) {
-        let has_selection = |open: &Open<V>| open.canvas.document.selection().is_some();
-        if self.open.as_deref().is_some_and(has_selection) { self.delete_selected() } else { self.delete_layer() }
+        let has_paint = |open: &Open<V>| deletes_paint(&open.canvas.document);
+        if self.open.as_deref().is_some_and(has_paint) { self.delete_selected() } else { self.delete_layer() }
     }
 
     fn delete_selected(&mut self) {
@@ -95,10 +103,11 @@ impl<V: Opened> Editor<'_, V> {
         }
     }
 
-    /// Asks first when it is the only one.
+    /// Asks first when no other one would be left.
     pub fn delete_layer(&mut self) {
         let Some(open) = self.open.as_deref().filter(|open| !open.canvas.is_painting()) else { return };
-        if open.canvas.document.layers().len() == 1 {
+        let document = &open.canvas.document;
+        if document.layers().len() == document.chosen().len() {
             *self.wish = Some(Wish::DeleteLastLayer);
         } else {
             self.step(Document::delete_layer);
@@ -107,7 +116,7 @@ impl<V: Opened> Editor<'_, V> {
 
     fn active_layer_settings(&mut self, ui: &mut egui::Ui) {
         let Some(open) = self.open.as_deref() else { return };
-        let active = open.canvas.document.active();
+        let (active, chosen_layers) = (open.canvas.document.active(), open.canvas.document.chosen());
         let Layer { mut opacity, blend, .. } = *open.canvas.document.layers()[active];
         ui.horizontal_wrapped(|ui| {
             let mut chosen = blend;
@@ -118,34 +127,56 @@ impl<V: Opened> Editor<'_, V> {
             });
             if chosen != blend {
                 self.step(|document| {
-                    document.change_layer(active, |layer| layer.blend = chosen);
+                    chosen_layers.iter().for_each(|&layer| document.change_layer(layer, |layer| layer.blend = chosen));
                     document.commit();
                 });
             }
-            let hint = "Of everything on the layer";
+            let hint = "Of everything on the chosen layers";
             let slider = percent_slider(ui, "Opacity", &mut opacity, 0.0, hint);
             if slider.changed() {
-                self.change_live(ui.ctx(), |document| document.change_layer(active, |layer| layer.opacity = opacity));
+                self.change_live(ui.ctx(), |document| {
+                    chosen_layers
+                        .iter()
+                        .for_each(|&layer| document.change_layer(layer, |layer| layer.opacity = opacity));
+                });
             }
-            let hint = "Outline, shadow and a change of colours for everything on this layer";
+            let hint = "Outline, shadow and a change of colours for everything on the chosen layers";
             ui.toggle_value(self.effects_open, "Effects").on_hover_text(hint);
         });
     }
 
-    /// The window with the effects of the chosen layer.
+    /// The window with the effects of the active layer. What is changed there changes on others that are chosen, too. A
+    /// click beside it closes it.
     pub fn effects(&mut self, ctx: &egui::Context) {
+        if !*self.effects_open {
+            return;
+        }
         let Some(open) = self.open.as_deref() else { return };
-        let active = open.canvas.document.active();
-        let layer = &open.canvas.document.layers()[active];
-        let (before, title) = (layer.effects, format!("Effects of \"{}\"", layer.name));
-        let (mut effects, mut is_open) = (before, *self.effects_open);
+        let (active, chosen) = (open.canvas.document.active(), open.canvas.document.chosen());
+        let layers = open.canvas.document.layers();
+        let has_effects = chosen.iter().any(|&layer| !layers[layer].effects.is_none());
+        let (before, title) = match chosen.len() {
+            1 => (layers[active].effects, format!("Effects of \"{}\"", layers[active].name)),
+            count => (layers[active].effects, format!("Effects of {count} layers")),
+        };
+        let (mut effects, mut is_open, mut is_reset) = (before, true, false);
         let window = egui::Window::new(title).id(egui::Id::unique("effects")).open(&mut is_open);
-        window.resizable(false).default_pos([480.0, 110.0]).show(ctx, |ui| {
+        let shown = window.resizable(false).default_pos([480.0, 110.0]).show(ctx, |ui| {
             effect_settings(ui, &mut effects, self.palettes, self.recent);
+            let reset = ui.add_enabled(has_effects, egui::Button::new("Reset"));
+            is_reset = reset.on_hover_text("No effects").clicked();
         });
-        *self.effects_open = is_open;
-        if effects != before {
-            self.change_live(ctx, |document| document.change_layer(active, |layer| layer.effects = effects));
+        let is_left = shown.is_some_and(|shown| Menus::closes(ctx, shown.response.layer_id));
+        *self.effects_open = is_open && !is_left;
+        if is_reset || effects != before {
+            self.change_live(ctx, |document| {
+                for layer in chosen {
+                    document.change_layer(layer, |layer| {
+                        let changed = changed_effects(layer.effects, before, effects);
+                        layer.effects = if is_reset { Effects::default() } else { changed };
+                    });
+                }
+            });
         }
     }
 
@@ -153,37 +184,50 @@ impl<V: Opened> Editor<'_, V> {
     /// the layers may have changed.
     fn layer_menu(&mut self, response: &egui::Response, number: usize) -> bool {
         if response.secondary_clicked() {
-            self.step(|document| document.select_layer(number));
+            self.tool.hand = Hand::Chosen;
+            self.step(|document| choose_for_menu(document, number));
         }
         let Some(document) = self.open.as_deref().map(|open| &open.canvas.document) else { return false };
-        let (can_merge, is_empty) = (document.can_merge_down(), document.layers()[number].is_empty());
-        let (clear, delete) = if document.selection().is_some() {
-            let clear = (Command::DeleteSelected, "Delete selected paint", Some(Action::DeleteLayer), !is_empty);
-            (clear, (Command::Delete, "Delete layer", None, true))
-        } else {
-            let delete = (Command::Delete, "Delete layer", Some(Action::DeleteLayer), true);
-            ((Command::Clear, "Clear", None, !is_empty), delete)
+        let chosen = document.chosen();
+        let is_empty = chosen.iter().all(|&layer| document.layers()[layer].is_empty());
+        let merging = document.merging().map_err(|error| format!("{error:#}"));
+        let label = |of_one: &str, verb: &str| match chosen.len() {
+            1 => of_one.to_owned(),
+            count => format!("{verb} {count} layers"),
         };
+        let (clear, delete) = (label("Clear", "Clear"), label("Delete layer", "Delete"));
+        let (clear, delete) = if deletes_paint(document) {
+            let selected = "Delete selected paint".to_owned();
+            let clear = (Command::DeleteSelected, selected, Some(Action::DeleteLayer), !is_empty);
+            (clear, (Command::Delete, delete, None, true))
+        } else {
+            ((Command::Clear, clear, None, !is_empty), (Command::Delete, delete, Some(Action::DeleteLayer), true))
+        };
+        let (duplicate, merge) = (label("Duplicate", "Duplicate"), label("Merge down", "Merge"));
         let shortcuts = self.shortcuts;
         let mut chosen = None;
         response.context_menu(|ui| {
             for (command, label, key, is_possible) in [
-                (Command::Duplicate, "Duplicate", Some(Action::DuplicateLayer), true),
-                (Command::MergeDown, "Merge down", Some(Action::MergeDown), can_merge),
+                (Command::Duplicate, duplicate, Some(Action::DuplicateLayer), true),
+                (Command::MergeDown, merge, Some(Action::MergeDown), merging.is_ok()),
                 clear,
                 delete,
-                (Command::Rename, "Rename", None, true),
+                (Command::Rename, "Rename".to_owned(), None, true),
             ] {
                 let key = key.and_then(|action| shortcuts.of(action)).map_or(String::new(), |key| key.to_string());
-                if ui.add_enabled(is_possible, egui::Button::new(label).shortcut_text(key)).clicked() {
+                let mut button = ui.add_enabled(is_possible, egui::Button::new(label).shortcut_text(key));
+                if let (Command::MergeDown, Err(reason)) = (command, &merging) {
+                    button = button.on_disabled_hover_text(reason);
+                }
+                if button.clicked() {
                     chosen = Some(command);
                 }
             }
         });
         let Some(command) = chosen else { return false };
-        self.step(|document| document.select_layer(number)); // a key may have chosen another one meanwhile
+        self.step(|document| choose_for_menu(document, number)); // a key may have chosen another one meanwhile
         match command {
-            Command::Duplicate => self.step(Document::duplicate_layer),
+            Command::Duplicate => self.duplicate_layer(),
             Command::MergeDown => self.merge_down(),
             Command::Clear => self.step(Document::clear_layer),
             Command::DeleteSelected => self.delete_selected(),
@@ -201,16 +245,24 @@ impl<V: Opened> Editor<'_, V> {
     fn layer_row(&mut self, ui: &mut egui::Ui, number: usize) -> bool {
         let Some(open) = self.open.as_deref_mut() else { return false };
         let document = &open.canvas.document;
-        let (layer, is_active) = (document.layers()[number].clone(), document.active() == number);
+        let (layer, chosen) = (document.layers()[number].clone(), document.chosen());
+        let (is_chosen, is_active) = (chosen.contains(&number), document.active() == number);
+        // what is done with a chosen one is done with all of them
+        let together = if is_chosen { chosen } else { vec![number] };
         let mut moved = false;
         ui.horizontal(|ui| {
             let mut visible = layer.visible;
-            let hint = "Show this layer. Alt+click: show only this one, and again: those that were shown before";
+            let hint = "Show this layer. Alt+click: show only this one, and again: those that were shown before. \
+                        With a chosen one the others follow";
             if ui.checkbox(&mut visible, "").on_hover_text(hint).changed() {
                 let is_alone = ui.input(|input| input.modifiers.alt);
                 self.step(
                     |document| {
-                        if is_alone { document.show_alone(number) } else { document.set_visible(number, visible) }
+                        if is_alone {
+                            document.show_alone(&together)
+                        } else {
+                            document.set_visible(&together, visible)
+                        }
                     },
                 );
             }
@@ -220,11 +272,14 @@ impl<V: Opened> Editor<'_, V> {
             let height = ui.text_style_height(&TextStyle::Body) + 8.0;
             let size = egui::vec2(ui.available_width(), height);
             let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            let style = ui.style().interact_selectable(&response, is_active);
+            let style = ui.style().interact_selectable(&response, is_chosen);
             let painter = ui.painter_at(rect);
-            if is_active || response.hovered() {
-                painter.rect_filled(rect, style.corner_radius, style.weak_bg_fill);
+            if is_chosen || response.hovered() {
+                // the one that is painted on stands out from others that are chosen with it
+                let strength = if is_chosen && !is_active { 0.5 } else { 1.0 };
+                painter.rect_filled(rect, style.corner_radius, style.weak_bg_fill.gamma_multiply(strength));
             }
+            let takes = |dragged: &Dragged| !(dragged.0 == number || is_chosen && together.contains(&dragged.0));
             let colour = if layer.is_shown() { style.text_color() } else { ui.visuals().weak_text_color() };
             let font = TextStyle::Body.resolve(ui.style());
             let inside = rect.shrink2(egui::vec2(6.0, 0.0));
@@ -247,14 +302,14 @@ impl<V: Opened> Editor<'_, V> {
 
             response.dnd_set_drag_payload(Dragged(number));
             if let Some(dragged) = response.dnd_hover_payload::<Dragged>()
-                && dragged.0 != number
+                && takes(&dragged)
             {
                 // it takes this layer's place, which moves over to where it came from
                 let y = if dragged.0 < number { rect.top() } else { rect.bottom() };
                 painter.hline(rect.x_range(), y, Stroke::new(3.0, ui.visuals().selection.stroke.color));
             }
             if let Some(dragged) = response.dnd_release_payload::<Dragged>()
-                && dragged.0 != number
+                && takes(&dragged)
             {
                 self.step(|document| document.move_layer(dragged.0, number));
                 moved = true;
@@ -263,13 +318,22 @@ impl<V: Opened> Editor<'_, V> {
                     open.renaming = Some((number, layer.name.clone()));
                 }
             } else if response.clicked() {
-                self.step(|document| document.select_layer(number));
+                self.click_layer(number, ui.input(|input| input.modifiers.shift || input.modifiers.command));
             }
             moved |= self.layer_menu(&response, number);
             response
-                .on_hover_text("Click: work on this layer. Double click: rename it. Drag: move it. Right click: more.");
+                .on_hover_text(
+                "Click: work on this layer. Shift or Ctrl+click: choose several. Double click: rename it. Drag: move it, \
+                 or all that are chosen. Right click: more.",
+            );
         });
         moved
+    }
+
+    /// `too`: together with those that are chosen.
+    fn click_layer(&mut self, number: usize, too: bool) {
+        self.tool.hand = Hand::Chosen;
+        self.step(|document| if too { document.choose_too(number) } else { document.select_layer(number) });
     }
 
     /// The field for a layer's new name; returns whether this layer is being renamed.
@@ -291,6 +355,52 @@ impl<V: Opened> Editor<'_, V> {
         }
         self.step(|_| {}); // which takes the name
         true
+    }
+}
+
+/// Whether deleting is about the selected paint. Several texts and pictures have none, so that it is about them.
+fn deletes_paint(document: &Document) -> bool {
+    let chosen = document.chosen();
+    let has_paint = chosen.iter().any(|&layer| document.layers()[layer].object().is_none());
+    document.selection().is_some() && (chosen.len() == 1 || has_paint)
+}
+
+/// The menu is for all that are chosen when it is opened on one of them.
+fn choose_for_menu(document: &mut Document, layer: usize) {
+    if document.chosen().contains(&layer) { document.lead(layer) } else { document.select_layer(layer) }
+}
+
+/// Another layer's effects after those of the active one were changed.
+fn changed_effects(mut effects: Effects, before: Effects, after: Effects) -> Effects {
+    match (&mut effects.outline, before.outline, after.outline) {
+        (Some(outline), Some(before), Some(after)) => {
+            let OutlineEffect { colour, width } = outline;
+            follow(colour, before.colour, after.colour);
+            follow(width, before.width, after.width);
+        }
+        (outline, before, after) => follow(outline, before, after),
+    }
+    match (&mut effects.shadow, before.shadow, after.shadow) {
+        (Some(shadow), Some(before), Some(after)) => {
+            let ShadowEffect { colour, opacity, direction, distance, softness } = shadow;
+            follow(colour, before.colour, after.colour);
+            follow(opacity, before.opacity, after.opacity);
+            follow(direction, before.direction, after.direction);
+            follow(distance, before.distance, after.distance);
+            follow(softness, before.softness, after.softness);
+        }
+        (shadow, before, after) => follow(shadow, before, after),
+    }
+    follow(&mut effects.hue, before.hue, after.hue);
+    follow(&mut effects.saturation, before.saturation, after.saturation);
+    follow(&mut effects.brightness, before.brightness, after.brightness);
+    effects
+}
+
+/// Gives a setting the new value if that is not the old one.
+fn follow<T: PartialEq>(setting: &mut T, before: T, after: T) {
+    if before != after {
+        *setting = after;
     }
 }
 
@@ -349,7 +459,4 @@ fn effect_settings(ui: &mut egui::Ui, effects: &mut Effects, palettes: &mut Pale
             ui.end_row();
         }
     });
-    if ui.add_enabled(!effects.is_none(), egui::Button::new("Reset")).on_hover_text("No effects").clicked() {
-        *effects = Effects::default();
-    }
 }

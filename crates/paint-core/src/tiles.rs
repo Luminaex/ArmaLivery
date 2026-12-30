@@ -15,6 +15,7 @@ pub type Tile = Arc<Vec<Pixel>>;
 /// One layer's pixels on one slot. A tile that is missing is fully transparent.
 #[derive(Clone)]
 pub struct Tiles {
+    width: u32,
     tiles: Vec<Option<Tile>>,
 }
 
@@ -34,7 +35,12 @@ pub struct Area {
 
 impl Tiles {
     pub fn new(size: [u32; 2]) -> Self {
-        Self { tiles: vec![None; tile_count(size)] }
+        Self { width: size[0], tiles: vec![None; tile_count(size)] }
+    }
+
+    /// Of the texture, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
     }
 
     pub fn count(&self) -> usize {

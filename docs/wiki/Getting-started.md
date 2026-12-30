@@ -79,11 +79,21 @@ the textures into your addon.
 
 **Show**, over the 3D view, has lighting, wireframe, the grid, glass, and parts that the game hides at first.
 
+## Several things at once
+
+Whatever you open gets a tab of its own, in the strip under the top bar. **+** or **Ctrl+T** makes a new one, **Ctrl+PageDown** and
+**Ctrl+PageUp** go through them, and **x**, a middle click or **Ctrl+W** closes one. Each keeps its layers, undo, view and unsaved
+changes; a star before the name means that something is not saved. Another variant or colour of what you are painting stays in the
+same tab. A project that is open already is shown, not opened twice.
+
+Closing a tab asks about unsaved work, and closing ArmaLivery asks once about all tabs. **Send to game** and the export are about
+the tab in front. Every tab takes memory, on the graphics card too, so close those you are done with.
+
 ## Save your work
 
 **Ctrl+S** saves a project (`.armalivery`), **Ctrl+O** opens one. A project holds your layers only; the texture under them
 comes from the game each time, or from your own files. The start screen lists the projects you used last, as far as their files are still there. You can
-also drop a project onto the window to open it; if there is unsaved work, it asks first.
+also drop a project onto the window to open it.
 
 Unsaved work is also copied in the background, and offered again after a crash.
 

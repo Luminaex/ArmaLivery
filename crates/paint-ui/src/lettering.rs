@@ -73,13 +73,15 @@ impl Fonts {
         }
     }
 
+    pub fn ensure_installed(&mut self, font: &String) -> Result<()> {
+        let is_there = self.loaded().families.contains(font);
+        ensure!(is_there, "the font \"{font}\" is not installed on this PC: choose another");
+        Ok(())
+    }
+
     fn text(&mut self, text: &Text, unit: f32) -> Result<Option<Image>> {
-        let Loaded { system, glyphs, families } = self.loaded();
-        ensure!(
-            families.contains(&text.font),
-            "the font \"{}\" is not installed on this PC: choose another",
-            text.font
-        );
+        self.ensure_installed(&text.font)?;
+        let Loaded { system, glyphs, .. } = self.loaded();
         let attributes = Attrs::new()
             .family(Family::Name(&text.font))
             .weight(if text.bold { BOLD } else { Weight::NORMAL })

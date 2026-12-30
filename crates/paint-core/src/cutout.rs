@@ -7,13 +7,13 @@ use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
 use crate::blend::{Blend, over};
-use crate::document::{Document, Layer};
+use crate::document::{Document, Layer, Slot};
 use crate::effects::Effects;
 use crate::mips::halve;
 use crate::selection::Selection;
 use crate::surface::Surface;
 use crate::texels::{Ball, by_tile, visit};
-use crate::tiles::{Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, tiles_across};
+use crate::tiles::{Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, on_slots, tiles_across};
 
 /// Places between two texels are rounded to one of this many, so that a texel that comes to lie on another one, but for
 /// the rounding of the numbers, keeps its colour.
@@ -24,6 +24,8 @@ pub struct Cutout {
     /// One per slot.
     slots: Vec<Tiles>,
     sizes: Vec<[u32; 2]>,
+    /// Of each slot the key of its origin and its layout, to find it in another document.
+    names: Vec<(String, String)>,
     /// Of the layer.
     opacity: f32,
     blend: Blend,
@@ -32,11 +34,27 @@ pub struct Cutout {
     smaller: Vec<Vec<OnceLock<Vec<Vec<Pixel>>>>>,
 }
 
+/// How much of a cut-out a document can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Everything,
+    Part,
+    Nothing,
+}
+
 /// A texel that has cut-out paint, on the surface.
 #[derive(Debug, Clone, Copy)]
 pub struct Texel {
     pub place: Vec3,
     pub triangle: usize,
+}
+
+/// How much paint some cut-outs have in each square of their texels, to tell how much of it finds a place somewhere.
+pub struct Squares {
+    side: u32,
+    source: Option<usize>,
+    /// Per slot how many squares there are across, and the paint in each.
+    slots: Vec<(u32, Vec<f32>)>,
 }
 
 /// Where the texels of a new place get their paint from, by slot and tile.
@@ -51,11 +69,61 @@ pub struct Spot {
     level: usize,
 }
 
+impl Squares {
+    /// The squares are large enough that some spot is in each, if its paint has a place. `exact`: every texel was looked up.
+    pub fn side(spots: &Spots, exact: bool) -> u32 {
+        let level = spots.iter().flat_map(|(_, spots)| spots).map(|spot| spot.level).max();
+        let least = if exact { 8 } else { 16 };
+        (least << level.unwrap_or(0)).min(TILE)
+    }
+
+    /// `cutouts`: at least one, all of the same document. `source`: the only slot that counts, if not all do.
+    pub fn new(cutouts: &[(usize, Arc<Cutout>)], side: u32, source: Option<usize>) -> Self {
+        let counts = |slot: usize| source.is_none_or(|source| source == slot);
+        let slots = cutouts[0].1.sizes.iter().enumerate().map(|(slot, &[width, height])| {
+            let across = width.div_ceil(side);
+            let mut paint = vec![0.0; (across * height.div_ceil(side)) as usize];
+            let tiles = cutouts.iter().filter(|_| counts(slot)).flat_map(|(_, cutout)| cutout.slots[slot].existing());
+            for (number, tile) in tiles {
+                let area = area_of([width, height], number);
+                for (i, pixel) in tile.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
+                    let (x, y) = (area.x + i as u32 % TILE, area.y + i as u32 / TILE);
+                    paint[(y / side * across + x / side) as usize] += f32::from(pixel[3]);
+                }
+            }
+            (across, paint)
+        });
+        Self { side, source, slots: slots.collect() }
+    }
+
+    pub fn is_for(&self, side: u32, source: Option<usize>) -> bool {
+        (self.side, self.source) == (side, source)
+    }
+
+    /// The share of the paint that comes to some spot, from 0 to 1.
+    pub fn held(&self, spots: &Spots) -> f32 {
+        let mut is_held: Vec<_> = self.slots.iter().map(|(_, paint)| vec![false; paint.len()]).collect();
+        for spot in spots.iter().flat_map(|(_, spots)| spots) {
+            let (slot, at) = spot.from;
+            let (across, paint) = &self.slots[slot];
+            let [x, y] = [at.x, at.y].map(|at| at.max(0.0) as u32 / self.side);
+            if let Some(is_held) =
+                is_held[slot].get_mut((y * across + x.min(across - 1)) as usize).filter(|_| !paint.is_empty())
+            {
+                *is_held = true;
+            }
+        }
+        let all: f32 = self.slots.iter().flat_map(|(_, paint)| paint).sum();
+        let held = self.slots.iter().zip(&is_held).flat_map(|((_, paint), is_held)| paint.iter().zip(is_held));
+        held.filter(|(_, is_held)| **is_held).map(|(paint, _)| paint).sum::<f32>() / all
+    }
+}
+
 impl Cutout {
-    /// Of the active layer, where the open model has it; `None` when there is no paint within the selection. The document
+    /// Of a layer, where the open model has it; `None` when there is no paint within the selection. The document
     /// stays as it is.
-    pub fn take(document: &Document) -> Option<Self> {
-        let layer = &document.layers()[document.active()];
+    pub fn take(document: &Document, layer: usize) -> Option<Self> {
+        let layer = &document.layers()[layer];
         let selection = document.selection();
         let taken: Vec<_> = layer.tiles().filter(|&(slot, ..)| document.slots()[slot].number.is_some()).collect();
         let taken = taken.into_par_iter().filter_map(|(slot, number, tile)| {
@@ -69,13 +137,14 @@ impl Cutout {
             return None;
         }
         let sizes: Vec<_> = document.slots().iter().map(|slot| slot.size()).collect();
+        let names = document.slots().iter().map(|slot| (slot.origin.key.clone(), slot.layout.clone())).collect();
         let mut slots: Vec<_> = sizes.iter().map(|&size| Tiles::new(size)).collect();
         for (slot, number, tile) in taken {
             slots[slot].replace(number, Some(tile));
         }
         let count = |slot: &Tiles| (0..slot.count()).map(|_| OnceLock::new()).collect();
         let smaller = slots.iter().map(count).collect();
-        Some(Self { slots, sizes, opacity: layer.opacity, blend: layer.blend, effects: layer.effects, smaller })
+        Some(Self { slots, sizes, names, opacity: layer.opacity, blend: layer.blend, effects: layer.effects, smaller })
     }
 
     pub fn is_on(&self, slot: usize) -> bool {
@@ -138,15 +207,42 @@ impl Cutout {
         (found.into_iter().flat_map(|(_, (texels, _))| texels).collect(), is_shared)
     }
 
-    /// As a layer of its own.
-    pub(crate) fn layer(&self, name: String) -> Layer {
+    /// For each slot of a document the one here whose paint fits on it: that with the same texture, otherwise one that is
+    /// laid out alike.
+    fn places(&self, slots: &[Slot]) -> Vec<Option<usize>> {
+        let is_alike = |own: usize, slot: &Slot| self.names[own].1 == slot.layout && self.sizes[own] == slot.size();
+        let is_same = |own: usize, slot: &Slot| self.names[own].0 == slot.origin.key && is_alike(own, slot);
+        let is_free = |own: usize| !slots.iter().any(|slot| is_same(own, slot));
+        let all = 0..self.slots.len();
+        let place = |slot: &Slot| {
+            let same = all.clone().find(|&own| is_same(own, slot));
+            same.or_else(|| all.clone().find(|&own| is_alike(own, slot) && is_free(own)))
+        };
+        slots.iter().map(place).collect()
+    }
+
+    /// How much of the paint a document has textures for.
+    pub fn fit(&self, document: &Document) -> Fit {
+        let places = self.places(document.slots());
+        let (there, left): (Vec<_>, Vec<_>) =
+            (0..self.slots.len()).filter(|&own| self.is_on(own)).partition(|own| places.contains(&Some(*own)));
+        match (there.is_empty(), left.is_empty()) {
+            (true, _) => Fit::Nothing,
+            (_, true) => Fit::Everything,
+            _ => Fit::Part,
+        }
+    }
+
+    /// As a layer of its own over a document's slots.
+    pub(crate) fn layer(&self, name: String, slots: &[Slot]) -> Layer {
+        let new: Vec<_> = slots.iter().map(Slot::size).zip(self.places(slots)).collect();
         Layer {
             name,
             visible: true,
             opacity: self.opacity,
             blend: self.blend,
             effects: self.effects,
-            slots: self.slots.clone(),
+            slots: on_slots(&self.slots, &new),
             object: None,
             under: None,
             visible_before: None,
@@ -262,13 +358,20 @@ pub fn spots(
     )
 }
 
-/// Cut-out paint on its way to another place on its layer. What is shown is in the document at once; it becomes a step to
-/// undo with [`Moving::finish`].
+/// Cut-out paint on its way to another place, on the layers it was taken from. What is shown is in the document at once; it
+/// becomes a step to undo with [`Moving::finish`].
 pub struct Moving {
+    parts: Vec<Part>,
+    /// Texts and pictures that somebody else moves along with the paint, as they were.
+    along: Vec<(usize, Arc<Layer>)>,
+    selection: Option<Arc<Selection>>,
+}
+
+/// The paint of one layer.
+struct Part {
     layer: usize,
     /// As it was.
     original: Arc<Layer>,
-    selection: Option<Arc<Selection>>,
     cutout: Arc<Cutout>,
     /// What stays behind in the tiles from which something was taken.
     rests: BTreeMap<(usize, usize), Option<Tile>>,
@@ -277,12 +380,61 @@ pub struct Moving {
 }
 
 impl Moving {
-    /// `cutout`: what [`Cutout::take`] gives for the document as it is now.
-    pub fn new(document: &Document, cutout: Arc<Cutout>) -> Self {
-        let (layer, selection) = (document.active(), document.selection().cloned());
+    /// `cutouts`: what [`Cutout::take`] gives for these layers of the document as it is now; at least one. `along`: the
+    /// layers of texts and pictures that are put back together with the paint.
+    pub fn new(document: &Document, cutouts: Vec<(usize, Arc<Cutout>)>, along: &[usize]) -> Self {
+        let selection = document.selection().cloned();
+        let part = |(layer, cutout)| Part::new(document, layer, cutout, selection.as_deref());
+        let parts = cutouts.into_iter().map(part).collect();
+        let along = along.iter().map(|&layer| (layer, document.layers()[layer].clone())).collect();
+        Self { parts, along, selection }
+    }
+
+    /// Takes the paint away from where it was on the slots that `is_lifted` names, and puts it down in the new place.
+    pub fn place(&mut self, document: &mut Document, spots: &Spots, is_lifted: impl Fn(usize) -> bool + Sync) {
+        self.parts.iter_mut().for_each(|part| part.place(document, spots, &is_lifted));
+    }
+
+    /// Everything is as it was, and the paint can be placed again.
+    pub fn restore(&mut self, document: &mut Document) {
+        self.parts.iter_mut().for_each(|part| part.restore(document));
+        for (layer, original) in &self.along {
+            document.put_back(*layer, original.clone());
+        }
+        document.commit(); // comes to nothing
+    }
+
+    /// Makes it one step to undo. The selection goes with the paint. The arguments are those of the last [`Self::place`].
+    pub fn finish(self, document: &mut Document, spots: &Spots, is_lifted: impl Fn(usize) -> bool + Sync) {
+        self.parts.iter().for_each(|part| part.drop_empty_tiles(document));
+        if let Some(old) = &self.selection {
+            let sizes = &self.parts[0].cutout.sizes;
+            let moved = spots.par_iter().map(|(tile, spots)| {
+                let mut mask = vec![0; TILE_PIXELS];
+                for spot in spots {
+                    let (slot, at) = spot.from;
+                    let size = sizes[slot];
+                    let amount = |((x, y), share): ((i32, i32), f32)| {
+                        let texel = [x.rem_euclid(size[0] as i32) as u32, y.rem_euclid(size[1] as i32) as u32];
+                        f32::from(old.amount(slot, texel)) * share
+                    };
+                    mask[spot.index] = (around(at).map(amount).iter().sum::<f32>() + 0.5) as u8;
+                }
+                (*tile, mask)
+            });
+            let moved = Selection::from_tiles(sizes, moved.collect::<Vec<_>>());
+            let rest = old.without(is_lifted);
+            document.change_selection(Selection::combined(Some(&rest), moved, crate::Combine::Add));
+        }
+        document.commit();
+    }
+}
+
+impl Part {
+    fn new(document: &Document, layer: usize, cutout: Arc<Cutout>, selection: Option<&Selection>) -> Self {
         let original = document.layers()[layer].clone();
         let rest = |(slot, number, tile): (usize, usize, &Tile)| {
-            let mask = selection.as_ref().map(|selection| selection.tile((slot, number)));
+            let mask = selection.map(|selection| selection.tile((slot, number)));
             let content = match mask {
                 None => None,
                 Some(None) => Some(tile.clone()),
@@ -296,11 +448,10 @@ impl Moving {
         let taken: Vec<_> =
             original.tiles().filter(|(slot, tile, _)| cutout.slots[*slot].get(*tile).is_some()).collect();
         let rests = taken.into_par_iter().map(rest).collect::<Vec<_>>().into_iter().collect();
-        Self { layer, original, selection, cutout, rests, changed: BTreeSet::new() }
+        Self { layer, original, cutout, rests, changed: BTreeSet::new() }
     }
 
-    /// Takes the paint away from where it was on the slots that `is_lifted` names, and puts it down in the new place.
-    pub fn place(&mut self, document: &mut Document, spots: &Spots, is_lifted: impl Fn(usize) -> bool + Sync) {
+    fn place(&mut self, document: &mut Document, spots: &Spots, is_lifted: impl Fn(usize) -> bool + Sync) {
         let mut wanted: BTreeMap<(usize, usize), &[Spot]> =
             self.rests.keys().filter(|(slot, _)| is_lifted(*slot)).map(|&tile| (tile, [].as_slice())).collect();
         wanted.extend(spots.iter().map(|(tile, spots)| (*tile, spots.as_slice())));
@@ -337,41 +488,19 @@ impl Moving {
         }
     }
 
-    /// Everything is as it was, and the paint can be placed again.
-    pub fn restore(&mut self, document: &mut Document) {
+    fn restore(&mut self, document: &mut Document) {
         self.put_back(document, |_| true);
         document.show_under(self.layer, self.original.under.clone());
         self.changed.clear();
-        document.commit(); // comes to nothing
     }
 
-    /// Makes it one step to undo. The selection goes with the paint. The arguments are those of the last [`Self::place`].
-    pub fn finish(self, document: &mut Document, spots: &Spots, is_lifted: impl Fn(usize) -> bool + Sync) {
+    fn drop_empty_tiles(&self, document: &mut Document) {
         for &(slot, tile) in &self.changed {
             let content = document.layers()[self.layer].slots[slot].get(tile);
             if content.is_some_and(|pixels| !has_paint(pixels)) {
                 document.replace_tile(self.layer, slot, tile, None);
             }
         }
-        if let Some(old) = &self.selection {
-            let moved = spots.par_iter().map(|(tile, spots)| {
-                let mut mask = vec![0; TILE_PIXELS];
-                for spot in spots {
-                    let (slot, at) = spot.from;
-                    let size = self.cutout.sizes[slot];
-                    let amount = |((x, y), share): ((i32, i32), f32)| {
-                        let texel = [x.rem_euclid(size[0] as i32) as u32, y.rem_euclid(size[1] as i32) as u32];
-                        f32::from(old.amount(slot, texel)) * share
-                    };
-                    mask[spot.index] = (around(at).map(amount).iter().sum::<f32>() + 0.5) as u8;
-                }
-                (*tile, mask)
-            });
-            let moved = Selection::from_tiles(&self.cutout.sizes, moved.collect::<Vec<_>>());
-            let rest = old.without(is_lifted);
-            document.change_selection(Selection::combined(Some(&rest), moved, crate::Combine::Add));
-        }
-        document.commit();
     }
 }
 
@@ -392,7 +521,6 @@ mod tests {
 
     use super::*;
     use crate::Outline;
-    use crate::document::Slot;
     use crate::surface::Triangle;
 
     const GREY: Pixel = [100, 100, 100, 255];
@@ -416,6 +544,36 @@ mod tests {
         document
     }
 
+    #[test]
+    fn it_is_known_how_much_paint_has_a_place() {
+        let document = document();
+        let cutouts = [(0, Arc::new(Cutout::take(&document, 0).unwrap()))];
+        let textures = Surface::flat(&SIZES);
+        // everything above a row stays where it is, and the rest has no place
+        let held = |row: f32| {
+            let source = |place: Vec3, _: Vec3, _: &mut usize| (place.y < row).then_some((LEFT, place.truncate()));
+            let spots = spots(&textures, &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], 1, source);
+            Squares::new(&cutouts, Squares::side(&spots, true), None).held(&spots)
+        };
+        assert_eq!((held(512.0), held(0.0)), (1.0, 0.0));
+        // of 1536 texels 256 are in the line at the bottom
+        let above = held(240.0);
+        assert!((0.75..0.9).contains(&above), "{above}");
+    }
+
+    #[test]
+    fn paint_on_another_texture_is_not_lost_when_one_is_moved() {
+        let mut document = document();
+        document.replace_tile(0, 1, 0, Some(vec![[9, 9, 9, 255]; TILE_PIXELS].into()));
+        document.commit();
+        let cutouts = [(0, Arc::new(Cutout::take(&document, 0).unwrap()))];
+        let source = |place: Vec3, _: Vec3, _: &mut usize| Some((LEFT, place.truncate()));
+        let spots = spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], 1, source);
+        let held = |source| Squares::new(&cutouts, Squares::side(&spots, true), source).held(&spots);
+        assert_eq!(held(Some(LEFT)), 1.0);
+        assert!(held(None) < 0.1);
+    }
+
     fn select(document: &mut Document, [left, top, right, bottom]: [f32; 4]) {
         let points = [[left, top], [right, top], [right, bottom], [left, bottom]].map(Vec2::from);
         let (textures, outline) = (Surface::flat(&SIZES), Outline::new(&points).unwrap());
@@ -425,7 +583,7 @@ mod tests {
 
     /// Moves what is selected on the first texture: `way` takes a texel to its new place, on the texture of `to`.
     fn transform(document: &mut Document, to: usize, way: Affine2) {
-        let cutout = Arc::new(Cutout::take(document).unwrap());
+        let cutout = Arc::new(Cutout::take(document, 0).unwrap());
         let [min, max] = cutout.bounds(LEFT).unwrap();
         let (back, middle) = (way.inverse(), way.transform_point2((min + max) / 2.0));
         let scale = way.matrix2.determinant().abs().sqrt();
@@ -436,7 +594,7 @@ mod tests {
         let (centre, radius) = (middle.extend(0.0), (min.distance(max) / 2.0 + 2.0) * scale);
         let textures = Surface::flat(&SIZES);
         let spots = spots(&textures, &[2 * to, 2 * to + 1], centre, radius, &[1.0 / scale; 2], 1, source);
-        let mut moving = Moving::new(document, cutout);
+        let mut moving = Moving::new(document, vec![(0, cutout)], &[]);
         moving.place(document, &spots, |slot| slot == LEFT);
         moving.finish(document, &spots, |slot| slot == LEFT);
     }
@@ -551,7 +709,7 @@ mod tests {
         let (surface, mut document) = (panels(), document());
         let before = document.flatten(LEFT);
         select(&mut document, F);
-        let cutout = Arc::new(Cutout::take(&document).unwrap());
+        let cutout = Arc::new(Cutout::take(&document, 0).unwrap());
         let (texels, is_shared) = cutout.on_surface(&surface, &[0, 1, 2, 3], |_, _| 0.0);
         assert!(!is_shared && texels.iter().all(|texel| texel.place.x < 0.0));
         // one metre to the right on the surface
@@ -561,7 +719,7 @@ mod tests {
             (from.x < 0.0).then(|| (LEFT, Vec2::new(from.x + 1.0, 0.5 - from.y) * 256.0 + 128.0))
         };
         let spots = spots(&surface, &[0, 1, 2, 3], Vec3::new(0.5, 0.0, 0.0), 0.6, &[256.0; 2], 1, source);
-        let mut moving = Moving::new(&document, cutout);
+        let mut moving = Moving::new(&document, vec![(0, cutout)], &[]);
         moving.place(&mut document, &spots, |_| true);
         moving.finish(&mut document, &spots, |_| true);
 
@@ -586,8 +744,8 @@ mod tests {
         let mut document = document();
         select(&mut document, F);
         let (before, version) = (document.flatten(LEFT), document.version());
-        let cutout = Arc::new(Cutout::take(&document).unwrap());
-        let mut moving = Moving::new(&document, cutout);
+        let cutout = Arc::new(Cutout::take(&document, 0).unwrap());
+        let mut moving = Moving::new(&document, vec![(0, cutout)], &[]);
         let source = |place: Vec3, _: Vec3, _: &mut usize| Some((LEFT, place.truncate()));
         let spots = spots(&Surface::flat(&SIZES), &[2, 3], Vec3::new(170.0, 200.0, 0.0), 80.0, &[1.0; 2], 1, source);
         moving.place(&mut document, &spots, |_| true);
@@ -598,14 +756,89 @@ mod tests {
     }
 
     #[test]
+    fn paint_of_several_layers_moves_in_one_step() {
+        let mut document = document();
+        document.duplicate_layer();
+        document.change_layer(1, |layer| layer.opacity = 0.5);
+        document.commit();
+        document.choose_too(0);
+        select(&mut document, F);
+        let before = document.flatten(LEFT);
+        let cutouts = |document: &Document| {
+            document
+                .chosen()
+                .into_iter()
+                .map(|layer| (layer, Arc::new(Cutout::take(document, layer).unwrap())))
+                .collect()
+        };
+        let source = |place: Vec3, _: Vec3, _: &mut usize| {
+            let from = place.truncate() - Vec2::new(200.0, 100.0);
+            (from.cmpge(Vec2::ZERO).all()).then_some((LEFT, from))
+        };
+        let spots = spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(370.0, 300.0, 0.0), 80.0, &[1.0; 2], 1, source);
+        let mut moving = Moving::new(&document, cutouts(&document), &[]);
+        moving.place(&mut document, &spots, |slot| slot == LEFT);
+        moving.restore(&mut document);
+        assert!(document.is_settled() && document.flatten(LEFT) == before);
+        moving.place(&mut document, &spots, |slot| slot == LEFT);
+        moving.finish(&mut document, &spots, |slot| slot == LEFT);
+        for layer in document.layers() {
+            assert!(layer.is_painted_at(LEFT, [355, 275]) && !layer.is_painted_at(LEFT, [155, 175]));
+            assert!(layer.is_painted_at(LEFT, [155, 250]), "it was not selected");
+        }
+        assert_eq!(document.selection().unwrap().amount(LEFT, [360, 280]), 255);
+        document.undo();
+        assert!(document.flatten(LEFT) == before);
+
+        // copied, they come to lie on layers of their own
+        let copies: Vec<_> = (0..2).map(|layer| Cutout::take(&document, layer).unwrap()).collect();
+        document.select_layer(1);
+        document.paste(&copies);
+        assert_eq!((document.chosen(), document.active(), document.layers().len()), (vec![2, 3], 3, 4));
+        assert_eq!([2, 3].map(|layer| document.layers()[layer].opacity), [1.0, 0.5]);
+        document.undo();
+        assert_eq!((document.layers().len(), document.chosen()), (2, vec![1]));
+    }
+
+    #[test]
+    fn a_cut_out_goes_to_another_document_where_the_textures_fit() {
+        let slot = |key: &str, layout: &str, side: u32| {
+            let mut slot = Slot::new(key.into(), [side; 2], vec![GREY; (side * side) as usize]).unwrap();
+            slot.layout = layout.into();
+            slot
+        };
+        let red = [200, 0, 0, 255];
+        let mut from = Document::new(vec![slot("green cab", "cab", 256), slot("green box", "box", 512)]);
+        for number in 0..2 {
+            from.replace_tile(0, number, 0, Some(Arc::new(vec![red; TILE_PIXELS])));
+        }
+        from.commit();
+        let cutout = Cutout::take(&from, 0).unwrap();
+        assert_eq!(cutout.fit(&from), Fit::Everything);
+        let pasted = |slots: Vec<Slot>| {
+            let mut to = Document::new(slots);
+            let fit = cutout.fit(&to);
+            to.paste([&cutout]);
+            (fit, (0..to.slots().len()).map(|slot| to.is_painted(slot)).collect::<Vec<_>>())
+        };
+        let sand = || vec![slot("sand box", "box", 512), slot("sand cab", "cab", 256)];
+        assert_eq!(pasted(sand()), (Fit::Everything, vec![true, true]), "another colour, in another order");
+        let other_size = vec![slot("sand box", "box", 256), slot("sand cab", "cab", 256)];
+        assert_eq!(pasted(other_size), (Fit::Part, vec![false, true]));
+        let both = vec![slot("sand cab", "cab", 256), slot("green cab", "cab", 256)];
+        assert_eq!(pasted(both), (Fit::Part, vec![false, true]), "its own texture comes first");
+        assert_eq!(pasted(vec![slot("door", "door", 256)]), (Fit::Nothing, vec![false]));
+    }
+
+    #[test]
     fn a_cut_out_is_pasted_on_a_layer_of_its_own() {
         let mut document = document();
         document.change_layer(0, |layer| layer.opacity = 0.5);
         document.commit();
         select(&mut document, F);
         let before = document.flatten(LEFT);
-        let cutout = Cutout::take(&document).unwrap();
-        document.paste(&cutout);
+        let cutout = Cutout::take(&document, 0).unwrap();
+        document.paste([&cutout]);
         assert_eq!((document.active(), document.layers()[1].name.as_str()), (1, "Layer 2"));
         assert!(document.selection().is_none() && document.layers()[1].opacity == 0.5);
         document.change_layer(0, |layer| layer.visible = false);
@@ -616,10 +849,10 @@ mod tests {
         assert!(document.flatten(LEFT) == before && document.layers().len() == 1 && document.selection().is_some());
 
         select(&mut document, [300.0, 300.0, 400.0, 400.0]);
-        assert!(Cutout::take(&document).is_none(), "there is no paint");
+        assert!(Cutout::take(&document, 0).is_none(), "there is no paint");
         document.select(None);
         assert_eq!(
-            Cutout::take(&document).unwrap().bounds(LEFT),
+            Cutout::take(&document, 0).unwrap().bounds(LEFT),
             Some([Vec2::new(0.0, 170.0), Vec2::new(256.0, 251.0)])
         );
         assert!(document.selection().is_none());
@@ -629,9 +862,9 @@ mod tests {
     fn half_selected_paint_is_taken_by_half() {
         let mut document = document();
         select(&mut document, [150.5, 160.0, 160.0, 240.0]);
-        let cutout = Arc::new(Cutout::take(&document).unwrap());
+        let cutout = Arc::new(Cutout::take(&document, 0).unwrap());
         assert_eq!([150, 151].map(|x| cutout.pixel(LEFT, 0, x, 175)[3]), [127, 255]);
-        let mut moving = Moving::new(&document, cutout);
+        let mut moving = Moving::new(&document, vec![(0, cutout)], &[]);
         moving.place(&mut document, &Vec::new(), |_| true);
         assert_eq!([149, 150, 151, 160].map(|x| document.colour_at(LEFT, [x, 175])[0]), [100, 150, 100, 200]);
         moving.restore(&mut document);
@@ -650,7 +883,7 @@ mod tests {
         let surface = Surface::new(&SIZES, triangles);
         let mut document = document();
         select(&mut document, F);
-        let cutout = Cutout::take(&document).unwrap();
+        let cutout = Cutout::take(&document, 0).unwrap();
         for (eye, z) in [(Vec3::Z * 5.0, 0.0), (Vec3::Z * -8.0, -3.0)] {
             let (texels, is_shared) = cutout.on_surface(&surface, &[0, 1, 2, 3], |place, _| place.distance(eye));
             assert!(is_shared && texels.iter().all(|texel| texel.place.z == z));

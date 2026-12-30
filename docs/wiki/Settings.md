@@ -6,7 +6,10 @@
 
 Every key is listed. Click one, then press the key or combination you want instead. A key that does something else already is
 refused; give that another key first. **Reset all** brings back the keys it came with. Tooltips always show the current key,
-and keys do nothing while you type in a field.
+and keys do nothing while you type in a field. While you drag something, the keys for tabs and files and **Enter** do nothing either.
+
+The keys for tabs are **Ctrl+T** (new), **Ctrl+W** (close), **Ctrl+PageDown** and **Ctrl+PageUp** (next and previous). If you had
+given one of those to something else in an older version, it stays there and the tab has no key until you choose one.
 
 **Tab** cannot be used, and **Ctrl+V** can only paste, because Windows only passes it on when there is something on the clipboard.
 

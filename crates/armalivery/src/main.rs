@@ -21,6 +21,7 @@ mod remembered;
 mod report;
 mod settings;
 mod steam;
+mod tabs;
 mod tasks;
 mod textures;
 mod turntable;

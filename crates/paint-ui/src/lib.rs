@@ -17,6 +17,7 @@ pub mod kept;
 pub mod layers;
 pub mod lettering;
 pub mod local_files;
+pub mod menus;
 pub mod mesh;
 pub mod model;
 pub mod open;
