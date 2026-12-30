@@ -61,7 +61,8 @@ pub enum Done {
         version: u64,
     },
     Exported(Export),
-    Sent,
+    /// How many, and the titles of those that the game does not have.
+    Sent(usize, Vec<String>),
     MadeGif(PathBuf),
     Updated,
 }
@@ -396,10 +397,15 @@ impl Panels {
                 }
             }
             Ok(Done::Exported(export)) => self.dialog = Some(Dialog::Exported(export)),
-            Ok(Done::Sent) => {
+            Ok(Done::Sent(count, left_out)) => {
+                let what = if count == 1 { "Sent".to_owned() } else { format!("Sent {count} tabs") };
+                let left_out = match left_out.as_slice() {
+                    [] => String::new(),
+                    names => format!(" Not sent, as only what is in the game can be: {}.", names.join(", ")),
+                };
                 self.notice = Some(format!(
-                    "Sent. In Arma 3's editor open {} (map: Virtual Reality) and play it. If it is playing already, just \
-                     switch to it.",
+                    "{what}. In Arma 3's editor open {} (map: Virtual Reality) and play it. If it is playing already, just \
+                     switch to it.{left_out}",
                     live::NAME
                 ));
             }
@@ -576,10 +582,15 @@ impl Panels {
         });
     }
 
-    /// Asks for the profile when there are several and none of them is in the settings.
+    /// Whether anything that is open is in the game.
+    pub fn can_send(&self) -> bool {
+        self.tabs().any(|(_, open)| !open.vehicle.is_own())
+    }
+
+    /// Everything that is open. Asks for the profile when there are several and none of them is in the settings.
     pub fn send_to_game(&mut self, ctx: &egui::Context) {
         self.error = None;
-        if self.open.as_ref().is_some_and(|open| open.vehicle.is_own()) {
+        if !self.can_send() {
             self.error = Some(live::NOT_OWN.into());
             return;
         }
@@ -597,12 +608,13 @@ impl Panels {
     }
 
     fn send_to(&mut self, ctx: &egui::Context, profile: PathBuf) {
-        let Some(open) = &mut self.open else { return };
-        open.canvas.settle();
-        let (document, vehicle) = (open.canvas.document.clone(), open.vehicle.clone());
+        self.tabs_mut().for_each(|open| open.canvas.settle());
+        let (own, sent): (Vec<_>, Vec<_>) = self.tabs().map(|(_, open)| open).partition(|open| open.vehicle.is_own());
+        let left_out = own.into_iter().map(tabs::title).collect();
+        let items: Vec<_> = sent.into_iter().map(live::Item::of).collect();
         self.start(ctx, "Sending it to the game".into(), None, move || {
-            live::send(&profile, &vehicle.class, vehicle.category, vehicle.has_logo_plates, &document)?;
-            Ok(Done::Sent)
+            live::send(&profile, &items)?;
+            Ok(Done::Sent(items.len(), left_out))
         });
     }
 

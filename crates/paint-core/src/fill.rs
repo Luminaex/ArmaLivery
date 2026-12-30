@@ -105,7 +105,7 @@ pub(crate) fn region(
         }
         Reach::Similar(tolerance) => {
             let start = nearest_on_island(&map, size, texel)?;
-            flood(&mut map, size, start, &document.flatten(slot), tolerance);
+            flood(&mut map, size, start, &document.flatten(slot), tolerance, true);
             spread_into_gutter(&mut map, size);
         }
     }
@@ -133,7 +133,7 @@ pub(crate) fn everywhere_similar(
 }
 
 /// `tolerance`: as in [`Reach::Similar`].
-fn is_similar(a: Pixel, b: Pixel, tolerance: f32) -> bool {
+pub(crate) fn is_similar(a: Pixel, b: Pixel, tolerance: f32) -> bool {
     let most = (tolerance * 255.0).round() as u8;
     (0..4).all(|c| a[c].abs_diff(b[c]) <= most)
 }
@@ -176,21 +176,28 @@ fn nearest_on_island(map: &[Texel], [width, height]: [u32; 2], [x, y]: [u32; 2])
     on_island.min_by_key(|(right, down)| right * right + down * down).map(index)
 }
 
-fn flood(map: &mut [Texel], [width, height]: [u32; 2], start: usize, colours: &[Pixel], tolerance: f32) {
+/// `repeats`: what leaves at one edge goes on at the opposite one, as on a texture.
+pub(crate) fn flood(
+    map: &mut [Texel],
+    [width, height]: [u32; 2],
+    start: usize,
+    colours: &[Pixel],
+    tolerance: f32,
+    repeats: bool,
+) {
     let first = colours[start];
     let (width, height) = (width as usize, height as usize);
     map[start] = Texel::Filled;
     let mut waiting = vec![start];
     while let Some(index) = waiting.pop() {
         let (x, y) = (index % width, index / width);
-        // the texture repeats, so its edges meet
         let next = [
-            y * width + (x + 1) % width,
-            y * width + (x + width - 1) % width,
-            (y + 1) % height * width + x,
-            (y + height - 1) % height * width + x,
+            (x + 1 < width || repeats, y * width + (x + 1) % width),
+            (x > 0 || repeats, y * width + (x + width - 1) % width),
+            (y + 1 < height || repeats, (y + 1) % height * width + x),
+            (y > 0 || repeats, (y + height - 1) % height * width + x),
         ];
-        for next in next {
+        for (_, next) in next.into_iter().filter(|(is_there, _)| *is_there) {
             if map[next] == Texel::Island && is_similar(colours[next], first, tolerance) {
                 map[next] = Texel::Filled;
                 waiting.push(next);

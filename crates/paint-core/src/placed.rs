@@ -2,7 +2,7 @@
 //! of it.
 //!
 //! They are projected straight onto the surface, as a slide projector would. Only what faces the projector gets paint, and
-//! only where nothing is in the way.
+//! only where nothing is in the way. The app may let steps in that surface have some too, such as the underside of a ledge.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,15 +13,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::cutout::mixed;
 use crate::mips;
+use crate::selection::Selection;
+use crate::sheet::{PictureMask, full};
 use crate::surface::Surface;
 use crate::symmetry::mirrored;
-use crate::texels::{Ball, by_tile, visit};
+use crate::texels::{Ball, by_tile, visit, visit_covered};
 use crate::tiles::{Pixel, TILE_PIXELS, Tile};
 use crate::tip::upright;
 
-/// Surfaces that turn away further than this (cosine of the angle) get no paint: it would be stretched beyond
-/// recognition.
-const FACING: f32 = 0.15;
+/// Surfaces that turn away further than this (cosine of the angle) only get paint as steps in what is painted: it is
+/// stretched beyond recognition there.
+pub const STEEP: f32 = 0.15;
+/// Those that turn away even further than this get none.
+pub const TURNED_AWAY: f32 = -0.6;
 /// A picture is reduced to half its size once this many of its pixels, as a power of two, fall on a texel.
 const HALVE_AT: f32 = 0.75;
 
@@ -143,7 +147,7 @@ impl Image {
 
     /// The colour at a place in pixels of the largest version, and its alpha from 0 to 1. `footprint`: this many of
     /// these pixels fall on one that is painted.
-    fn colour(&self, at: Vec2, footprint: f32) -> (Pixel, f32) {
+    pub(crate) fn colour(&self, at: Vec2, footprint: f32) -> (Pixel, f32) {
         let level = ((footprint.max(1.0).log2() + 1.0 - HALVE_AT) as usize).min(self.levels.len() - 1);
         let (pixels, [width, height]) = &self.levels[level];
         mixed(at / (1 << level) as f32, |x, y| {
@@ -153,17 +157,56 @@ impl Image {
     }
 }
 
+/// How something that lies there throws the pixels of its image onto the surface, and back.
+pub struct Beam {
+    centre: Vec3,
+    to_image: Mat3,
+    /// Pixels in a metre or a texel.
+    pub per_length: f32,
+    flip: Vec2,
+    half: Vec2,
+}
+
+impl Beam {
+    /// Of one side of a picture that has this many pixels.
+    pub fn new(lie: &Lie, size: [u32; 2]) -> Self {
+        Self::of(lie, Vec2::new(size[0] as f32, size[1] as f32), size[1] as f32)
+    }
+
+    fn of(lie: &Lie, size: Vec2, unit: f32) -> Self {
+        let flip = Vec2::from(lie.flips.map(|is_flipped| if is_flipped { -1.0 } else { 1.0 }));
+        let (to_image, half) = (lie.axes().transpose(), size / 2.0);
+        Self { centre: lie.centre, to_image, per_length: unit / lie.size, flip, half }
+    }
+
+    /// The pixel that falls on a place, and how high the place is over the middle.
+    pub fn pixel_at(&self, place: Vec3) -> (Vec2, f32) {
+        self.seen_along(place - self.centre)
+    }
+
+    /// The place in the plane of the picture that a pixel lies on.
+    pub fn place_of(&self, pixel: Vec2) -> Vec3 {
+        let within = (pixel - self.half) * self.flip / self.per_length;
+        self.centre + self.to_image.transpose() * within.extend(0.0)
+    }
+
+    fn seen_along(&self, way: Vec3) -> (Vec2, f32) {
+        let within = self.to_image * way;
+        (within.truncate() * self.per_length * self.flip + self.half, within.z)
+    }
+}
+
 /// Projects an image onto the surface.
 ///
 /// `triangles`: for a side, those that may get some of it. `depth`: how far before and behind its middle the image
-/// reaches. `is_lit`: whether nothing is in the way of a place that has this height over the middle, for a side.
+/// reaches. `is_lit`: whether a place gets some that has this height over the middle and faces this direction, for a side.
 pub fn render(
     surface: &Surface,
     lie: &Lie,
     image: &Image,
     depth: f32,
     triangles: impl Fn(&Lie, f32) -> Vec<usize>,
-    is_lit: impl Fn(&Lie, Vec3, f32) -> bool + Sync,
+    is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync,
 ) -> Rendered {
     let mut out: BTreeMap<(usize, usize), Reached> = BTreeMap::new();
     let mut shared = 0;
@@ -204,15 +247,12 @@ fn render_side(
     depth: f32,
     radius: f32,
     triangles: &[usize],
-    is_lit: &(impl Fn(&Lie, Vec3, f32) -> bool + Sync),
+    is_lit: &(impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync),
 ) -> Vec<((usize, usize), Reached)> {
-    let to_image = lie.axes().transpose();
-    let per_length = image.unit / lie.size;
-    let flip = Vec2::from(lie.flips.map(|is_flipped| if is_flipped { -1.0 } else { 1.0 }));
-    let facing: Vec<usize> =
-        triangles.iter().copied().filter(|&t| surface.normal(t).dot(lie.facing) > FACING).collect();
+    let beam = Beam::of(lie, image.size, image.unit);
+    let faces = |triangle: usize| surface.normal(triangle).dot(lie.facing);
+    let facing: Vec<usize> = triangles.iter().copied().filter(|&triangle| faces(triangle) > TURNED_AWAY).collect();
     let ball = Ball { centre: lie.centre, radius };
-    let half = image.size / 2.0;
     by_tile(
         surface,
         &facing,
@@ -220,20 +260,23 @@ fn render_side(
         |_| true,
         |pieces| {
             let (mut pixels, mut is_any) = (vec![None; TILE_PIXELS], false);
-            for piece in pieces {
-                let footprint = surface.triangles[piece.triangle].texel * per_length;
+            // where several show the same texel, a step is the last to get it
+            let (steps, plain): (Vec<_>, Vec<_>) = pieces.iter().partition(|piece| faces(piece.triangle) <= STEEP);
+            for piece in plain.into_iter().chain(steps) {
+                let normal = surface.normal(piece.triangle);
+                let footprint = surface.triangles[piece.triangle].texel * beam.per_length;
                 visit(surface, piece, ball, |index, _, from_centre| {
-                    let within = to_image * from_centre;
-                    if within.z.abs() > depth || pixels[index].is_some_and(|pixel: Pixel| pixel[3] > 0) {
+                    let (at, height) = beam.seen_along(from_centre);
+                    if height.abs() > depth || pixels[index].is_some_and(|pixel: Pixel| pixel[3] > 0) {
                         return;
                     }
-                    let at = within.truncate() * per_length * flip;
                     // the edge fades out a little further on
-                    let is_inside = at.abs().cmple(half + 2.0 * footprint.max(1.0)).all();
-                    let at = at + half;
+                    let is_inside = (at - beam.half).abs().cmple(beam.half + 2.0 * footprint.max(1.0)).all();
                     let (colour, alpha) = image.colour(at, footprint);
                     let alpha = (alpha * 255.0 + 0.5) as u8;
-                    if (alpha > 0 || is_inside && lie.both_sides) && is_lit(lie, lie.centre + from_centre, within.z) {
+                    if (alpha > 0 || is_inside && lie.both_sides)
+                        && is_lit(lie, lie.centre + from_centre, height, normal)
+                    {
                         pixels[index] = Some(if alpha > 0 { [colour[0], colour[1], colour[2], alpha] } else { [0; 4] });
                         is_any = true;
                     }
@@ -242,6 +285,96 @@ fn render_side(
             is_any.then_some(pixels)
         },
     )
+}
+
+/// What a selection on the textures selects of a picture of this size: each pixel what the nearest texel is that shows
+/// the picture. So it goes on as at the edge where the surface has ended. The rest is as for [`render`].
+pub fn selected_on(
+    surface: &Surface,
+    lie: &Lie,
+    size: [u32; 2],
+    selection: &Selection,
+    depth: f32,
+    triangles: impl Fn(&Lie, f32) -> Vec<usize>,
+    is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync,
+) -> PictureMask {
+    let width = full(size)[0] as usize;
+    let mut amounts = vec![0; width * size[1] as usize];
+    for side in lie.sides() {
+        let beam = Beam::new(&side, size);
+        let radius = (beam.half / beam.per_length).extend(depth).length();
+        let mut triangles = triangles(&side, radius);
+        triangles.retain(|&triangle| surface.normal(triangle).dot(side.facing) > TURNED_AWAY);
+        let ball = Ball { centre: side.centre, radius };
+        let found = by_tile(
+            surface,
+            &triangles,
+            ball,
+            |_| true,
+            |pieces| {
+                let mut found = Vec::new();
+                for piece in pieces {
+                    let mask = selection.tile(piece.tile);
+                    let normal = surface.normal(piece.triangle);
+                    // what paint runs into beside an island is seen nowhere
+                    visit_covered(surface, piece, ball, |index, _, from_centre| {
+                        let (at, height) = beam.seen_along(from_centre);
+                        let is_inside = at.cmpge(Vec2::ZERO).all() && at.cmplt(beam.half * 2.0).all();
+                        if height.abs() <= depth
+                            && is_inside
+                            && is_lit(&side, side.centre + from_centre, height, normal)
+                        {
+                            found.push(([at.x as u32, at.y as u32], mask.map_or(0, |mask| mask[index])));
+                        }
+                    });
+                }
+                Some(found)
+            },
+        );
+        let mut known = vec![None; amounts.len()];
+        for ([x, y], amount) in found.into_iter().flat_map(|(_, found)| found) {
+            let known = &mut known[y as usize * width + x as usize];
+            *known = Some(known.unwrap_or(0).max(amount));
+        }
+        for (amount, of_side) in amounts.iter_mut().zip(nearest(&known, width, size)) {
+            *amount = of_side.max(*amount);
+        }
+    }
+    PictureMask::new(size, |index| amounts.get(index).copied().unwrap_or(0))
+}
+
+/// For each pixel what is known of the nearest one; 0 if nothing is. `width`: of the rows, of which only the start is used.
+fn nearest(known: &[Option<u8>], width: usize, size: [u32; 2]) -> Vec<u8> {
+    let [columns, rows] = size.map(|side| side as i32);
+    // the way to the nearest pixel, as far as it has been found
+    let mut ways: Vec<Option<[i32; 2]>> = known.iter().map(|known| known.map(|_| [0, 0])).collect();
+    let length = |way: Option<[i32; 2]>| way.map_or(i64::MAX, |[x, y]| i64::from(x).pow(2) + i64::from(y).pow(2));
+    let index = |x: i32, y: i32| y as usize * width + x as usize;
+    // down and then up again, each row to both sides
+    for direction in [1, -1] {
+        for y in 0..rows {
+            let y = if direction == 1 { y } else { rows - 1 - y };
+            let mut look = |x: i32, beside: &[[i32; 2]]| {
+                for &[right, down] in beside {
+                    let (from_x, from_y) = (x + right, y + down);
+                    if !(0..columns).contains(&from_x) || !(0..rows).contains(&from_y) {
+                        continue;
+                    }
+                    let way = ways[index(from_x, from_y)].map(|[x, y]| [x + right, y + down]);
+                    if length(way) < length(ways[index(x, y)]) {
+                        ways[index(x, y)] = way;
+                    }
+                }
+            };
+            (0..columns).for_each(|x| look(x, &[[-1, 0], [-1, -direction], [0, -direction], [1, -direction]]));
+            (0..columns).rev().for_each(|x| look(x, &[[1, 0]]));
+        }
+    }
+    let of = |(at, way): (usize, &Option<[i32; 2]>)| {
+        let [right, down] = (*way)?;
+        known[(at as i64 + i64::from(down) * width as i64 + i64::from(right)) as usize]
+    };
+    ways.iter().enumerate().map(|pixel| of(pixel).unwrap_or(0)).collect()
 }
 
 #[cfg(test)]
@@ -308,7 +441,7 @@ pub(crate) mod tests {
         Lie { slot: None, centre, facing: Vec3::X, turn: 0.0, size: 0.5, flips: [false; 2], both_sides: false }
     }
 
-    fn rendered(lie: &Lie, is_lit: impl Fn(&Lie, Vec3, f32) -> bool + Sync) -> (Rendered, Surface) {
+    fn rendered(lie: &Lie, is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync) -> (Rendered, Surface) {
         let surface = a_box();
         let all: Vec<usize> = (0..surface.triangles.len()).collect();
         (render(&surface, lie, &two_colours(), 0.3, |_, _| all.clone(), is_lit), surface)
@@ -334,7 +467,7 @@ pub(crate) mod tests {
         pixels.map_or([0; 4], |(_, pixels)| pixels[(y % 256 * 256 + x % 256) as usize])
     }
 
-    pub const INSIDE: fn(&Lie, Vec3, f32) -> bool = |_, place, _| place.x.abs() > 0.95;
+    pub const INSIDE: fn(&Lie, Vec3, f32, Vec3) -> bool = |_, place, _, _| place.x.abs() > 0.95;
 
     #[test]
     fn it_crosses_from_one_slot_to_another() {
@@ -352,16 +485,53 @@ pub(crate) mod tests {
         // so deep that the other side is within reach
         let surface = a_box();
         let all: Vec<usize> = (0..surface.triangles.len()).collect();
-        let place = |is_lit: &(dyn Fn(&Lie, Vec3, f32) -> bool + Sync)| {
+        let place = |is_lit: &(dyn Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync)| {
             render(&surface, &on_the_right(), &two_colours(), 5.0, |_, _| all.clone(), is_lit)
         };
-        let open = place(&|_, _, _| true);
+        let open = place(&|_, _, _, _| true);
         let left = Vec3::new(-1.0, 0.5, 0.2);
         assert_eq!(colour_at(&open, &surface, left, Vec3::NEG_X), [0; 4], "it faces the other way");
         assert_eq!(colour_at(&open, &surface, Vec3::new(0.9, 0.5, 0.2), Vec3::X), RED, "nothing said it is covered");
         let covered = place(&INSIDE);
         assert!(covered.tiles.iter().all(|((slot, _), _)| *slot != 2));
         assert_eq!(colour_at(&covered, &surface, Vec3::new(1.0, 0.5, 0.2), Vec3::X), RED);
+    }
+
+    /// The left half, where the picture is red, comes back from the texels however it lies, and goes on where the wall has
+    /// ended.
+    #[test]
+    fn what_is_selected_of_it_comes_back_from_the_texels() {
+        let surface = a_box();
+        let all: Vec<usize> = (0..surface.triangles.len()).collect();
+        let half = PictureMask::new([64, 32], |index| if index % 64 < 32 { 255 } else { 0 });
+        let lie = |change: fn(&mut Lie)| {
+            let mut lie = on_the_right();
+            change(&mut lie);
+            lie
+        };
+        for lie in [
+            on_the_right(),
+            lie(|lie| (lie.turn, lie.flips) = (0.4, [true, false])),
+            lie(|lie| (lie.both_sides, lie.turn) = (true, -0.3)),
+            lie(|lie| (lie.centre.y, lie.size) = (0.95, 0.4)),
+            lie(|lie| {
+                (lie.slot, lie.facing, lie.centre, lie.size) = (Some(1), Vec3::Z, Vec3::new(90.0, 60.0, 0.0), 90.0)
+            }),
+        ] {
+            let flat = Surface::flat(&SIZES);
+            let (surface, all) = if lie.slot.is_some() { (&flat, vec![2, 3]) } else { (&surface, all.clone()) };
+            let is_lit: &(dyn Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync) =
+                if lie.slot.is_some() { &|_, _, _, _| true } else { &INSIDE };
+            let rendered = render(surface, &lie, &half.image(), 0.3, |_, _| all.clone(), is_lit);
+            let selection = Selection::of_picture(&SIZES, lie, half.clone(), rendered).unwrap();
+            assert!(selection.mask_on(&lie).unwrap().is_same(&half));
+            assert!(selection.mask_on(&Lie { turn: 1.0, ..lie }).is_none(), "it was moved since");
+            assert!(selection.inverted().unwrap().mask_on(&lie).unwrap().amount([0, 0]) == 0);
+            let back = selected_on(surface, &lie, [64, 32], &selection, 0.3, |_, _| all.clone(), is_lit);
+            for (x, y) in [0, 10, 30, 33, 50, 63].into_iter().flat_map(|x| [0, 15, 31].map(|y| (x, y))) {
+                assert_eq!(back.amount([x, y]) > 127, x < 32, "{lie:?} {x} {y}");
+            }
+        }
     }
 
     #[test]
@@ -396,7 +566,7 @@ pub(crate) mod tests {
         // half of it is see-through: the other side's does not show there either
         let half: Vec<_> = (0..64 * 32).map(|i| if i % 64 < 40 { RED } else { [0; 4] }).collect();
         for image in [two_colours(), Image::new(&half, [64, 32], 32.0)] {
-            let render = |lie: &Lie| render(&surface, lie, &image, 0.1, |_, _| vec![0, 1], |_, _, _| true);
+            let render = |lie: &Lie| render(&surface, lie, &image, 0.1, |_, _| vec![0, 1], |_, _, _, _| true);
             let (both, one) = (render(&lie), render(&Lie { both_sides: false, ..lie }));
             assert_eq!((both.is_shared, one.is_shared), (true, false));
             assert!(both.tiles == one.tiles);
@@ -420,7 +590,7 @@ pub(crate) mod tests {
         let surface = Surface::flat(&SIZES);
         let centre = Vec3::new(260.0, 100.0, 0.0);
         let lie = Lie { slot: Some(0), centre, facing: Vec3::Z, size: 32.0, ..on_the_right() };
-        let rendered = render(&surface, &lie, &two_colours(), 1.0, |_, _| vec![0, 1], |_, _, _| true);
+        let rendered = render(&surface, &lie, &two_colours(), 1.0, |_, _| vec![0, 1], |_, _, _, _| true);
         let count = |colour| rendered.tiles.iter().flat_map(|(_, tile)| tile.iter()).filter(|p| **p == colour).count();
         assert_eq!((rendered.tiles.len(), count(RED), count(BLUE)), (2, 32 * 32, 32 * 32));
     }
@@ -433,7 +603,7 @@ pub(crate) mod tests {
         let surface = Surface::flat(&SIZES);
         let lie =
             Lie { slot: Some(1), centre: Vec3::new(99.3, 99.7, 0.0), facing: Vec3::Z, size: 32.0, ..on_the_right() };
-        let rendered = render(&surface, &lie, &image, 1.0, |_, _| vec![2, 3], |_, _, _| true);
+        let rendered = render(&surface, &lie, &image, 1.0, |_, _| vec![2, 3], |_, _, _, _| true);
         let inside = rendered.tiles[0].1[100 * 256 + 100];
         assert!((186..=190).contains(&inside[0]), "{inside:?} is not half the light");
     }

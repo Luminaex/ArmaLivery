@@ -1,18 +1,20 @@
 //! The tools on an opened model: turns the pointer's way over a view into strokes, fills, picked colours, selections and
 //! moved paint.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use paint_core::{
-    Combine, Content, Cutout, Document, Fill, Fit, Layer, Lie, Placed, Preview, Reach, Rendered, Selection, Surface,
-    Text, TipImage, Triangle, fill,
+    Combine, Content, Cutout, Document, Fill, Fit, Layer, Lie, Picture, Placed, Preview, Reach, Rendered, Selection,
+    Surface, Text, TipImage, Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
 use crate::gpu::Gpu;
 use crate::model::{Display, Model};
+use crate::picturing::{Laid, PartInHand, PictureStroke, repainted, sheet_of};
 use crate::placing::{self, Arrangement, Follower, PlacedBox, Placer, PlacingSettings};
 use crate::selecting::{self, SelectSettings, Shape, Sight};
 use crate::strokes::{ActiveStroke, Cloning, Scene};
@@ -105,6 +107,11 @@ impl Tool {
         matches!(self.kind, Kind::Brush | Kind::Eraser | Kind::Clone)
     }
 
+    /// Whether it selects single triangles. The views show them all then.
+    pub fn picks_triangles(&self) -> bool {
+        self.kind == Kind::Select && self.select.shape == Shape::Triangle
+    }
+
     fn fill(&self) -> Fill {
         let reach = if self.fill_similar { Reach::Similar(self.tolerance) } else { Reach::Island };
         Fill { colour: self.colour, opacity: self.fill_opacity, reach }
@@ -191,6 +198,8 @@ pub struct Canvas {
     strokes: u64,
     /// What the transform tool has in hand.
     transforming: Option<Transforming>,
+    /// The same when a single picture is chosen and something is selected.
+    part: Option<PartInHand>,
     placer: Placer,
     /// Whether a text or picture was to go where nothing of it can be seen, and stayed where it was before.
     is_kept_back: bool,
@@ -205,6 +214,8 @@ pub struct Canvas {
 /// What goes on while the paint button is held.
 enum Action {
     Stroke(Box<ActiveStroke>),
+    /// The same on the picture of the active layer.
+    PictureStroke(Box<PictureStroke>),
     Pick,
     /// Chooses the place to copy from.
     CloneSource,
@@ -212,6 +223,12 @@ enum Action {
     Fill,
     /// Selects by the first place, and is over then.
     Select(Combine),
+    /// Selects the triangles that the pointer passes, or takes them out if the first one was selected.
+    Triangles {
+        /// `None` until there is a first one.
+        combine: Option<Combine>,
+        passed: BTreeSet<usize>,
+    },
     /// Chooses the text or picture at the first place together with others, and is over then.
     Choose,
     Outline {
@@ -221,6 +238,12 @@ enum Action {
     /// Takes hold of something with a tool that has a box, or lets go of it, by the first place.
     Grasp(Hold),
     Transform(Grip<Placement>),
+    /// Moves the selected part of a picture.
+    Part {
+        grip: Grip<Placement>,
+        /// `None` until there is a new place for it.
+        moved: Option<Placement>,
+    },
     /// Moves a text or a picture, and others that are chosen with it.
     Object {
         grip: Grip<PlacedBox>,
@@ -260,14 +283,35 @@ fn ensure_paintable(model: &Model, target: Target) -> Result<()> {
     Ok(())
 }
 
-fn ensure_paint(layer: &Layer) -> Result<()> {
-    ensure!(
-        layer.object().is_none(),
-        "\"{}\" is a text or a picture: choose another layer, or turn it into paint with the button \"To paint\" of \
-         the Text or Picture tool",
+/// `is_for_pictures`: whether what is to be done can be done with a picture.
+fn ensure_paint(layer: &Layer, is_for_pictures: bool) -> Result<()> {
+    let (what, tool, more) = match layer.object().map(|object| &object.content) {
+        Some(Content::Text(_)) => ("text", "Text", ""),
+        Some(Content::Picture(_)) if !is_for_pictures => {
+            ("picture", "Picture", " Only the brush, the eraser and Delete change the picture itself")
+        }
+        _ => return Ok(()),
+    };
+    bail!(
+        "\"{}\" is a {what}: choose another layer, or turn it into paint with the button \"To paint\" of the {tool} \
+         tool.{more}",
         layer.name
     );
+}
+
+/// What was placed can only be changed where all of it is shown.
+fn ensure_view(display: &Display, object: &Placed) -> Result<()> {
+    ensure!(
+        object.view == view_for(display, &object.lie),
+        "Other parts of the model are shown than when this was placed: choose which are right first, with the Text or \
+         Picture tool"
+    );
     Ok(())
+}
+
+fn picture_of(layer: &Layer) -> Option<(&Arc<Placed>, &Picture)> {
+    let object = layer.object()?;
+    if let Content::Picture(picture) = &object.content { Some((object, picture)) } else { None }
 }
 
 impl Canvas {
@@ -304,6 +348,7 @@ impl Canvas {
             cloning: Cloning::default(),
             strokes: 0,
             transforming: None,
+            part: None,
             placer: Placer::default(),
             is_kept_back: false,
             arrangement: Arrangement::default(),
@@ -355,7 +400,7 @@ impl Canvas {
                         self.settle();
                     }
                     self.is_kept_back = false;
-                    self.action = self.begin(model, tool, target, alt, shift, command)?;
+                    self.action = self.begin(model, display, tool, target, alt, shift, command)?;
                 }
                 Move::To { at, place, pressure } => match &mut self.action {
                     Some(Action::Stroke(active)) if active.target == target => {
@@ -364,6 +409,13 @@ impl Canvas {
                         }
                         let scene = scene!(self, model, display);
                         active.move_to(&scene, &mut self.cloning, place, pressure);
+                    }
+                    Some(Action::PictureStroke(stroke)) if stroke.target == target => {
+                        if place.is_some() && tool.kind == Kind::Brush {
+                            self.painted_with = Some(tool.colour);
+                        }
+                        let scene = scene!(self, model, display);
+                        stroke.move_to(&scene, place, pressure, |slot, texel| on_model(&scene, slot, texel));
                     }
                     Some(Action::Pick) => {
                         if let Some((slot, texel)) = place.and_then(|place| texel_at(model, target, &place)) {
@@ -397,7 +449,12 @@ impl Canvas {
                             Some(place) => self.clicked(model, display, tool, target, &place)?,
                             None => None, // beside the model there is nothing to select
                         };
-                        self.select(new, combine);
+                        self.select(model, display, new, combine);
+                    }
+                    Some(Action::Triangles { .. }) => {
+                        if let Some(place) = place {
+                            self.pass_triangles(model, display, target, &place)?;
+                        }
                     }
                     Some(Action::Choose) => {
                         self.action = None;
@@ -440,10 +497,14 @@ impl Canvas {
                         let Some(transforming) = &mut self.transforming else { continue };
                         transforming.drag(&scene, grip, sight, at, place);
                     }
+                    Some(Action::Part { grip, moved }) => {
+                        let to = grip.drag(&scene!(self, model, display), sight, at, place);
+                        *moved = to.or(*moved);
+                    }
                     Some(Action::Object { grip, moved, .. }) => {
                         *moved = grip.drag(&scene!(self, model, display), sight, at, place);
                     }
-                    Some(Action::Stroke(_)) | None => {}
+                    Some(Action::Stroke(_) | Action::PictureStroke(_)) | None => {}
                 },
                 Move::End => {
                     let placed = self.place(model, display, tool, true);
@@ -453,19 +514,96 @@ impl Canvas {
                         let slot = if let Target::Texture(slot) = target { Some(slot) } else { None };
                         let scene = scene!(self, model, display);
                         let new = selecting::outlined(&scene, &self.textures, sight, slot, &points);
-                        self.select(new, combine);
+                        self.select(model, display, new, combine);
                     }
+                    let reached = match &self.action {
+                        Some(Action::PictureStroke(stroke)) => stroke.ensure_reached(),
+                        _ => Ok(()),
+                    };
                     self.end_action(); // there is only one, even if the UV view has turned to another slot since
-                    placed?;
+                    placed.and(reached)?;
                 }
             }
         }
         self.place(model, display, tool, false)
     }
 
-    fn select(&mut self, new: Option<Selection>, combine: Combine) {
-        let selection = Selection::combined(self.document.selection().map(|selection| &**selection), new, combine);
-        self.document.select(selection);
+    fn select(&mut self, model: &Model, display: &Display, new: Option<Selection>, combine: Combine) {
+        self.document.commit();
+        self.change_selection(model, display, new, combine);
+        self.document.commit();
+    }
+
+    /// It is not a step to undo before [`Document::commit`].
+    fn change_selection(&mut self, model: &Model, display: &Display, new: Option<Selection>, combine: Combine) {
+        let old = self.document.selection().cloned();
+        // what was selected on the chosen picture stays exact, whatever is added or taken out
+        let picture = picture_of(&self.document.layers()[self.document.active()]).map(|(object, _)| object.clone());
+        let mask = picture.zip(old.as_ref()).filter(|_| combine != Combine::Replace).and_then(|(object, old)| {
+            let known = |selection: &Selection| selection.mask_on(&object.lie).cloned();
+            let size = known(old).or_else(|| known(new.as_ref()?))?.size();
+            let scene = scene!(self, model, display);
+            let mask = |selection| placing::mask_on(&scene, &self.textures, &object, size, selection);
+            let new = new.as_ref().map(mask);
+            Some((object.lie, new.map_or_else(|| mask(old), |new| mask(old).combined(new, combine))))
+        });
+        let selection = Selection::combined(old.as_deref(), new, combine);
+        self.document.change_selection(match mask {
+            Some((lie, mask)) => selection.map(|selection| selection.with_mask(lie, mask)),
+            None => selection,
+        });
+    }
+
+    fn pass_triangles(&mut self, model: &Model, display: &Display, target: Target, place: &Place) -> Result<()> {
+        let Some((slot, _)) = texel_at(model, target, place) else { return Ok(()) };
+        let mut triangles = self.triangles_at(model, display, slot, place);
+        let Some(Action::Triangles { combine, passed }) = &mut self.action else { return Ok(()) };
+        triangles.retain(|&triangle| passed.insert(triangle));
+        if triangles.is_empty() {
+            return Ok(());
+        }
+        let Some(new) = Selection::of_triangles(&self.surface, &triangles) else {
+            ensure!(combine.is_some(), "This triangle is smaller than a pixel of its texture and cannot be selected");
+            return Ok(()); // on the way to others
+        };
+        let is_selected = || self.document.selection().is_some_and(|selection| selection.has_most_of(&new));
+        let combine = *combine.get_or_insert_with(|| if is_selected() { Combine::Subtract } else { Combine::Add });
+        self.change_selection(model, display, Some(new), combine);
+        Ok(())
+    }
+
+    /// With the select tool's colours: what a place on the chosen picture selects of it. `None` beside the picture and
+    /// where that is see-through.
+    fn picture_clicked(
+        &self,
+        model: &Model,
+        display: &Display,
+        tool: &Tool,
+        target: Target,
+        place: &Place,
+    ) -> Result<Option<Selection>> {
+        let layer = &self.document.layers()[self.document.active()];
+        let Some((object, picture)) = picture_of(layer).filter(|_| layer.is_shown()) else { return Ok(None) };
+        let (sheet, _, size) = sheet_of(picture)?;
+        let scene = scene!(self, model, display);
+        let at = Laid::new(object, size).pixel(model, target, place, |slot, texel| on_model(&scene, slot, texel));
+        let Some(at) = at.filter(|at| at.cmpge(Vec2::ZERO).all()) else { return Ok(None) };
+        let pixel = [at.x as u32, at.y as u32];
+        let Some(mask) = sheet.similar(pixel, tool.select.tolerance, tool.select.everywhere) else { return Ok(None) };
+        ensure_view(display, object)?;
+        let rendered = placing::laid(&scene, &self.textures, object, &mask.image());
+        let sizes: Vec<_> = self.document.slots().iter().map(|slot| slot.size()).collect();
+        Ok(Selection::of_picture(&sizes, object.lie, mask, rendered))
+    }
+
+    /// The chosen layer's picture, which the brush and the eraser paint on.
+    fn picture(&self) -> Option<&Picture> {
+        picture_of(&self.document.layers()[self.document.active()]).map(|(_, picture)| picture)
+    }
+
+    /// Whether the tool in hand changes the chosen layer's picture itself.
+    pub fn paints_picture(&self, tool: &Tool) -> bool {
+        matches!(tool.kind, Kind::Brush | Kind::Eraser) && self.picture().is_some()
     }
 
     /// Selects an island too, or takes it out if the place is selected already. Beside the model nothing changes.
@@ -481,7 +619,7 @@ impl Canvas {
         let Some((slot, texel)) = texel_at(model, target, &place) else { return Ok(()) };
         let is_selected = self.document.selection().is_some_and(|selection| selection.amount(slot, texel) > 127);
         if let Some(island) = self.clicked(model, display, tool, target, &place)? {
-            self.select(Some(island), if is_selected { Combine::Subtract } else { Combine::Add });
+            self.select(model, display, Some(island), if is_selected { Combine::Subtract } else { Combine::Add });
         }
         Ok(())
     }
@@ -512,6 +650,11 @@ impl Canvas {
         target: Target,
         place: &Place,
     ) -> Result<Option<Selection>> {
+        if tool.select.shape == Shape::Colour
+            && let Some(selection) = self.picture_clicked(model, display, tool, target, place)?
+        {
+            return Ok(Some(selection));
+        }
         let Some(texel) = texel_at(model, target, place) else { return Ok(None) };
         let triangles = self.triangles_at(model, display, texel.0, place);
         if triangles.is_empty() {
@@ -525,9 +668,11 @@ impl Canvas {
         if let Some(Action::Outline { points, .. }) = &self.action { Some(points) } else { None }
     }
 
+    #[allow(clippy::too_many_arguments, reason = "all of them are what the pointer did, as for `paint`")]
     fn begin(
         &mut self,
         model: &Model,
+        display: &Display,
         tool: &Tool,
         target: Target,
         alt: bool,
@@ -544,6 +689,9 @@ impl Canvas {
                 (_, true) => Combine::Add,
                 _ => tool.select.combine,
             };
+            if tool.picks_triangles() {
+                return Ok(Some(Action::Triangles { combine: None, passed: BTreeSet::new() }));
+            }
             let is_drawn = tool.select.shape.is_drawn();
             return Ok(Some(if is_drawn {
                 Action::Outline { points: Vec::new(), combine }
@@ -567,7 +715,17 @@ impl Canvas {
         ensure_paintable(model, target)?;
         let layer = &self.document.layers()[self.document.active()];
         ensure_shown(layer)?;
-        ensure_paint(layer)?;
+        ensure_paint(layer, matches!(tool.kind, Kind::Brush | Kind::Eraser))?;
+        if let Some((object, picture)) = picture_of(layer) {
+            ensure_view(display, object)?;
+            self.strokes += 1;
+            let scene = scene!(self, model, display);
+            let selection = self.document.selection();
+            let mask = |size| Some(placing::mask_on(&scene, &self.textures, object, size, selection?));
+            let stroke =
+                PictureStroke::new(model, &self.document, tool, target, self.strokes, (object, picture), mask)?;
+            return Ok(stroke.map(|stroke| Action::PictureStroke(Box::new(stroke))));
+        }
         if tool.kind == Kind::Fill {
             return Ok(Some(Action::Fill));
         }
@@ -603,9 +761,23 @@ impl Canvas {
             }
             return Ok(());
         }
+        if let (Some(Action::Part { grip, moved }), Some(part)) = (&mut self.action, &mut self.part) {
+            let to = moved.take().or(part.placement()).filter(|to| part.placement().is_some() || *to != grip.start());
+            if let Some(to) = to {
+                part.put(&mut self.document, to, is_over, |object, image| {
+                    placing::laid(&scene, &self.textures, object, image)
+                });
+            }
+            return Ok(());
+        }
         match (&mut self.action, &mut self.transforming) {
             (Some(Action::Stroke(active)), _) => {
                 active.paint(&mut self.document, &scene, &self.textures, &self.cloning);
+            }
+            (Some(Action::PictureStroke(stroke)), _) => {
+                stroke.paint(&mut self.document, &scene, |object, image| {
+                    placing::laid(&scene, &self.textures, object, image)
+                });
             }
             (Some(Action::Transform(_)), Some(transforming)) => {
                 transforming.place(&mut self.document, &scene, &self.textures, is_over);
@@ -635,7 +807,8 @@ impl Canvas {
 
     /// Its layer.
     fn leading(&self, tool: &Tool) -> Option<usize> {
-        placing::leading(&self.document, tool.kind).filter(|_| tool.holds_chosen())
+        let is_part = tool.kind == Kind::Transform && self.has_part();
+        placing::leading(&self.document, tool.kind).filter(|_| tool.holds_chosen() && !is_part)
     }
 
     /// Whether a click beside a box lets go of something. Otherwise it is there to place or to choose something.
@@ -648,7 +821,8 @@ impl Canvas {
     pub fn placing_note(&self, tool: &Tool) -> Option<String> {
         let transforming = self.transforming.as_ref();
         let is_kept_back = self.is_kept_back && self.edited(tool).is_some()
-            || transforming.is_some_and(|transforming| transforming.is_kept_back);
+            || transforming.is_some_and(|transforming| transforming.is_kept_back)
+            || self.part.as_ref().is_some_and(PartInHand::is_kept_back);
         let kept_back = "There is no room for it there, so it stays at the last place that holds it";
         let lost = transforming.and_then(Transforming::lost).map(|lost| (lost * 100.0).ceil());
         let lost = lost.map(|lost| format!("{lost} % of the paint finds no surface here and is cut off when put down"));
@@ -754,6 +928,18 @@ impl Canvas {
         let of = |layer: usize| self.document.layers()[layer].object().map(|object| PlacedBox::of(object));
         let is_here = |layer| chosen.contains(&layer) && of(layer).is_some_and(|object| object.target() == target);
         let on_object = place.and_then(|place| self.object_at(model, target, &place, is_here));
+        if let Some(start) = self.part.as_ref().and_then(PartInHand::held).filter(|_| tool.kind == Kind::Transform) {
+            let grip = if hold == Hold::Bring {
+                (start.target() == target).then(|| to_the_pointer(start))
+            } else {
+                let place = place.map(|place| start.place_and_lean(&scene!(self, model, display), &place));
+                self.handles(tool, target, sight).and_then(|handles| handles.grip(start, at, place))
+            };
+            if grip.is_some() {
+                self.ensure_chosen_shown()?;
+            }
+            return Ok(grip.map(|grip| Action::Part { grip, moved: None }));
+        }
         let Some(leading) = self.leading(tool) else {
             let Some(transforming) = &self.transforming else { return Ok(None) };
             // a text that goes along can be grabbed too
@@ -903,10 +1089,7 @@ impl Canvas {
         tool: &mut Tool,
         all: Vec<(usize, Placed)>,
     ) -> Result<()> {
-        ensure!(
-            all.iter().all(|(_, object)| object.view == view_for(display, &object.lie)),
-            "Other parts of the model are shown than when this was placed: choose which are right first"
-        );
+        all.iter().try_for_each(|(_, object)| ensure_view(display, object))?;
         self.put(model, display, tool, all)
     }
 
@@ -939,8 +1122,15 @@ impl Canvas {
         sight: &Sight<'_>,
         is_still: bool,
     ) {
-        let has_object = placing::leading(&self.document, Kind::Transform).is_some();
-        if has_object || self.is_painting() || !self.document.is_settled() && !self.is_transforming() {
+        if self.is_painting() || !self.document.is_settled() && !self.is_transforming() {
+            return;
+        }
+        self.part.take_if(|part| !part.is_current(&self.document));
+        match &mut self.part {
+            Some(part) => part.look_from(sight),
+            None => self.part = self.selected_part(model, display, sight),
+        }
+        if placing::leading(&self.document, Kind::Transform).is_some() {
             return;
         }
         self.transforming.take_if(|transforming| !transforming.is_current(&self.document));
@@ -948,18 +1138,35 @@ impl Canvas {
         transforming.look_from(&scene!(self, model, display), target, sight, is_still);
     }
 
+    /// Of the chosen picture, if it is the only layer that is chosen.
+    fn selected_part(&self, model: &Model, display: &Display, sight: &Sight<'_>) -> Option<PartInHand> {
+        let (selection, number) = (self.document.selection()?, self.document.active());
+        let layer = &self.document.layers()[number];
+        let (object, picture) = picture_of(layer).filter(|_| self.document.chosen().len() == 1)?;
+        ensure_view(display, object).ok()?;
+        let scene = scene!(self, model, display);
+        let mask = |size| placing::mask_on(&scene, &self.textures, object, size, selection);
+        Some(PartInHand::new((number, layer), selection, (object, picture), sight, mask))
+    }
+
+    /// Whether the transform tool moves only the selected part of a picture.
+    pub fn has_part(&self) -> bool {
+        self.part.as_ref().is_some_and(PartInHand::has_part)
+    }
+
     /// Whether paint has been moved by the transform tool and not been put down yet.
     pub fn is_transforming(&self) -> bool {
-        self.transforming.as_ref().is_some_and(|transforming| transforming.placement.is_some())
+        self.placement().is_some()
     }
 
     /// Whether the transform tool has something to work on.
     pub fn has_transformable_paint(&self) -> bool {
-        self.transforming.as_ref().is_some_and(Transforming::has_paint)
+        self.has_part() || self.transforming.as_ref().is_some_and(Transforming::has_paint)
     }
 
     pub fn placement(&self) -> Option<Placement> {
-        self.transforming.as_ref()?.placement
+        let part = self.part.as_ref().and_then(PartInHand::placement);
+        part.or(self.transforming.as_ref().and_then(|transforming| transforming.placement))
     }
 
     /// The box that the tool in hand moves.
@@ -970,12 +1177,18 @@ impl Canvas {
         if let Some(object) = self.edited(tool) {
             return Some(PlacedBox::of(object)).filter(|object| object.target() == target)?.handles(sight);
         }
-        self.transforming.as_ref().filter(|_| tool.kind == Kind::Transform)?.handles(target, sight)
+        if tool.kind != Kind::Transform {
+            return None;
+        }
+        if let Some(part) = self.part.as_ref().and_then(PartInHand::held) {
+            return part.handles(sight).filter(|_| part.target() == target);
+        }
+        self.transforming.as_ref()?.handles(target, sight)
     }
 
     /// The boxes of the others that are chosen with the one that has the handles.
     pub fn others(&self, tool: &Tool, target: Target, sight: &Sight<'_>) -> Vec<Handles> {
-        if !self.has_in_hand(tool) {
+        if !self.has_in_hand(tool) || tool.kind == Kind::Transform && self.has_part() {
             return Vec::new();
         }
         let leading = self.leading(tool);
@@ -995,6 +1208,15 @@ impl Canvas {
         change: impl FnOnce(&mut Placement),
     ) -> Result<()> {
         self.ensure_chosen_shown()?;
+        if let Some(part) = self.part.as_mut().filter(|part| part.has_part() && self.action.is_none()) {
+            let Some(mut to) = part.held() else { return Ok(()) };
+            change(&mut to);
+            let scene = scene!(self, model, display);
+            part.put(&mut self.document, to, true, |object, image| {
+                placing::laid(&scene, &self.textures, object, image)
+            });
+            return Ok(());
+        }
         self.ensure_drawable(tool)?;
         if let Some(transforming) = self.transforming.as_mut().filter(|_| self.action.is_none()) {
             let target = transforming.target(tool.transform_on_texture, shown_slot);
@@ -1011,6 +1233,9 @@ impl Canvas {
         if let Some(transforming) = self.transforming.take() {
             transforming.apply(&mut self.document);
         }
+        if let Some(part) = self.part.take() {
+            part.apply(&mut self.document);
+        }
     }
 
     /// Puts it back where it was.
@@ -1018,6 +1243,9 @@ impl Canvas {
         self.end_action();
         if let Some(transforming) = self.transforming.take() {
             transforming.cancel(&mut self.document);
+        }
+        if let Some(part) = self.part.take() {
+            part.cancel(&mut self.document);
         }
     }
 
@@ -1043,12 +1271,29 @@ impl Canvas {
         texts.into_iter().try_for_each(|font| tool.placing.fonts.ensure_installed(font))
     }
 
-    /// Takes the selected paint off the chosen layers.
-    pub fn delete_selected(&mut self) -> Result<()> {
+    /// Takes the selected paint off the chosen layers, and what is selected of pictures out of those.
+    pub fn delete_selected(&mut self, model: &Model, display: &Display, tool: &mut Tool) -> Result<()> {
         self.settle();
         self.ensure_chosen_shown()?;
-        self.document.chosen().into_iter().try_for_each(|layer| ensure_paint(&self.document.layers()[layer]))?;
-        ensure!(self.document.delete_selected(), "There is no paint on what is chosen, within the selection");
+        let (chosen, layers) = (self.document.chosen(), self.document.layers());
+        chosen.iter().try_for_each(|&layer| ensure_paint(&layers[layer], true))?;
+        let scene = scene!(self, model, display);
+        let mut cut = Vec::new();
+        for (layer, (object, picture)) in chosen.iter().filter_map(|&layer| Some((layer, picture_of(&layers[layer])?)))
+        {
+            ensure_view(display, object)?;
+            let Some(selection) = self.document.selection() else { continue };
+            let (mut sheet, _, size) = sheet_of(picture)?;
+            if sheet.delete(&placing::mask_on(&scene, &self.textures, object, size, selection)) {
+                let content = Content::Picture(repainted(&picture.name, &sheet.pixels(), size));
+                cut.push((layer, Placed { content, ..Placed::clone(object) }));
+            }
+        }
+        let is_any = !cut.is_empty();
+        self.put(model, display, tool, cut)?;
+        let is_any = self.document.delete_selected() || is_any;
+        self.document.commit();
+        ensure!(is_any, "There is no paint on what is chosen, within the selection");
         Ok(())
     }
 
@@ -1117,7 +1362,8 @@ impl Canvas {
     fn end_action(&mut self) {
         match self.action.take() {
             Some(Action::Stroke(active)) => active.finish(&mut self.document),
-            Some(Action::Object { .. }) => self.document.commit(),
+            Some(Action::PictureStroke(stroke)) => stroke.finish(&mut self.document),
+            Some(Action::Object { .. } | Action::Triangles { .. }) => self.document.commit(),
             // it may have given a text its colour
             Some(Action::Pick) if !self.is_transforming() => self.document.commit(),
             _ => {}
@@ -1152,6 +1398,12 @@ impl Canvas {
 /// What a text or picture that lies there remembers of the display.
 fn view_for(display: &Display, lie: &Lie) -> serde_json::Value {
     if lie.slot.is_some() { serde_json::Value::Null } else { display.shown() }
+}
+
+/// The places that a texel shows, on shown parts, and the way they face.
+fn on_model(scene: &Scene<'_>, slot: usize, texel: Vec2) -> Vec<(Vec3, Vec3)> {
+    let lifted = scene.surface.lift(slot, texel, 1.0, |number| scene.shows(number));
+    lifted.into_iter().map(|lifted| (lifted.centre, lifted.normal)).collect()
 }
 
 /// The slot and the pixel of its texture; `None` beside the texture and on parts without a slot.

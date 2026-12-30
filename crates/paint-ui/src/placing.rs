@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec3};
-use paint_core::{Alignment, Content, Document, Image, Lie, Picture, Placed, Rendered, Surface, Text, render};
+use paint_core::{
+    Alignment, Content, Document, Image, Lie, Picture, PictureMask, Placed, Rendered, Selection, Surface, Text, render,
+    selected_on,
+};
 
-use crate::bvh::Ray;
 use crate::canvas::{Kind, Place, Target};
 use crate::lettering::Fonts;
 use crate::model::Model;
@@ -19,8 +21,6 @@ use crate::transforming::{Handles, Held};
 pub const SIZES: std::ops::RangeInclusive<f32> = 0.005..=10.0;
 /// It reaches this far before and behind the plane of its box, in metres or as a share of its diagonal, whichever is more.
 const DEPTH: (f32, f32) = (0.05, 0.25);
-/// Metres. What lies this close over a place is not in the way.
-const NOT_HIDING: f32 = 0.002;
 /// Letters are drawn with this many pixels for a texel, at least, so that they stay sharp however they are turned.
 const PIXELS_PER_TEXEL: f32 = 2.0;
 /// Characters of a text that name its layer.
@@ -136,7 +136,7 @@ impl PlacedBox {
     }
 
     /// How far it reaches before and behind its plane.
-    fn depth(&self) -> f32 {
+    pub fn depth(&self) -> f32 {
         DEPTH.0.max(self.extent.length() * self.lie.size * DEPTH.1)
     }
 
@@ -458,18 +458,44 @@ impl Placer {
             return Ok(Rendered { tiles: Vec::new(), is_shared: false });
         };
         object.extent = image.extent();
-        if let Some(slot) = object.lie.slot {
-            return Ok(render(textures, &object.lie, &image, 1.0, |_, _| vec![2 * slot, 2 * slot + 1], |_, _, _| true));
-        }
-        let depth = PlacedBox::of(object).depth();
-        let is_lit = |lie: &Lie, place: Vec3, height: f32| {
-            let ray = Ray { origin: place + lie.facing * NOT_HIDING, direction: lie.facing };
-            let hit = scene.model.pick(ray, scene.display);
-            hit.is_none_or(|hit| hit.distance > depth - height)
-        };
-        let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
-        Ok(render(scene.surface, &object.lie, &image, depth, triangles, is_lit))
+        Ok(laid(scene, textures, object, &image))
     }
+}
+
+/// An image where something lies. Its extent must be that of the image.
+pub fn laid(scene: &Scene<'_>, textures: &Surface, object: &Placed, image: &Image) -> Rendered {
+    if let Some(slot) = object.lie.slot {
+        return render(textures, &object.lie, image, 1.0, |_, _| vec![2 * slot, 2 * slot + 1], |_, _, _, _| true);
+    }
+    let depth = PlacedBox::of(object).depth();
+    let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
+    render(scene.surface, &object.lie, image, depth, triangles, is_lit(scene, depth))
+}
+
+/// What a selection selects of a picture. `size`: of that, in pixels.
+pub fn mask_on(
+    scene: &Scene<'_>,
+    textures: &Surface,
+    object: &Placed,
+    size: [u32; 2],
+    selection: &Selection,
+) -> PictureMask {
+    let lie = &object.lie;
+    if let Some(mask) = selection.mask_on(lie).filter(|mask| mask.size() == size) {
+        return mask.clone();
+    }
+    if let Some(slot) = lie.slot {
+        let triangles = |_: &Lie, _| vec![2 * slot, 2 * slot + 1];
+        return selected_on(textures, lie, size, selection, 1.0, triangles, |_, _, _, _| true);
+    }
+    let depth = PlacedBox::of(object).depth();
+    let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
+    selected_on(scene.surface, lie, size, selection, depth, triangles, is_lit(scene, depth))
+}
+
+/// Whether what is thrown from so far away gets to a place with this height over the middle.
+fn is_lit(scene: &Scene<'_>, depth: f32) -> impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync {
+    move |lie, place, height, normal| scene.is_reached((place, normal), lie.facing, depth - height, depth + height)
 }
 
 /// The layer with the text or picture that a tool changes: the active one, or else the topmost that is chosen with it.

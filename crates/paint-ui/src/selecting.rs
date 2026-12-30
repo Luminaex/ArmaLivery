@@ -22,6 +22,7 @@ pub enum Shape {
     Rectangle,
     Lasso,
     Island,
+    Triangle,
     Colour,
 }
 

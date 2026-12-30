@@ -15,7 +15,9 @@ use eframe::egui::{
 };
 use eframe::wgpu;
 use glam::Vec3;
-use paint_core::{Blend, BuiltIn, Content, Document, Lie, OutlineEffect, Picture, Pixel, Placed, ShadowEffect, Text};
+use paint_core::{
+    Beam, Blend, BuiltIn, Combine, Content, Document, Lie, OutlineEffect, Picture, Pixel, Placed, ShadowEffect, Text,
+};
 use rayon::prelude::*;
 
 use crate::app::{App, OpenVehicle, Panels};
@@ -40,7 +42,7 @@ use crate::vehicle::Vehicle;
 use crate::{family, layouts, live, steam, textures, turntable};
 use paint_ui::selecting::Shape;
 use paint_ui::testing::OffScreen;
-use paint_ui::transforming::Placement;
+use paint_ui::transforming::{Held, Placement};
 
 fn catalogue() -> Catalogue {
     Catalogue::load(GameFiles::index(&steam::find_arma().unwrap(), index()).unwrap()).unwrap()
@@ -499,6 +501,7 @@ fn sends_paint_to_a_test_mission() {
         }
     }
     let mut window = Window::open_in("B_GEN_Van_02_vehicle_F", base.clone());
+    let ctx = window.ctx.clone();
     let picture = |window: &mut Window, name: &str| {
         (0..12).for_each(|_| window.frame(vec![]));
         window.screen.save(&base.with_extension(name));
@@ -523,7 +526,7 @@ fn sends_paint_to_a_test_mission() {
     let live = documents.join("Arma 3 - Other Profiles/Tester/missions/ArmaLivery_live_test.VR/live");
     let manifest = fs::read_to_string(live.join("manifest_1.txt")).unwrap();
     println!("{manifest}");
-    assert!(manifest.starts_with(r#"["vehicle","B_GEN_Van_02_vehicle_F",[[0,"live\1_0_"#));
+    assert!(manifest.starts_with(r#"[["B_GEN_Van_02_vehicle_F 0","vehicle","B_GEN_Van_02_vehicle_F",""#));
     let look = flat(&window);
     for (slot, file) in manifest.split('"').filter_map(|word| word.strip_prefix("live\\")).enumerate() {
         let texture = Paa::parse(&fs::read(live.join(file)).unwrap()).unwrap().decode(0).unwrap();
@@ -541,6 +544,40 @@ fn sends_paint_to_a_test_mission() {
     assert!(manifest.contains(r##"[0,"#reset"],[1,"#reset"]"##) && !manifest.contains(".paa"));
     window.click(pos2(494.0, 568.0));
     assert_eq!(window.panels().notice, None);
+
+    // whatever is open goes along
+    let painted = flat(&window);
+    for class in ["B_GEN_Van_02_vehicle_F", "B_Heli_Transport_01_F", "U_B_CombatUniform_mcam", "B_AssaultPack_khk"] {
+        window.panels().request(&ctx, Next::OpenClass(class.into()));
+        window.wait();
+        if class.ends_with("vehicle_F") {
+            window.drag(pos2(494.0, 568.0), pos2(661.0, 690.0));
+            assert!(flat(&window) != painted);
+        }
+    }
+    window.click_label("Send to game");
+    window.wait();
+    assert!(window.panels().notice.as_ref().is_some_and(|notice| notice.starts_with("Sent 5 tabs.")));
+    let manifest = fs::read_to_string(live.join("manifest_3.txt")).unwrap();
+    println!("{manifest}");
+    for start in [
+        r#"[["B_GEN_Van_02_vehicle_F 0","vehicle","#,
+        r#"["B_GEN_Van_02_vehicle_F 1","vehicle","#,
+        r#"["B_Heli_Transport_01_F 0","vehicle","#,
+        r#"["U_B_CombatUniform_mcam 0","uniform","#,
+        r#"["B_AssaultPack_khk 0","backpack","#,
+    ] {
+        assert!(manifest.contains(start), "{start}");
+    }
+    assert!(["3_0_0_", "3_1_0_"].iter().all(|file| manifest.contains(file)), "each has its own paint");
+    picture(&mut window, "4_all.png");
+    while window.panels().tabs().count() > 1 {
+        window.panels().close_tab(1);
+    }
+    window.click_label("Send to game");
+    window.wait();
+    let manifest = fs::read_to_string(live.join("manifest_4.txt")).unwrap();
+    assert!(manifest.contains("vehicle_F 0") && !manifest.contains("vehicle_F 1") && !manifest.contains("Heli"));
 
     // the settings can change it
     window.click_label("File");
@@ -660,12 +697,9 @@ fn paints_the_squad_logo() {
         code.contains(r#"this setObjectTexture ["clan", "textures\b_heli_transport_01_f_clan_ca.paa"];"#),
         "{code}"
     );
-    let vehicle = window.opened().vehicle.clone();
-    let document = &window.opened().canvas.document;
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
-    drop(vehicle);
+    live::send(&sent, &[live::Item::of(window.opened())]).unwrap();
     let manifest = sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt");
-    assert!(fs::read_to_string(manifest).unwrap().contains(r#"["clan","live\1_clan_ca.paa"]"#));
+    assert!(fs::read_to_string(manifest).unwrap().contains(r#"["clan","live\1_0_clan_ca.paa"]"#));
 
     let painted = flat(&window);
     let project = folder.join("logo.armalivery");
@@ -1688,6 +1722,514 @@ fn puts_texts_and_pictures_on_real_vehicles() {
     }
 }
 
+/// With a part of a large picture selected the transform tool has only that part in hand, at once and in both views. The rest
+/// stays, and no pixel is lost. Pictures go to `%TEMP%\ArmaLiveryScratch\part`.
+#[test]
+#[ignore = "reads the installed game"]
+fn the_selected_part_of_a_picture_is_moved() {
+    const SIDE: u32 = 500;
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("part");
+    fs::create_dir_all(&folder).unwrap();
+    // each pixel says where it was at first
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, SIDE, SIDE);
+    encoder.set_color(png::ColorType::Rgba);
+    let pixels = (0..SIDE * SIDE).flat_map(|i| {
+        let (x, y) = (i % SIDE, i / SIDE);
+        [(x % 256) as u8, (y % 256) as u8, (x / 256 * 16 + y / 256 * 160) as u8, 255]
+    });
+    encoder.write_header().unwrap().write_image_data(&pixels.collect::<Vec<_>>()).unwrap();
+    let marked = Picture { name: "marked.png".into(), file: Arc::new(file) };
+    let first_place = |pixel: Pixel| {
+        let high = i32::from(pixel[2]);
+        [i32::from(pixel[0]) + high % 160 / 16 * 256, i32::from(pixel[1]) + high / 160 * 256]
+    };
+
+    let object = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        document.layers()[document.active()].object().unwrap().clone()
+    };
+    let content = |window: &Window| {
+        let Content::Picture(picture) = &object(window).content else { panic!("no picture") };
+        paint_ui::lettering::decode_png(&picture.file).unwrap()
+    };
+    // how far the pixels are from where they were at first, and how many are so far away
+    let shifts = |window: &Window| {
+        let (pixels, [width, _]) = content(window);
+        let mut shifts = BTreeMap::<[i32; 2], usize>::new();
+        for (i, &pixel) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
+            let ([x, y], width) = (first_place(pixel), width as i32);
+            *shifts.entry([i as i32 % width - x, i as i32 / width - y]).or_default() += 1;
+        }
+        // on the edge of what is selected two of them are mixed
+        shifts.retain(|_, count| *count > 500);
+        shifts
+    };
+    let shot = |window: &mut Window, name: String| {
+        (0..3).for_each(|_| window.frame(vec![]));
+        window.screen.save(&folder.join(format!("{name}.png")));
+    };
+    let all = (SIDE * SIDE) as usize;
+
+    for (class, on, view, size, turn, flips, both_sides) in [
+        ("B_Heli_Transport_01_F", pos2(494.0, 540.0), View::Left, 2.5, 0.0, [false; 2], false),
+        ("B_GEN_Van_02_vehicle_F", pos2(494.0, 568.0), View::Right, 0.8, 0.3, [true, false], true),
+    ] {
+        let mut window = Window::open(class);
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![]);
+        (window.panels().tool.placing.picture, window.panels().tool.placing.picture_size) =
+            (Some(marked.clone()), size);
+        window.key(Key::P, Modifiers::NONE);
+        window.click(on);
+        window.change_object(|object| {
+            (object.lie.turn, object.lie.flips, object.lie.both_sides) = (turn, flips, both_sides);
+        });
+        let (placed, as_placed) = (object(&window), flat(&window));
+        let lie = placed.lie;
+        window
+            .panels()
+            .open
+            .as_mut()
+            .unwrap()
+            .model_view
+            .camera
+            .frame(lie.centre - size / 2.0, lie.centre + size / 2.0);
+        window.frame(vec![]);
+
+        // select and then transform, with nothing done to the picture before
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Rectangle;
+        window.drag(pos2(500.0, 440.0), pos2(560.0, 500.0));
+        shot(&mut window, format!("{class}_0_selected"));
+        window.key(Key::T, Modifiers::NONE);
+        shot(&mut window, format!("{class}_1_box"));
+        assert!(window.opened().canvas.has_part() && !window.opened().canvas.is_transforming());
+        let start = Instant::now();
+        window.drag(pos2(530.0, 470.0), pos2(580.0, 520.0));
+        println!("{class}: 13 frames of moving in {:?}", start.elapsed());
+        assert_eq!(window.panels().error, None);
+        assert!(window.opened().canvas.is_transforming());
+        shot(&mut window, format!("{class}_2_moved"));
+        window.key(Key::Enter, Modifiers::NONE);
+        assert!(!window.opened().canvas.is_transforming() && window.opened().canvas.document.is_settled());
+        let moved = shifts(&window);
+        println!("{class}: {moved:?}");
+        assert!(moved.len() == 2 && object(&window).lie == lie);
+        let (&way, &count) = moved.iter().find(|(way, _)| **way != [0, 0]).unwrap();
+        assert!((1000..all / 4).contains(&count) && moved[&[0, 0]] >= all - 2 * count - 500, "{way:?}");
+        let after = flat(&window);
+        assert!(after != as_placed);
+
+        // the selection went along: what is deleted now is what was moved
+        window.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(shifts(&window), BTreeMap::from([([0, 0], moved[&[0, 0]])]));
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert!(flat(&window) == after);
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert!(object(&window) == placed && flat(&window) == as_placed, "one step");
+
+        // out over the edge the picture grows, and what was there stays where it was
+        window.drag(pos2(530.0, 470.0), pos2(330.0, 470.0));
+        window.key(Key::Enter, Modifiers::NONE);
+        shot(&mut window, format!("{class}_3_outside"));
+        let (out, (_, grown)) = (shifts(&window), content(&window));
+        println!("{class}: {out:?} {grown:?}");
+        assert!(
+            grown[0] > SIDE && out.len() == 2 && out.values().sum::<usize>() >= all - count - 500,
+            "nothing is lost"
+        );
+        let stays = out.iter().max_by_key(|(_, count)| **count).map(|(way, _)| *way).unwrap();
+        let place =
+            |lie: &Lie, size, [x, y]: [i32; 2]| Beam::new(lie, size).place_of(glam::Vec2::new(x as f32, y as f32));
+        let (was, is) =
+            (place(&lie, [SIDE; 2], [7, 9]), place(&object(&window).lie, grown, [7 + stays[0], 9 + stays[1]]));
+        assert!(was.distance(is) < 1e-4, "{was} {is}");
+
+        // it is saved like that, and the selected part can be turned, scaled and flipped by the numbers
+        let project = std::env::temp_dir().join("ArmaLiveryScratch").join("part").join(format!("{class}.armalivery"));
+        let ctx = window.ctx.clone();
+        window.panels().save_to(&ctx, project.clone(), None);
+        window.wait();
+        let saved = flat(&window);
+        window.change_transform(|part| (part.turn, part.scale, part.flips) = (0.5, 1.5, [true, false]));
+        assert!(flat(&window) != saved);
+        shot(&mut window, format!("{class}_4_turned"));
+        window.key(Key::Escape, Modifiers::NONE);
+        assert!(flat(&window) == saved && window.opened().canvas.document.is_settled());
+        window.reopen(&project);
+        window.wait();
+        assert!(flat(&window) == saved && content(&window).1 == grown);
+
+        // with nothing selected it is the whole picture again
+        window.change(|document| document.select(None));
+        window.key(Key::T, Modifiers::NONE);
+        window.frame(vec![]);
+        let before = object(&window);
+        window.change_object(|object| object.lie.turn += 0.1);
+        assert!(object(&window).content == before.content && !window.opened().canvas.has_part());
+    }
+
+    // flat on a texture, in the UV view
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let on = pos2(1310.0, 360.0);
+    window.panels().tool.placing.picture = Some(marked);
+    window.panels().tool.placing.picture_size = 0.8;
+    window.key(Key::P, Modifiers::NONE);
+    window.click(on);
+    let lie = object(&window).lie;
+    assert!(lie.slot.is_some());
+    window.key(Key::M, Modifiers::NONE);
+    window.panels().tool.select.shape = Shape::Rectangle;
+    window.drag(on - vec2(12.0, 12.0), on + vec2(12.0, 12.0));
+    window.key(Key::T, Modifiers::NONE);
+    window.frame(vec![]);
+    assert!(window.opened().canvas.has_part());
+    window.drag(on, on + vec2(30.0, 10.0));
+    window.key(Key::Enter, Modifiers::NONE);
+    shot(&mut window, "uv".into());
+    let moved = shifts(&window);
+    println!("UV: {moved:?}");
+    assert!(moved.len() == 2 && window.panels().error.is_none());
+}
+
+/// The underside of the Ghost Hawk's engine housing is a ledge over the doors. A picture and paint that lie across it cover
+/// it too, but not the belly, which has nothing behind it. Pictures go to
+/// `%TEMP%\ArmaLiveryScratch\ledge`.
+#[test]
+#[ignore = "reads the installed game"]
+fn what_lies_across_a_ledge_covers_it() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("ledge");
+    fs::create_dir_all(&folder).unwrap();
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, 64, 64);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header().unwrap().write_image_data(&[255, 0, 0, 255].repeat(64 * 64)).unwrap();
+    let red = Picture { name: "red.png".into(), file: Arc::new(file) };
+    // the shares that are red of the ledge and of the belly, of what lies in a square
+    let shares = |window: &Window, centre: Vec3, facing: Vec3, size: f32| {
+        let (textures, model) = (flat(window), &window.opened().vehicle);
+        let (mesh, axes) = (
+            &model.mesh,
+            Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides: false }.axes(),
+        );
+        let mut sums = [[0.0_f32; 2]; 2];
+        for triangle in 0..mesh.triangles.len() {
+            let Some(slot) = mesh.group_of(triangle).slot.filter(|&slot| slot == 0) else { continue };
+            let (normal, corners, uvs) = (mesh.normal(triangle), mesh.corners(triangle), mesh.corner_uvs(triangle));
+            for [v, w] in
+                (0..400).map(|i| [i % 20, i / 20].map(|i| (i as f32 + 0.5) / 20.0)).filter(|[v, w]| v + w < 1.0)
+            {
+                let place = corners[0] + (corners[1] - corners[0]) * v + (corners[2] - corners[0]) * w;
+                let within = axes.transpose() * (place - centre);
+                if within.truncate().abs().max_element() > size / 2.0 - 0.03 {
+                    continue;
+                }
+                let part = match place.y {
+                    2.05..2.3 if normal.y < -0.9 && within.z.abs() < size / 4.0 => 0,
+                    ..0.8 if normal.y < -0.9 => 1,
+                    _ => continue,
+                };
+                let uv = (uvs[0] + (uvs[1] - uvs[0]) * v + (uvs[2] - uvs[0]) * w).fract_gl();
+                let [width, height] = model.slots[slot].size;
+                let at = (uv.y * height as f32) as usize * width as usize + (uv.x * width as f32) as usize;
+                let area = (corners[1] - corners[0]).cross(corners[2] - corners[0]).length();
+                sums[part][0] += area;
+                sums[part][1] += if textures[slot][at] == [255, 0, 0, 255] { area } else { 0.0 };
+            }
+        }
+        sums.map(|[all, red]| red / all.max(1e-9))
+    };
+    for (view, x) in [(View::Left, 494.0), (View::Left, 560.0), (View::Right, 494.0), (View::Right, 560.0)] {
+        let mut window = Window::open("B_Heli_Transport_01_F");
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![]);
+        (window.panels().tool.placing.picture, window.panels().tool.placing.picture_size) = (Some(red.clone()), 2.5);
+        window.key(Key::P, Modifiers::NONE);
+        window.click(pos2(x, 540.0));
+        let lie = {
+            let document = &window.opened().canvas.document;
+            document.layers()[document.active()].object().unwrap().lie
+        };
+        let [ledge, belly] = shares(&window, lie.centre, lie.facing, 2.5);
+        println!("{view:?} {x}: ledge {ledge:.3}, belly {belly:.3}");
+        window.screen.save(&folder.join(format!("{view:?}_{x}.png")));
+        assert!(ledge > 0.85 && belly < 0.05);
+
+        // the same as paint, from the lower hull
+        window.key(Key::Z, Modifiers::COMMAND);
+        window.panels().tool.placing.picture_size = 1.0;
+        window.click(pos2(x, 568.0));
+        window.change(Document::turn_into_paint);
+        window.key(Key::T, Modifiers::NONE);
+        window.frame(vec![]);
+        window.drag(pos2(x, 568.0), pos2(x, 532.0));
+        let (centre, facing) = window.opened().canvas.placement().unwrap().middle();
+        window.key(Key::Enter, Modifiers::NONE);
+        let [ledge, belly] = shares(&window, centre, facing, 1.0);
+        println!("  paint: ledge {ledge:.3}");
+        window.screen.save(&folder.join(format!("{view:?}_{x}_paint.png")));
+        assert_eq!(window.panels().error, None);
+        assert!(belly < 0.05);
+    }
+}
+
+/// Parts of a placed picture are selected and deleted, and it is painted on, in both views, turned and on curved surfaces. It
+/// stays a picture that can be moved and scaled, also after it was saved and opened. Pictures go to
+/// `%TEMP%\ArmaLiveryScratch\editing`.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_placed_picture_is_edited() {
+    const SIDES: [u32; 2] = [400, 240];
+    const WHITE: Pixel = [255; 4];
+    const BLUE: Pixel = [20, 40, 160, 255];
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("editing");
+    fs::create_dir_all(&folder).unwrap();
+    let picture = |window: &mut Window, name: &str| {
+        (0..3).for_each(|_| window.frame(vec![]));
+        window.screen.save(&folder.join(format!("{name}.png")));
+    };
+    // on white: a blue frame round a white field with a red bar in it
+    let pixel = |i: u32| -> Pixel {
+        let (x, y) = (i % SIDES[0], i / SIDES[0]);
+        match (x.min(SIDES[0] - 1 - x)).min(y.min(SIDES[1] - 1 - y)) {
+            40..60 => BLUE,
+            90.. => [200, 0, 0, 255],
+            _ => WHITE,
+        }
+    };
+    let logo = |scale: u32| {
+        let mut file = Vec::new();
+        let sides = SIDES.map(|side| side * scale);
+        let mut encoder = png::Encoder::new(&mut file, sides[0], sides[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        let pixels =
+            (0..sides[0] * sides[1]).flat_map(|i| pixel(i / sides[0] / scale * SIDES[0] + i % sides[0] / scale));
+        encoder.write_header().unwrap().write_image_data(&pixels.collect::<Vec<_>>()).unwrap();
+        Picture { name: "logo.png".into(), file: Arc::new(file) }
+    };
+    let object = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        document.layers()[document.active()].object().unwrap().clone()
+    };
+    let at = |window: &Window, [x, y]: [u32; 2]| {
+        let Content::Picture(picture) = &object(window).content else { panic!("no picture") };
+        let (pixels, size) = paint_ui::lettering::decode_png(&picture.file).unwrap();
+        pixels[(y * size[1] / SIDES[1] * size[0] + x * size[0] / SIDES[0]) as usize]
+    };
+    // where the 3D view shows a pixel of the picture
+    let seen = |window: &mut Window, around: Pos2, wanted: [u32; 2]| {
+        let lie = object(window).lie;
+        let mut best = (f32::INFINITY, around);
+        for step in [50, 10, 3] {
+            let middle = best.1;
+            for (x, y) in (-5..=5).flat_map(|y| (-5..=5).map(move |x| (x * step, y * step))) {
+                let pos = middle + vec2(x as f32, y as f32);
+                (0..2).for_each(|_| window.frame(vec![Event::PointerMoved(pos)]));
+                let Some(hover) = window.opened().hover.clone() else { continue };
+                let mesh = &window.opened().vehicle.mesh;
+                let ([a, b, c], corners) = (mesh.corner_uvs(hover.triangles[0]), mesh.corners(hover.triangles[0]));
+                let area = (b - a).perp_dot(c - a);
+                // the triangle may lie on a repeat of the texture
+                let uv = hover.uv + ((a + b + c) / 3.0 - hover.uv).round() - a;
+                let (v, w) = (uv.perp_dot(c - a) / area, (b - a).perp_dot(uv) / area);
+                let place = corners[0] + (corners[1] - corners[0]) * v + (corners[2] - corners[0]) * w;
+                let (pixel, _) = Beam::new(&lie, SIDES).pixel_at(place);
+                let distance = pixel.distance(glam::Vec2::new(wanted[0] as f32, wanted[1] as f32));
+                if distance < best.0 {
+                    best = (distance, pos);
+                }
+            }
+        }
+        assert!(best.0 < 12.0, "{wanted:?} is not to be seen: {best:?}");
+        best.1
+    };
+    let look_from = |window: &mut Window, view| {
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![]);
+    };
+
+    for (class, on, view, turn, scale) in [
+        ("B_GEN_Van_02_vehicle_F", pos2(494.0, 568.0), View::Right, 0.3, 1),
+        ("C_Hatchback_01_sport_F", pos2(560.0, 560.0), View::FrontCorner, -0.2, 4),
+        ("B_Heli_Transport_01_F", pos2(494.0, 563.0), View::Right, 0.0, 1),
+        ("U_B_CombatUniform_mcam", pos2(547.0, 376.0), View::Front, 0.1, 1),
+    ] {
+        let mut window = Window::open(class);
+        look_from(&mut window, view);
+        window.panels().tool.placing.picture = Some(logo(scale));
+        window.panels().tool.placing.picture_size = if class.starts_with("U_") { 0.15 } else { 0.4 };
+        window.key(Key::P, Modifiers::NONE);
+        window.click(on);
+        assert_eq!(window.panels().error, None);
+        window.change_object(|object| object.lie.turn = turn);
+        let (placed, as_placed) = (object(&window), flat(&window));
+        let (middle, half) = (placed.lie.centre, placed.lie.size * 0.7);
+        window.panels().open.as_mut().unwrap().model_view.camera.frame(middle - half, middle + half);
+        window.frame(vec![]);
+        let on = pos2(546.0, 507.0);
+        let corner = seen(&mut window, on, [15, 15]);
+        let field = seen(&mut window, on, [75, 120]);
+        picture(&mut window, &format!("{class}_0_placed"));
+
+        // the white background goes with a click and a key, and the white field stays
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Colour;
+        window.click(corner);
+        assert_eq!(window.panels().error, None);
+        picture(&mut window, &format!("{class}_1_selected"));
+        let start = Instant::now();
+        window.key(Key::Delete, Modifiers::NONE);
+        println!("{class}: deleted in {:?}", start.elapsed());
+        assert_eq!(window.panels().error, None);
+        let probes = [[5, 5], [390, 230], [50, 120], [75, 120], [200, 120]];
+        assert_eq!(probes.map(|p| at(&window, p)), [[0; 4], [0; 4], BLUE, WHITE, [200, 0, 0, 255]], "{class}");
+        assert_eq!((object(&window).lie, window.opened().canvas.document.layers().len()), (placed.lie, 2));
+        window.change(|document| document.select(None));
+        picture(&mut window, &format!("{class}_2_deleted"));
+
+        // a part of what is there goes with a rectangle on the view
+        let cut = flat(&window);
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Rectangle;
+        window.drag(field - vec2(8.0, 8.0), field + vec2(8.0, 8.0));
+        window.key(Key::Delete, Modifiers::NONE);
+        assert_eq!((window.panels().error.clone(), at(&window, [75, 120])), (None, [0; 4]), "{class}");
+        assert_eq!(at(&window, [200, 120]), [200, 0, 0, 255]);
+        window.key(Key::Z, Modifiers::COMMAND);
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert!(flat(&window) == cut, "one step each");
+
+        // white everywhere, but for what a rectangle takes out of it again
+        while at(&window, [5, 5]) != WHITE {
+            window.key(Key::Z, Modifiers::COMMAND);
+        }
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Colour;
+        window.panels().tool.select.everywhere = true;
+        window.click(corner);
+        window.panels().tool.select.shape = Shape::Rectangle;
+        window.panels().tool.select.combine = Combine::Subtract;
+        window.drag(field - vec2(8.0, 8.0), field + vec2(8.0, 8.0));
+        window.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(window.panels().error, None);
+        let probes = [[5, 5], [325, 120], [75, 120], [50, 120]];
+        assert_eq!(probes.map(|p| at(&window, p)), [[0; 4], [0; 4], WHITE, BLUE], "{class}");
+        window.key(Key::Z, Modifiers::COMMAND);
+        (window.panels().tool.select.combine, window.panels().tool.select.everywhere) = (Combine::Replace, false);
+        window.panels().tool.select.shape = Shape::Colour;
+        window.click(corner);
+        window.key(Key::Delete, Modifiers::NONE);
+        window.change(|document| document.select(None));
+        assert!(flat(&window) == cut);
+
+        // the brush and the eraser change the picture and nothing beside it
+        window.key(Key::B, Modifiers::NONE);
+        (window.panels().tool.colour, window.panels().tool.brush.size) = ([0, 200, 0], 0.03);
+        let green = [0, 200, 0, 255];
+        let middle = seen(&mut window, on, [200, 120]);
+        let start = Instant::now();
+        window.drag(field, middle);
+        println!("  a stroke of 14 frames in {:?}", start.elapsed());
+        assert_eq!(
+            (window.panels().error.clone(), [[75, 120], [200, 120]].map(|p| at(&window, p))),
+            (None, [green; 2])
+        );
+        picture(&mut window, &format!("{class}_3_painted"));
+        let painted = flat(&window);
+        assert!(painted != cut && window.opened().canvas.document.is_settled());
+        window.key(Key::E, Modifiers::NONE);
+        window.click(middle);
+        assert_eq!([[75, 120], [200, 120]].map(|p| at(&window, p)[3]), [255, 0]);
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert!(flat(&window) == painted);
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert!(flat(&window) == cut);
+        window.key(Key::Y, Modifiers::COMMAND);
+        assert!(flat(&window) == painted);
+
+        // one is told that beside it nothing is painted
+        window.panels().tool.brush.size = 0.005;
+        window.click(corner + (corner - middle) * 0.5);
+        let told = window.panels().error.take();
+        assert!(told.as_ref().is_none_or(|told| told.contains("only change the picture itself")), "{told:?}");
+        assert!(flat(&window) == painted);
+
+        // a selection keeps the brush within it
+        window.panels().tool.brush.size = 0.2;
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Colour;
+        let frame = seen(&mut window, on, [50, 120]);
+        window.click(frame);
+        window.key(Key::B, Modifiers::NONE);
+        window.panels().tool.colour = [250, 220, 0];
+        window.click(field);
+        assert_eq!([[50, 120], [75, 120]].map(|p| at(&window, p)), [[250, 220, 0, 255], green]);
+        picture(&mut window, &format!("{class}_4_within"));
+        window.key(Key::Z, Modifiers::COMMAND);
+        window.change(|document| document.select(None));
+
+        // it is still one picture: moved, scaled, and copied with what was done to it
+        window.key(Key::P, Modifiers::NONE);
+        window.panels().tool.hand = Hand::Chosen;
+        window.change_object(|object| object.lie.size *= 0.8);
+        assert_eq!([[5, 5], [75, 120]].map(|p| at(&window, p)), [[0; 4], green]);
+        window.key(Key::Z, Modifiers::COMMAND);
+        window.key(Key::J, Modifiers::COMMAND);
+        assert_eq!(window.opened().canvas.document.layers().len(), 3);
+        assert_eq!(at(&window, [75, 120]), green);
+        window.key(Key::Z, Modifiers::COMMAND);
+        let ctx = window.ctx.clone();
+        let project = folder.join(format!("{class}.armalivery"));
+        window.panels().save_to(&ctx, project.clone(), None);
+        window.wait();
+        window.reopen(&project);
+        window.wait();
+        assert!(flat(&window) == painted);
+        window.change(|document| document.select_layer(1));
+        assert_eq!([[5, 5], [75, 120]].map(|p| at(&window, p)), [[0; 4], green]);
+
+        assert!(as_placed != painted);
+
+        // where it lies on the model it is changed in the UV view as well
+        if class == "C_Hatchback_01_sport_F" {
+            window.key(Key::E, Modifiers::NONE);
+            window.panels().tool.brush.size = 0.03;
+            window.click(pos2(1308.0, 395.0));
+            assert_eq!(window.panels().error, None);
+            assert!(flat(&window) != painted && object(&window).lie == placed.lie);
+            window.key(Key::Z, Modifiers::COMMAND);
+            assert!(flat(&window) == painted);
+        }
+
+        // flat on the texture, in the UV view
+        window.key(Key::P, Modifiers::NONE);
+        window.panels().tool.placing.picture = Some(logo(1));
+        window.panels().tool.hand = Hand::Another;
+        window.frame(vec![]);
+        let there = pos2(1223.0, 322.0);
+        window.click(there);
+        assert_eq!(window.panels().error, None);
+        assert!(object(&window).lie.slot.is_some());
+        window.key(Key::B, Modifiers::NONE);
+        window.panels().tool.brush.size = 0.03;
+        window.panels().tool.colour = [0, 200, 0];
+        window.click(there);
+        assert_eq!((window.panels().error.clone(), at(&window, [200, 120])), (None, green), "{class}");
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Lasso;
+        window.drag_along(&[
+            there + vec2(-6.0, -6.0),
+            there + vec2(6.0, -6.0),
+            there + vec2(6.0, 6.0),
+            there + vec2(-6.0, 6.0),
+        ]);
+        window.key(Key::Delete, Modifiers::NONE);
+        assert_eq!((window.panels().error.clone(), at(&window, [200, 120])[3]), (None, 0), "{class}");
+        picture(&mut window, &format!("{class}_5_flat"));
+    }
+}
+
 /// Several things open at once, each as it was left; copied paint goes from one to another; closing and quitting ask about
 /// what is not saved. Pictures go to `%TEMP%\ArmaLiveryScratch\tabs`.
 #[test]
@@ -1818,6 +2360,84 @@ fn several_things_are_open_in_tabs() {
     assert!(window.opened().vehicle.class == VAN && flat(&window) == painted);
 }
 
+/// A click in the strip counts for the tab that it was on, and for none while a save or a question is pending, even when a
+/// key was pressed in the same moment. A project is only open once, even when its file is gone.
+#[test]
+#[ignore = "reads the installed game"]
+fn each_tab_keeps_to_itself() {
+    let mut window = Window::open("C_Hatchback_01_F");
+    let (ctx, folder) = (window.ctx.clone(), window.panels().places.data.clone());
+    let file = |name: &str| folder.join(format!("{name}.armalivery"));
+    let open_and_save = |window: &mut Window, names: &[&str]| {
+        for name in names {
+            window.panels().request(&ctx, Next::OpenClass("C_Hatchback_01_F".into()));
+            window.wait();
+            window.panels().save_to(&ctx, file(name), None);
+            window.wait();
+        }
+        window.frame(vec![]);
+    };
+    let names =
+        |window: &mut Window| -> Vec<String> { window.panels().tabs().map(|(_, open)| tabs::title(open)).collect() };
+    // on the name of a tab, or on its cross
+    let click_with_key = |window: &mut Window, name: &str, on_cross: bool, key: Key| {
+        let found =
+            window.screen.texts.borrow().iter().find(|(text, _)| text == name).map(|(_, rect)| rect.left_center());
+        let pos = found.unwrap() + vec2(if on_cross { 206.0 } else { 4.0 }, 0.0);
+        let modifiers = Modifiers::COMMAND;
+        let button =
+            |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        window.frame(vec![Event::PointerMoved(pos)]);
+        window.frame(vec![button(true)]);
+        let press = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        window.frame(vec![press(true), press(false), button(false)]);
+    };
+    window.panels().request(&ctx, Next::CloseTab(0));
+    open_and_save(&mut window, &["a", "b", "c"]);
+
+    // what is saved is what was in front
+    window.panels().show_tab(0);
+    window.change(Document::add_layer);
+    click_with_key(&mut window, "b", false, Key::S);
+    window.wait();
+    assert_eq!((names(&mut window), window.panels().place), (["a", "b", "c"].map(String::from).to_vec(), 0));
+    assert!(window.panels().tabs().all(|(_, open)| !open.canvas.document.has_unsaved_changes()));
+
+    // the question is about the tab that was in front
+    window.change(Document::add_layer);
+    click_with_key(&mut window, "c", true, Key::W);
+    assert!(matches!(window.panels().dialog, Some(Dialog::Unsaved(Next::CloseTab(0)))));
+    assert_eq!((names(&mut window).len(), window.panels().place), (3, 0));
+    window.click_label("Save");
+    window.wait();
+    assert_eq!(names(&mut window), ["b", "c"]);
+
+    // the others move up when one is closed
+    open_and_save(&mut window, &["d"]);
+    window.panels().show_tab(0);
+    window.frame(vec![]);
+    click_with_key(&mut window, "c", true, Key::W);
+    assert_eq!((names(&mut window), window.panels().place), (vec!["d".to_owned()], 0));
+    open_and_save(&mut window, &["e", "f"]);
+    window.panels().show_tab(0);
+    window.frame(vec![]);
+    click_with_key(&mut window, "f", false, Key::W);
+    assert_eq!((names(&mut window), window.panels().place), (vec!["e".to_owned(), "f".to_owned()], 1));
+
+    // without its file a project is still open
+    fs::remove_file(file("e")).unwrap();
+    for path in [file("e"), folder.join("E.ArmaLivery")] {
+        window.panels().save_to(&ctx, path.clone(), None);
+        assert!(window.panels().busy.is_none(), "{path:?} is saved from two tabs");
+        assert!(window.panels().error.take().unwrap().contains("another tab"));
+    }
+    window.panels().request(&ctx, Next::OpenProject(file("e")));
+    assert!(window.panels().busy.is_none() && window.panels().place == 0);
+    window.panels().save(&ctx, false, None);
+    window.wait();
+    assert!(file("e").exists());
+}
+
 /// Parts are selected click by click, and taken out again.
 #[test]
 #[ignore = "reads the installed game"]
@@ -1853,6 +2473,123 @@ fn parts_are_selected_by_clicking() {
     window.click(door);
     window.click(wheel);
     assert!(window.opened().canvas.document.selection().is_none(), "nothing is left");
+    assert_eq!(window.panels().error, None);
+}
+
+/// Single triangles are selected with clicks and drags in both views, without the switch for the wireframe, and what selections do
+/// works with them. Pictures go to `%TEMP%\ArmaLiveryScratch\triangles`.
+#[test]
+#[ignore = "reads the installed game"]
+fn triangles_are_selected_one_by_one() {
+    let folder = std::env::temp_dir().join("ArmaLiveryScratch").join("triangles");
+    fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let camera = &mut window.panels().open.as_mut().unwrap().model_view.camera;
+    camera.look_from(View::FrontCorner);
+    let bonnet = (Vec3::new(-1.0, 0.0, -3.2), Vec3::new(1.0, 1.0, -1.8));
+    camera.frame(bonnet.0, bonnet.1);
+    window.frame(vec![]);
+    let size = |window: &Window, triangle: usize| {
+        let [a, b, c] = window.opened().vehicle.mesh.corners(triangle);
+        (b - a).cross(c - a).length() / 2.0
+    };
+    let hovered = |window: &mut Window, pos| {
+        (0..2).for_each(|_| window.frame(vec![Event::PointerMoved(pos)]));
+        let hover = window.opened().hover.clone();
+        hover.map(|hover| hover.triangles)
+    };
+    let selected = |window: &Window| -> u64 {
+        let document = &window.opened().canvas.document;
+        let Some(selection) = document.selection() else { return 0 };
+        let slots = (0..document.slots().len()).filter(|&slot| selection.is_on(slot));
+        slots.flat_map(|slot| selection.levels(slot).swap_remove(0).0).map(|amount| u64::from(amount > 0)).sum()
+    };
+    // two neighbours that are large enough to be hit, and the way between them
+    let grid = (0..12).flat_map(|y| (0..20).map(move |x| pos2(300.0 + 25.0 * x as f32, 350.0 + 25.0 * y as f32)));
+    let mut found: Vec<(Pos2, usize)> = Vec::new();
+    for pos in grid {
+        let Some(hit) = hovered(&mut window, pos) else { continue };
+        let is_new = found.iter().all(|&(_, other)| other != hit[0]);
+        if is_new && window.opened().vehicle.mesh.group_of(hit[0]).slot.is_some() && size(&window, hit[0]) > 0.004 {
+            found.push((pos, hit[0]));
+        }
+    }
+    let (one, other) = (found[found.len() / 2].0, found[found.len() / 2 + 1].0);
+    window.key(Key::M, Modifiers::NONE);
+    window.panels().tool.select.shape = Shape::Triangle;
+    window.panels().open.as_mut().unwrap().uv_view.wireframe = false;
+    window.click(one);
+    assert_eq!(window.panels().error, None);
+    let first = selected(&window);
+    assert!(first > 0);
+    hovered(&mut window, other);
+    window.screen.save(&folder.join("0_one_and_hover.png"));
+    window.click(other);
+    let both = selected(&window);
+    assert!(both > first, "no key is held");
+    window.click(one);
+    assert!(selected(&window) < both);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(selected(&window), both, "each click is a step");
+    window.click(pos2(100.0, 880.0));
+    assert_eq!(selected(&window), both, "beside the model nothing changes");
+    window.click(other);
+    window.click(one);
+    // neighbours share the texels in the gutter round an island at most
+    assert_eq!(selected(&window), 0);
+
+    // a drag takes all on its way, and one that starts on a selected one takes them out again
+    let (from, to) = (one - vec2(80.0, 0.0), one + vec2(120.0, 40.0));
+    let start = Instant::now();
+    window.drag(from, to);
+    println!("a drag of 14 frames in {:?}", start.elapsed());
+    let dragged = selected(&window);
+    assert!(dragged > both);
+    window.screen.save(&folder.join("1_dragged.png"));
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(selected(&window), 0, "a drag is one step");
+    window.drag(from, to);
+    window.drag(from, to);
+    assert_eq!(selected(&window), 0);
+
+    // the brush stays inside, and Delete takes that paint off
+    let vanilla = flat(&window);
+    window.drag(from, to);
+    window.key(Key::B, Modifiers::NONE);
+    window.panels().tool.brush.size = 1.0;
+    window.click(one);
+    assert_eq!(window.panels().error, None);
+    window.screen.save(&folder.join("2_painted.png"));
+    let painted = flat(&window);
+    let selection = window.opened().canvas.document.selection().unwrap().clone();
+    let mut changed = 0;
+    for (slot, (before, after)) in vanilla.iter().zip(&painted).enumerate() {
+        let width = window.opened().vehicle.slots[slot].size[0] as usize;
+        for at in (0..before.len()).filter(|&at| before[at] != after[at]) {
+            assert!(selection.amount(slot, [(at % width) as u32, (at / width) as u32]) > 0);
+            changed += 1;
+        }
+    }
+    assert!(changed > 100, "{changed}");
+    window.key(Key::Delete, Modifiers::NONE);
+    assert!(flat(&window) == vanilla);
+    window.key(Key::I, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(selected(&window) > dragged);
+    window.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(selected(&window), 0);
+
+    // in the UV view, also what lies between two frames of a fast drag
+    window.key(Key::M, Modifiers::NONE);
+    window.click(pos2(1200.0, 420.0));
+    let one_there = selected(&window);
+    assert!(one_there > 0);
+    window.click(pos2(1200.0, 420.0));
+    assert_eq!(selected(&window), 0);
+    window.drag_along(&[pos2(1200.0, 420.0), pos2(1420.0, 420.0)]);
+    assert!(selected(&window) > one_there * 3);
+    window.frame(vec![Event::PointerMoved(pos2(1300.0, 230.0))]);
+    window.frame(vec![]);
+    window.screen.save(&folder.join("3_uv.png"));
     assert_eq!(window.panels().error, None);
 }
 
@@ -2303,6 +3040,70 @@ fn nothing_is_lost_on_a_seam() {
         println!("{class} past the edge of the texture: {kept:.2}, {told:?}");
         window.screen.save(&folder.join(format!("{class}_flat.png")));
         assert!(kept > 0.5 && told.is_some(), "{class}: {kept} {told:?}");
+    }
+}
+
+/// Paint that is dragged to where a part of it has no place, such as a window, is cut off when it is put down by as much as one
+/// was told, and is not taken to where less than half of it would be left.
+#[test]
+#[ignore = "reads the installed game"]
+fn paint_is_put_down_as_it_was_seen() {
+    let press = |pos, pressed| {
+        let modifiers = Modifiers::NONE;
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    };
+    for (class, view, at, ways) in [
+        (
+            "C_Hatchback_01_sport_F",
+            View::FrontCorner,
+            pos2(560.0, 560.0),
+            [vec2(-100.0, -173.0), vec2(0.0, -200.0), vec2(173.0, -100.0)],
+        ),
+        (
+            "B_GEN_Van_02_vehicle_F",
+            View::Right,
+            pos2(660.0, 540.0),
+            [vec2(0.0, 200.0), vec2(-100.0, 173.0), vec2(0.0, -200.0)],
+        ),
+    ] {
+        let mut window = Window::open(class);
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(view);
+        window.frame(vec![Event::PointerMoved(pos2(560.0, 550.0))]);
+        window.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, 4.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..30).for_each(|_| window.frame(vec![]));
+        window.panels().tool.brush.size = 0.08;
+        for (from, to) in [([-35.0, -35.0], [-35.0, 35.0]), ([-35.0, 0.0], [35.0, 0.0]), ([35.0, -35.0], [35.0, 35.0])]
+        {
+            window.drag(at + from.into(), at + to.into());
+        }
+        window.key(Key::T, Modifiers::NONE);
+        window.panels().tool.hand = Hand::Chosen;
+        window.frame(vec![]);
+        let lost = |window: &mut Window| -> f32 {
+            let panels = window.panels();
+            let note = panels.open.as_ref().unwrap().canvas.placing_note(&panels.tool).unwrap_or_default();
+            let words: Vec<_> = note.split(' ').collect();
+            words.iter().position(|word| *word == "%").map_or(0.0, |sign| words[sign - 1].parse().unwrap())
+        };
+        for (number, way) in ways.into_iter().enumerate() {
+            window.frame(vec![Event::PointerMoved(at)]);
+            window.frame(vec![press(at, true)]);
+            (0..=8).for_each(|step| window.frame(vec![Event::PointerMoved(at + way * (step as f32 / 8.0))]));
+            let told = lost(&mut window);
+            window.frame(vec![press(at + way, false)]);
+            window.frame(vec![]);
+            let is_lost = lost(&mut window);
+            println!("{class} {number}: {told} % and {is_lost} %");
+            assert!((told - is_lost).abs() <= 5.0 && is_lost <= 52.0, "{class} {number}: {told} %, then {is_lost} %");
+            window.key(Key::Enter, Modifiers::NONE);
+            window.key(Key::Z, Modifiers::COMMAND);
+        }
     }
 }
 
@@ -2812,6 +3613,10 @@ fn everything_fits_in_the_window() {
             picture(&mut window, &format!("3_{name}"));
             fits(&window, name);
         }
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Triangle;
+        picture(&mut window, "3_triangles");
+        fits(&window, "triangles");
         window.key(Key::X, Modifiers::NONE);
         window.click(pos2(size[0] as f32 * 0.33, size[1] as f32 * 0.55 + tabs::HEIGHT / 2.0));
         assert_eq!(window.panels().error, None);
@@ -3924,8 +4729,7 @@ fn paint_goes_from_one_colour_to_another() {
     assert!(pixels == olive[on] && code.contains(OLIVE) && code.contains("B_T_Truck_01_mover_F"));
     assert!(!code.contains("(B_Truck") && !code.contains("\\b_truck"), "files of one colour have names of their own");
     let sent = folder.join("profile");
-    let (vehicle, document) = (window.opened().vehicle.clone(), &window.opened().canvas.document);
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
+    live::send(&sent, &[live::Item::of(window.opened())]).unwrap();
     let manifest = fs::read_to_string(sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt")).unwrap();
     assert!(manifest.contains(OLIVE) && manifest.contains(".paa"), "{manifest}");
 
@@ -4153,8 +4957,7 @@ fn variants_share_their_paint() {
 
     // the test mission gets what the open variant has
     let sent = folder.join("profile");
-    let (vehicle, document) = (window.opened().vehicle.clone(), &window.opened().canvas.document);
-    live::send(&sent, &vehicle.class, vehicle.category, vehicle.has_logo_plates, document).unwrap();
+    live::send(&sent, &[live::Item::of(window.opened())]).unwrap();
     let manifest = fs::read_to_string(sent.join("missions/ArmaLivery_live_test.VR/live/manifest_1.txt")).unwrap();
     println!("{manifest}");
     assert!(manifest.contains(COVERED) && manifest.matches(".paa").count() == 2);
@@ -4327,6 +5130,21 @@ fn paints_a_model_of_the_users_own() {
     let ctx = window.ctx.clone();
     window.panels().send_to_game(&ctx);
     assert!(window.panels().error.take().unwrap().contains("in the game"));
+    // it does not keep the others from being sent
+    let missions = base.join("data.documents").join("Arma 3").join("missions");
+    fs::create_dir_all(&missions).unwrap();
+    window.panels().request(&ctx, Next::OpenClass("C_Hatchback_01_F".into()));
+    window.wait();
+    window.panels().show_tab(0);
+    window.click_label("Send to game");
+    window.wait();
+    let notice = window.panels().notice.clone().unwrap();
+    assert!(notice.starts_with("Sent.") && notice.contains("Not sent") && notice.contains("van"), "{notice}");
+    let manifest = fs::read_to_string(missions.join("ArmaLivery_live_test.VR/live/manifest_1.txt")).unwrap();
+    assert!(manifest.starts_with(r#"[["C_Hatchback_01_F 0","#) && !manifest.contains("van"), "{manifest}");
+    settle(&mut window);
+    window.screen.save(&base.join("3_sent.png"));
+    window.panels().close_tab(1);
 
     let looks = flat(&window);
     let project = base.join("van.armalivery");

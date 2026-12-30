@@ -1,5 +1,5 @@
 //! Live test in the game: a small mission in the user's Arma 3 profile whose script shows what was sent to it last, while it
-//! runs.
+//! runs: everything that is open, side by side.
 //!
 //! Everything sent gets a number of its own. The game keeps textures it has loaded and the files it has read open, so no
 //! name is used twice. The manifest is written last: once it is there, all that it names is complete.
@@ -13,9 +13,11 @@ use paint_core::{Document, mips};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
+use crate::app::OpenVehicle;
 use crate::catalogue::{Category, Subject};
 use crate::export;
 use crate::mesh::SQUAD_LOGO;
+use crate::tabs;
 use crate::whole_file;
 
 /// What the editor calls the mission.
@@ -80,11 +82,62 @@ pub fn profiles(documents: &Path) -> Result<Vec<Profile>> {
     Ok(found)
 }
 
-/// Writes everything that is painted for the mission in `profile`, and the mission itself if it is not there yet.
-/// `has_logo_plates`: whether the model has plates for a squad's logo, which the document may have no slot for.
-pub fn send(profile: &Path, class: &str, category: Category, has_logo_plates: bool, document: &Document) -> Result<()> {
+/// Something that is open, as it is sent.
+pub struct Item {
+    /// For the player to tell it from the others.
+    pub name: String,
+    pub class: String,
+    pub category: Category,
+    /// Whether the model has plates for a squad's logo, which the document may have no slot for.
+    pub has_logo_plates: bool,
+    pub document: Document,
+}
+
+impl Item {
+    pub fn of(open: &OpenVehicle) -> Self {
+        Self {
+            name: tabs::title(open),
+            class: open.vehicle.class.clone(),
+            category: open.vehicle.category,
+            has_logo_plates: open.vehicle.has_logo_plates,
+            document: open.canvas.document.clone(),
+        }
+    }
+}
+
+/// Writes everything that is painted on the items for the mission in `profile`, and the mission itself if it is not there yet.
+/// What was sent before and is not among them goes away there.
+pub fn send(profile: &Path, items: &[Item]) -> Result<()> {
     let live = prepare(profile)?;
     let number = newest(&live)? + 1;
+    let mut entries = Vec::new();
+    for (place, item) in items.iter().enumerate() {
+        let textures = write_textures(&live, &format!("{number}_{place}"), item)?;
+        let kind = match item.category.subject() {
+            Subject::Vehicle => "vehicle",
+            Subject::Uniform if item.category == Category::Person => "person",
+            Subject::Uniform => "uniform",
+            Subject::Backpack => "backpack",
+        };
+        // the script keeps what has the same key as before; the game shows several of one class side by side
+        let class = &item.class;
+        let earlier = items[..place].iter().filter(|other| other.class == *class).count();
+        let name = in_menu(&item.name);
+        entries.push(format!("[\"{class} {earlier}\",\"{kind}\",\"{class}\",\"{name}\",[{}]]", textures.join(",")));
+    }
+    let manifest = format!("[{}]", entries.join(","));
+    whole_file::write(&live.join(format!("manifest_{number}.txt")), |file| Ok(file.write_all(manifest.as_bytes())?))?;
+    clean_up(&live, number)
+}
+
+/// A name for the game's action menu, which reads it as XML.
+fn in_menu(name: &str) -> String {
+    name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "'")
+}
+
+/// The textures of an item, in files whose names begin with `start`. Returns what the script does with each slot.
+fn write_textures(live: &Path, start: &str, item: &Item) -> Result<Vec<String>> {
+    let document = &item.document;
     let mut textures = Vec::new();
     for (index, slot) in document.slots().iter().enumerate() {
         let Some(own_number) = slot.number else { continue }; // another variant's
@@ -94,24 +147,16 @@ pub fn send(profile: &Path, class: &str, category: Category, has_logo_plates: bo
             textures.push(format!("[{selector},\"#reset\"]"));
             continue;
         }
-        let name = format!("{number}_{}.paa", export::slot_name(own_number, slot, slot.is_transparent()));
+        let name = format!("{start}_{}.paa", export::slot_name(own_number, slot, slot.is_transparent()));
         let texture = export::paa(mips::chain(document.flatten(index), slot.size()))
             .with_context(|| format!("could not make {name}"))?;
         whole_file::write(&live.join(&name), |file| Ok(file.write_all(&texture)?))?;
         textures.push(format!("[{selector},\"{LIVE}\\{name}\"]"));
     }
-    if has_logo_plates && !document.slots().iter().any(|slot| slot.name == SQUAD_LOGO && slot.number.is_some()) {
+    if item.has_logo_plates && !document.slots().iter().any(|slot| slot.name == SQUAD_LOGO && slot.number.is_some()) {
         textures.push(format!("[{},\"#reset\"]", export::logo_selector()));
     }
-    let kind = match category.subject() {
-        Subject::Vehicle => "vehicle",
-        Subject::Uniform if category == Category::Person => "person",
-        Subject::Uniform => "uniform",
-        Subject::Backpack => "backpack",
-    };
-    let manifest = format!("[\"{kind}\",\"{class}\",[{}]]", textures.join(","));
-    whole_file::write(&live.join(format!("manifest_{number}.txt")), |file| Ok(file.write_all(manifest.as_bytes())?))?;
-    clean_up(&live, number)
+    Ok(textures)
 }
 
 /// Makes the mission where it is missing. Returns its folder for what is sent.
@@ -215,6 +260,11 @@ mod tests {
         document
     }
 
+    fn item(class: &str, category: Category, document: Document) -> Item {
+        let (name, class) = (format!("My {class}"), class.to_owned());
+        Item { name, class, category, has_logo_plates: false, document }
+    }
+
     fn sorted(live: &Path) -> Vec<String> {
         let mut files = files(live).unwrap();
         files.sort();
@@ -228,15 +278,15 @@ mod tests {
         let live = mission.join("live");
         let manifest = |number| fs::read_to_string(live.join(format!("manifest_{number}.txt"))).unwrap();
 
-        send(&profile, "B_Heli_F", Category::Helicopter, false, &painted(&[0, 2])).unwrap();
+        send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[0, 2]))]).unwrap();
         assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), MISSION);
         assert_eq!(fs::read_to_string(mission.join("init.sqf")).unwrap(), SCRIPT);
-        assert_eq!(sorted(&live), ["1_0_camo1_co.paa", "1_2_clan_sign_ca.paa", "manifest_1.txt"]);
+        assert_eq!(sorted(&live), ["1_0_0_camo1_co.paa", "1_0_2_clan_sign_ca.paa", "manifest_1.txt"]);
         assert_eq!(
             manifest(1),
-            r##"["vehicle","B_Heli_F",[[0,"live\1_0_camo1_co.paa"],[1,"#reset"],[2,"live\1_2_clan_sign_ca.paa"]]]"##
+            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"live\1_0_2_clan_sign_ca.paa"]]]]"##
         );
-        let texture = fs::read(live.join("1_0_camo1_co.paa")).unwrap();
+        let texture = fs::read(live.join("1_0_0_camo1_co.paa")).unwrap();
         let texture = Paa::parse(&texture).unwrap().decode(0).unwrap();
         assert!(texture.rgba[(32 * 64 + 32) * 4] > 240, "red in the middle");
 
@@ -244,30 +294,38 @@ mod tests {
         fs::write(mission.join("mission.sqm"), "at night").unwrap();
         fs::write(mission.join("init.sqf"), "old").unwrap();
         fs::write(live.join("mine.paa"), "not ours").unwrap();
-        send(&profile, "B_Heli_F", Category::Helicopter, false, &painted(&[1])).unwrap();
+        send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[1]))]).unwrap();
         assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), "at night");
         assert_eq!(fs::read_to_string(mission.join("init.sqf")).unwrap(), SCRIPT);
-        assert_eq!(manifest(2), r##"["vehicle","B_Heli_F",[[0,"#reset"],[1,"live\2_1_camo2_co.paa"],[2,"#reset"]]]"##);
-        assert!(live.join("1_0_camo1_co.paa").exists(), "a paused game may still show it");
+        assert!(manifest(2).ends_with(r##",[[0,"#reset"],[1,"live\2_0_1_camo2_co.paa"],[2,"#reset"]]]]"##));
+        assert!(live.join("1_0_0_camo1_co.paa").exists(), "a paused game may still show it");
 
-        send(&profile, "U_F", Category::Military, false, &painted(&[0])).unwrap();
-        assert!(manifest(3).starts_with(r#"["uniform","U_F",[[0,"live\3_"#));
+        send(&profile, &[item("U_F", Category::Military, painted(&[0]))]).unwrap();
+        assert!(manifest(3).starts_with(r#"[["U_F 0","uniform","U_F","My U_F",[[0,"live\3_"#));
         assert_eq!(
             sorted(&live),
-            ["2_1_camo2_co.paa", "3_0_camo1_co.paa", "manifest_1.txt", "manifest_2.txt", "manifest_3.txt", "mine.paa"]
+            [
+                "2_0_1_camo2_co.paa",
+                "3_0_0_camo1_co.paa",
+                "manifest_1.txt",
+                "manifest_2.txt",
+                "manifest_3.txt",
+                "mine.paa"
+            ]
         );
         for (category, kind) in [(Category::Person, "person"), (Category::Bag, "backpack")] {
-            send(&profile, "Class_F", category, false, &painted(&[0])).unwrap();
-            assert!(manifest(newest(&live).unwrap()).starts_with(&format!("[\"{kind}\",")));
+            send(&profile, &[item("Class_F", category, painted(&[0]))]).unwrap();
+            assert!(manifest(newest(&live).unwrap()).starts_with(&format!("[[\"Class_F 0\",\"{kind}\",")));
         }
         // the squad logo goes by its name, and is taken off when the document has none
         let slot = |name: &str, alpha| Slot::new(name.into(), [64; 2], vec![[0, 0, 0, alpha]; 64 * 64]).unwrap();
         let without = numbered(vec![slot("camo1", 255)]);
         let with = numbered(vec![slot("camo1", 255), slot(SQUAD_LOGO, 0)]);
         for document in [with, without] {
-            send(&profile, "B_Heli_F", Category::Helicopter, true, &document).unwrap();
-            let expected = r##"["vehicle","B_Heli_F",[[0,"#reset"],["clan","#reset"]]]"##;
-            assert_eq!(manifest(newest(&live).unwrap()), expected);
+            send(&profile, &[Item { has_logo_plates: true, ..item("B_Heli_F", Category::Helicopter, document) }])
+                .unwrap();
+            let expected = r##",[[0,"#reset"],["clan","#reset"]]]]"##;
+            assert!(manifest(newest(&live).unwrap()).ends_with(expected));
         }
         for kind in ["vehicle", "person", "uniform", "backpack"] {
             assert!(SCRIPT.contains(&format!("case \"{kind}\":")), "the script knows no {kind}");
@@ -276,12 +334,36 @@ mod tests {
     }
 
     #[test]
+    fn everything_that_is_open_is_sent_at_once() {
+        let profile = scratch("several");
+        let heli = |slots: &[usize]| item("B_Heli_F", Category::Helicopter, painted(slots));
+        let named = |name: &str, item: Item| Item { name: name.into(), ..item };
+        let bag = item("B_Bag_F", Category::Bag, painted(&[1]));
+        send(&profile, &[heli(&[0]), named("Red & \"<new>\"", heli(&[0])), bag]).unwrap();
+        let live = profile.join("missions").join("ArmaLivery_live_test.VR").join("live");
+        let manifest = |number| fs::read_to_string(live.join(format!("manifest_{number}.txt"))).unwrap();
+        let expected = [
+            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]]],"##,
+            r##"["B_Heli_F 1","vehicle","B_Heli_F","Red &amp; '&lt;new&gt;'",[[0,"live\1_1_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]]],"##,
+            r##"["B_Bag_F 0","backpack","B_Bag_F","My B_Bag_F",[[0,"#reset"],[1,"live\1_2_1_camo2_co.paa"],[2,"#reset"]]]]"##,
+        ];
+        assert_eq!(manifest(1), expected.concat());
+        assert_eq!(sorted(&live).len(), 4);
+        // the second one takes the place of the first once that is closed
+        send(&profile, &[heli(&[2])]).unwrap();
+        assert!(manifest(2).starts_with(r#"[["B_Heli_F 0","#) && !manifest(2).contains("B_Bag_F"));
+        send(&profile, &[heli(&[2])]).unwrap();
+        assert_eq!(sorted(&live).iter().filter(|file| file.starts_with("1_")).count(), 0, "all of them go");
+        fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
     fn a_texture_the_game_holds_open_goes_later() {
         use std::os::windows::fs::OpenOptionsExt;
         let profile = scratch("open");
-        let send = |slot| send(&profile, "B_Heli_F", Category::Helicopter, false, &painted(&[slot])).unwrap();
+        let send = |slot| send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[slot]))]).unwrap();
         send(0);
-        let held = profile.join("missions").join("ArmaLivery_live_test.VR").join("live").join("1_0_camo1_co.paa");
+        let held = profile.join("missions").join("ArmaLivery_live_test.VR").join("live").join("1_0_0_camo1_co.paa");
         let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&held).unwrap(); // others may only read it
         (0..2).for_each(send);
         assert!(held.exists());
@@ -297,7 +379,7 @@ mod tests {
         let mission = profile.join("missions").join("ArmaLivery_live_test.VR");
         fs::create_dir_all(&mission).unwrap();
         fs::write(mission.join("mission.sqm"), "the user's").unwrap();
-        let error = send(&profile, "B_Heli_F", Category::Helicopter, false, &painted(&[0])).unwrap_err();
+        let error = send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[0]))]).unwrap_err();
         assert!(format!("{error:#}").contains("was not made by ArmaLivery"));
         assert_eq!(files(&mission).unwrap(), ["mission.sqm"]);
         assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), "the user's");

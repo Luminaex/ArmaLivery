@@ -10,7 +10,7 @@ use cosmic_text::{
 use paint_core::{Content, Image, Pixel, Text, project};
 
 /// Images are not wider or higher than this, in pixels.
-const LARGEST_SIDE: u32 = 8192;
+pub const LARGEST_SIDE: u32 = 8192;
 /// From one line to the next, in heights of the font.
 const LINE: f32 = 1.2;
 const BOLD: Weight = Weight::BOLD;
@@ -67,7 +67,7 @@ impl Fonts {
             Content::Text(text) => self.text(text, unit),
             Content::Picture(picture) => {
                 let (pixels, size) =
-                    read_png(&picture.file).with_context(|| format!("could not use {}", picture.name))?;
+                    decode_png(&picture.file).with_context(|| format!("could not use {}", picture.name))?;
                 Ok(Some(Image::new(&pixels, size, size[1] as f32)))
             }
         }
@@ -154,6 +154,13 @@ impl Fonts {
 
 /// The pixels of a PNG file, rows from the top.
 pub fn read_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
+    let (pixels, size) = decode_png(bytes)?;
+    ensure!(pixels.iter().any(|pixel| pixel[3] > 0), "nothing of it can be seen");
+    Ok((pixels, size))
+}
+
+/// The same for a placed picture, of which everything may have been erased.
+pub fn decode_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
     const MOST_BYTES: usize = 512 << 20;
     ensure!(bytes.len() as u64 <= project::PICTURE_BYTES, "the file is too large");
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: MOST_BYTES });
@@ -170,7 +177,6 @@ pub fn read_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
         }
         (colours, bits) => anyhow::bail!("its pixels have an unexpected format ({colours:?}, {bits:?})"),
     };
-    ensure!(pixels.iter().any(|pixel| pixel[3] > 0), "nothing of it can be seen");
     Ok((pixels, [width, height]))
 }
 

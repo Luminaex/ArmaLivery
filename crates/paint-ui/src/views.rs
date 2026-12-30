@@ -198,7 +198,9 @@ impl ModelView {
         });
         work.paint(Target::Model, &sight, &moves);
 
-        let (drawn, shown, shared, worn) = (model.clone(), display.clone(), work.shared.cloned(), worn.cloned());
+        let picks_triangles = work.tool.picks_triangles();
+        let shown = Display { wireframe: display.wireframe || picks_triangles, ..display.clone() };
+        let (drawn, shared, worn) = (model.clone(), work.shared.cloned(), worn.cloned());
         let selected = work.shown_selection();
         let globals = Globals {
             view_projection,
@@ -218,20 +220,27 @@ impl ModelView {
 
         let to_screen = |p: Vec3| sight.at(p).map(|at| rect.center() + egui::vec2(at.x, at.y));
         let pointer = sizing.or(pointer_over(&response));
-        for &triangle in hover.iter().filter(|_| pointer.is_none()).flat_map(|hover| &hover.triangles) {
+        let mark = |triangle: usize| {
             if let [Some(a), Some(b), Some(c)] = model.mesh.corners(triangle).map(to_screen) {
                 highlight(ui, rect, [a, b, c]);
             }
-        }
+        };
+        hover.iter().filter(|_| pointer.is_none()).flat_map(|hover| &hover.triangles).for_each(|&t| mark(t));
 
         let has_tip = shows_tip(ui, &response, work.tool) || sizing.is_some();
         let place = self.trail.draw_rope(ui, rect).or(pointer).and_then(place_at);
+        // the one that a click takes
+        if let Some(triangle) = place.as_ref().and_then(|place| place.triangle).filter(|_| picks_triangles)
+            && model.mesh.group_of(triangle).slot.is_some()
+        {
+            mark(triangle);
+        }
         if let Some(place) = &place
             && let Some(radius) = work.tool.radius(model, Target::Model).filter(|_| has_tip)
         {
             let (side, up) = place.normal.any_orthonormal_pair();
             let around = |turn: Vec2| place.at + (side * turn.x + up * turn.y) * radius;
-            if work.tool.mirror {
+            if work.tool.mirror && !work.canvas.paints_picture(work.tool) {
                 ring(ui, rect, circle().map(|turn| to_screen(mirrored(around(turn)))).collect(), MIRRORED_RING);
             }
             ring(ui, rect, circle().map(|turn| to_screen(around(turn))).collect(), RING);
@@ -315,17 +324,31 @@ impl UvView {
             snap: ui.input(|input| input.modifiers.shift),
         };
         work.prepare(ui, Target::Texture(slot), &sight);
-        let moves = work.moves(&mut self.trail, ui, &response, |_, to| {
+        let moves = work.moves(&mut self.trail, ui, &response, |from, to| {
             let uv = uv_at(to.pos);
             let at = (uv * texels).extend(0.0);
-            let place = Place { at, normal: Vec3::Z, jump: f32::INFINITY, uv, triangle: None };
-            vec![Move::To { at: from_middle(rect, to.pos), place: Some(place), pressure: to.pressure }]
+            let place = |at: Vec3, uv| Place { at, normal: Vec3::Z, jump: f32::INFINITY, uv, triangle: None };
+            let to_there =
+                Move::To { at: from_middle(rect, to.pos), place: Some(place(at, uv)), pressure: to.pressure };
+            if !work.tool.picks_triangles() {
+                return vec![to_there];
+            }
+            // none on the way is left out
+            let steps = (from.pos.distance(to.pos) / LOOKUP_STEP).ceil() as usize;
+            let along = (1..steps).map(|step| from.pos.lerp(to.pos, step as f32 / steps as f32));
+            let along = along.map(|pos| {
+                let uv = uv_at(pos);
+                let place = place((uv * texels).extend(0.0), uv);
+                Move::To { at: from_middle(rect, pos), place: Some(place), pressure: to.pressure }
+            });
+            along.chain([to_there]).collect()
         });
         work.paint(Target::Texture(slot), &sight, &moves);
 
         let globals =
             Globals { view_projection: projection, eye: Vec3::ZERO, line_offset: 0.0, light: Vec3::ZERO, lit: 0.0 };
-        let (drawn, wireframe, shared) = (model.clone(), self.wireframe, work.shared.cloned());
+        let (drawn, wireframe, shared) =
+            (model.clone(), self.wireframe || work.tool.picks_triangles(), work.shared.cloned());
         let selected = work.shown_selection();
         ui.painter_at(rect).rect_filled(rect, 0.0, BACKGROUND);
         paint(ui, rect, &self.gpu, &self.binding, globals, move |pass| {
@@ -366,6 +389,11 @@ impl UvView {
             ring(ui, rect, Some(circle().map(|turn| to_screen(uv + turn * radius / texels)).collect()), RING);
         }
         let triangles = model.shown_at(slot, uv, display);
+        if work.tool.picks_triangles() {
+            for &triangle in &triangles {
+                highlight(ui, rect, model.mesh.uvs_in_square(triangle).map(to_screen));
+            }
+        }
         (!triangles.is_empty()).then_some(Hover { triangles, uv })
     }
 }

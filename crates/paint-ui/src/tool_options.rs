@@ -58,8 +58,15 @@ impl<V: Opened> Editor<'_, V> {
                     ui.add(egui::Slider::new(&mut tool.smoothing, 0.0..=100.0).fixed_decimals(0)).on_hover_text(
                         "The brush follows the pointer on a rope of this length on the screen, which steadies the line",
                     );
-                    let hint = "Paint the same on the other side of the model, left and right";
-                    ui.toggle_value(&mut tool.mirror, "Mirror").on_hover_text(shortcuts.hint(hint, Action::Mirror));
+                    if self.open.as_deref().is_some_and(|open| open.canvas.paints_picture(tool)) {
+                        ui.strong("On the picture").on_hover_text(
+                            "The chosen layer is a picture, and this changes the picture itself. It can still be moved, \
+                             turned and scaled. Choose another layer to paint on that",
+                        );
+                    } else {
+                        let hint = "Paint the same on the other side of the model, left and right";
+                        ui.toggle_value(&mut tool.mirror, "Mirror").on_hover_text(shortcuts.hint(hint, Action::Mirror));
+                    }
                     let has_source = self.open.as_deref().is_none_or(|open| open.canvas.has_clone_source());
                     if tool.kind == Kind::Clone && !has_source {
                         ui.weak("Alt+click the place to copy from");
@@ -115,13 +122,24 @@ impl<V: Opened> Editor<'_, V> {
                 "Island",
                 "Click parts one by one: each is everything that hangs together on the texture there",
             ),
-            (Shape::Colour, "Colour", "Click: what has much the same colour, all layers together"),
+            (
+                Shape::Triangle,
+                "Triangle",
+                "Click or drag over single triangles of the mesh, which are shown for it. In the 3D view only those that you see",
+            ),
+            (
+                Shape::Colour,
+                "Colour",
+                "Click: what has much the same colour, all layers together. On the picture of the chosen layer only that \
+                 counts",
+            ),
         ] {
             ui.selectable_value(&mut select.shape, shape, label).on_hover_text(hint);
         }
         ui.separator();
-        if select.shape == Shape::Island {
-            ui.weak("Click a part to add it, and again to take it out");
+        if matches!(select.shape, Shape::Island | Shape::Triangle) {
+            let what = if select.shape == Shape::Island { "part" } else { "triangle" };
+            ui.weak(format!("Click a {what} to add it, and again to take it out"));
         } else {
             for (combine, label, hint) in [
                 (Combine::Replace, "New", "Selects this and nothing else"),
@@ -136,7 +154,7 @@ impl<V: Opened> Editor<'_, V> {
             let hint = "How different a colour may be from the one you click";
             percent_slider(ui, "Tolerance", &mut select.tolerance, 0.0, hint);
             ui.toggle_value(&mut select.everywhere, "Everywhere").on_hover_text(
-                "On the whole model, in every slot; off, only as far as the colour hangs together with where you click",
+                "On the whole model, in every slot, or in the whole picture; off, only as far as the colour hangs together with where you click",
             );
         }
         ui.separator();
@@ -182,10 +200,16 @@ impl<V: Opened> Editor<'_, V> {
         let (mut turn, mut scale, mut flips) =
             now.map_or((0.0, 1.0, [false; 2]), |now| (now.turn, now.scale, now.flips));
         let mut is_changed = false;
-        for (on_texture, label, hint) in [
+        let targets = [
             (false, "On the model", "Along the surface, from one texture to another, in the size it has there"),
             (true, "On the texture", "Flat in the UV view, by whole pixels"),
-        ] {
+        ];
+        if canvas.has_part() {
+            ui.strong("The selected part").on_hover_text(
+                "Only what is selected of the picture is moved, turned and scaled. With nothing selected it is all of it",
+            );
+        }
+        for (on_texture, label, hint) in targets.into_iter().filter(|_| !canvas.has_part()) {
             let button = ui.selectable_value(&mut self.tool.transform_on_texture, on_texture, label);
             is_changed |= button.on_hover_text(hint).changed() && now.is_some();
         }
@@ -285,6 +309,9 @@ impl<V: Opened> Editor<'_, V> {
                 ui.label("Texts");
                 new_colour = self.palettes.button(ui, self.recent, &mut colour).then_some(colour);
             }
+            if let Some(Content::Picture(picture)) = &content {
+                settings.picture = Some(picture.clone()); // the next one is like it
+            }
             if let Some(picture) = chosen {
                 settings.picture = Some(picture.clone());
                 if let Some(content) = &mut content {
@@ -330,7 +357,12 @@ impl<V: Opened> Editor<'_, V> {
         }
         let mut turn_into_paint = false;
         if object.is_some() {
-            let hint = "Makes it ordinary paint: it can be painted on then, but no longer changed as a text or picture";
+            let hint = if is_text {
+                "Makes it ordinary paint: it can be painted on then, but no longer changed as a text"
+            } else {
+                "Makes it ordinary paint, which is no longer moved and scaled as a picture. The brush and the eraser change \
+                 the picture itself without this, and Delete takes out what is selected of it"
+            };
             turn_into_paint = ui.button("To paint").on_hover_text(hint).clicked();
         } else {
             ui.weak("Click where it should go, or one that is there to change it");

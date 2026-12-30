@@ -7,6 +7,8 @@ use rayon::prelude::*;
 
 use crate::document::Document;
 use crate::fill::{Reach, Texel, everywhere_similar, region};
+use crate::placed::{Lie, Rendered};
+use crate::sheet::PictureMask;
 use crate::surface::Surface;
 use crate::texels::{Ball, by_tile, visit};
 use crate::tiles::{TILE, TILE_PIXELS, area_of, tile_count, tiles_across};
@@ -15,8 +17,11 @@ use crate::tiles::{TILE, TILE_PIXELS, area_of, tile_count, tiles_across};
 type MaskTile = Arc<Vec<u8>>;
 
 /// How much of each texel is selected. Something is, always: a document without a selection has none of these.
+#[derive(Clone)]
 pub struct Selection {
     slots: Vec<Mask>,
+    /// Where it was made on a placed picture: how that lies, and what is selected of it. The texels only show that.
+    on_picture: Option<(Lie, PictureMask)>,
 }
 
 #[derive(Clone)]
@@ -158,6 +163,39 @@ impl Selection {
         Self::from_maps(&surface.sizes, vec![(surface.triangles[triangles[0]].slot, map)])
     }
 
+    /// Some triangles, with the gutter that belongs to them. Those without a texel of their own have nothing to select.
+    pub fn of_triangles(surface: &Surface, triangles: &[usize]) -> Option<Self> {
+        let tiles = by_tile(
+            surface,
+            triangles,
+            Ball::EVERYTHING,
+            |_| true,
+            |pieces| {
+                let mut mask = vec![0; TILE_PIXELS];
+                pieces
+                    .iter()
+                    .for_each(|piece| visit(surface, piece, Ball::EVERYTHING, |index, _, _| mask[index] = 255));
+                Some(mask)
+            },
+        );
+        Self::from_tiles(&surface.sizes, tiles)
+    }
+
+    /// Whether more than half of the other one is in this one.
+    pub fn has_most_of(&self, other: &Self) -> bool {
+        let (mut both, mut all) = (0, 0);
+        for (slot, mask) in other.slots.iter().enumerate() {
+            for (number, tile) in
+                mask.tiles.iter().enumerate().filter_map(|(number, tile)| Some((number, tile.as_ref()?)))
+            {
+                let own = self.tile((slot, number));
+                all += tile.iter().map(|&amount| u64::from(amount)).sum::<u64>();
+                both += own.map_or(0, |own| own.iter().zip(&**tile).map(|(&a, &b)| u64::from(a.min(b))).sum());
+            }
+        }
+        both * 2 > all
+    }
+
     /// Everything on the shown triangles, in every slot, that has much the same colour as one sees at a texel.
     /// `tolerance`: as in [`Reach::Similar`].
     pub fn similar_everywhere(
@@ -197,7 +235,7 @@ impl Selection {
         tiles: impl IntoIterator<Item = ((usize, usize), Vec<u8>)>,
     ) -> Option<Self> {
         let empty = |&size| Mask { size, tiles: vec![None; tile_count(size)] };
-        let mut out = Self { slots: sizes.iter().map(empty).collect() };
+        let mut out = Self { slots: sizes.iter().map(empty).collect(), on_picture: None };
         for ((slot, tile), mask) in tiles {
             out.slots[slot].tiles[tile] = Some(mask).filter(|mask| is_any(mask)).map(Arc::new);
         }
@@ -208,7 +246,24 @@ impl Selection {
         self.slots.iter().any(|mask| mask.tiles.iter().any(Option::is_some)).then_some(self)
     }
 
-    /// The selection after something new was selected.
+    /// What is selected of a picture that lies there. `rendered`: what of [`PictureMask::image`] is on the textures.
+    pub fn of_picture(sizes: &[[u32; 2]], lie: Lie, mask: PictureMask, rendered: Rendered) -> Option<Self> {
+        let amounts = |tile: &[crate::Pixel]| tile.iter().map(|pixel| pixel[3]).collect();
+        let tiles = rendered.tiles.into_iter().map(|(at, tile)| (at, amounts(&tile)));
+        Self::from_tiles(sizes, tiles).map(|selection| selection.with_mask(lie, mask))
+    }
+
+    /// The same, made on a picture that lies there.
+    pub fn with_mask(self, lie: Lie, mask: PictureMask) -> Self {
+        Self { on_picture: Some((lie, mask)), ..self }
+    }
+
+    /// What is selected of a picture that lies there, if it was selected on that.
+    pub fn mask_on(&self, lie: &Lie) -> Option<&PictureMask> {
+        self.on_picture.as_ref().filter(|(on, _)| on == lie).map(|(_, mask)| mask)
+    }
+
+    /// The selection after something new was selected. Of a picture it only knows the texels.
     pub fn combined(old: Option<&Self>, new: Option<Self>, combine: Combine) -> Option<Self> {
         match (old, new, combine) {
             (_, new, Combine::Replace) | (None, new, Combine::Add) => new,
@@ -228,20 +283,21 @@ impl Selection {
         let mask = |&(size, old): &([u32; 2], Option<usize>)| {
             old.map_or_else(|| Mask { size, tiles: vec![None; tile_count(size)] }, |old| self.slots[old].clone())
         };
-        Self { slots: new.iter().map(mask).collect() }.if_any()
+        Self { slots: new.iter().map(mask).collect(), on_picture: None }.if_any()
     }
 
     /// Everything but this.
     pub fn inverted(&self) -> Option<Self> {
-        self.changed(|(slot, number), tile| {
+        let inverted = self.changed(|(slot, number), tile| {
             let area = area_of(self.slots[slot].size, number);
             let mut mask = tile.map_or_else(|| vec![0; TILE_PIXELS], |tile| tile.to_vec());
             for row in mask.chunks_mut(TILE as usize).take(area.height as usize) {
                 row[..area.width as usize].iter_mut().for_each(|amount| *amount = 255 - *amount);
             }
             Some(mask).filter(|mask| is_any(mask)).map(Arc::new)
-        })
-        .if_any()
+        });
+        let on_picture = self.on_picture.as_ref().map(|(lie, mask)| (*lie, mask.inverted()));
+        Self { on_picture, ..inverted }.if_any()
     }
 
     /// `change`: gets a slot and a tile, and what is there.
@@ -250,7 +306,7 @@ impl Selection {
             let tiles = mask.tiles.par_iter().enumerate().map(|(number, tile)| change((slot, number), tile.as_ref()));
             Mask { size: mask.size, tiles: tiles.collect() }
         };
-        Self { slots: self.slots.iter().enumerate().map(slot).collect() }
+        Self { slots: self.slots.iter().enumerate().map(slot).collect(), on_picture: None }
     }
 
     /// Without what is selected on some slots.
@@ -307,7 +363,11 @@ impl Selection {
     }
 
     pub(crate) fn is_same(&self, other: &Self) -> bool {
-        self.slots.iter().zip(&other.slots).all(|(a, b)| a.tiles == b.tiles)
+        let is_same_on_picture = match (&self.on_picture, &other.on_picture) {
+            (Some((a, mask)), Some((b, other))) => a == b && mask.is_same(other),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        is_same_on_picture && self.slots.iter().zip(&other.slots).all(|(a, b)| a.tiles == b.tiles)
     }
 
     /// The size of the tiles that the other one does not share.
@@ -319,7 +379,9 @@ impl Selection {
             let tiles = mask.tiles.iter().enumerate();
             tiles.filter(|(number, tile)| tile.as_ref().is_some_and(|tile| is_own(slot, *number, tile))).count()
         };
-        self.slots.iter().enumerate().map(of_slot).sum::<usize>() * TILE_PIXELS
+        let mask = |of: &Self| of.on_picture.as_ref().map(|(_, mask)| mask.clone());
+        let on_picture = mask(self).map_or(0, |own| own.bytes_beside(other.and_then(mask).as_ref()));
+        self.slots.iter().enumerate().map(of_slot).sum::<usize>() * TILE_PIXELS + on_picture
     }
 }
 
@@ -591,7 +653,10 @@ mod tests {
         (some[5], some[6]) = (255, 128);
         let mask = |tile: Vec<u8>| Mask { size: [256; 2], tiles: vec![Some(Arc::new(tile))] };
         let nothing = Mask { size: [256; 2], tiles: vec![None] };
-        document.select(Some(Selection { slots: vec![mask(vec![255; TILE_PIXELS]), mask(some), nothing] }));
+        document.select(Some(Selection {
+            slots: vec![mask(vec![255; TILE_PIXELS]), mask(some), nothing],
+            on_picture: None,
+        }));
         let alphas = |document: &Document, slot: usize| {
             let layer = &document.layers()[1];
             layer.slots[slot].get(0).map(|tile| [4, 5, 6, 7].map(|texel| tile[texel][3]))

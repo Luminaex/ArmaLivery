@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::blend::{Blend, composite, over};
 use crate::cutout::{Cutout, faded, has_paint};
 use crate::effects::{Effects, Under};
-use crate::placed::{Placed, Rendered};
+use crate::placed::{Content, Picture, Placed, Rendered};
 use crate::selection::Selection;
 use crate::surface::Surface;
 use crate::tiles::{self, Area, Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, tile_count, tiles_across};
@@ -336,8 +336,18 @@ impl Stack {
                 own.remove(&Arc::as_ptr(tile));
             }
         }
+        // a picture that was painted on is another file
+        let files = |stack: &Self| {
+            let contents = stack.layers.iter().filter_map(|layer| Some(&layer.object()?.content));
+            let file = |content: &Content| if let Content::Picture(p) = content { Some(p.file.clone()) } else { None };
+            contents.filter_map(file).collect::<Vec<_>>()
+        };
+        let others = files(other);
+        let mut files = files(self);
+        files.retain(|file| !others.iter().any(|other| Arc::ptr_eq(file, other)));
+        let pictures: usize = files.iter().map(|file| file.len()).sum();
         let selected = self.selection.as_ref().map_or(0, |own| own.bytes_beside(other.selection.as_deref()));
-        own.len() * TILE_PIXELS * size_of::<Pixel>() + selected
+        own.len() * TILE_PIXELS * size_of::<Pixel>() + pictures + selected
     }
 }
 
@@ -599,9 +609,17 @@ impl Document {
         self.commit();
     }
 
-    /// Together with other changes, in one step.
-    pub(crate) fn change_selection(&mut self, selection: Option<Selection>) {
+    /// As [`Self::select`], but no step yet.
+    pub fn change_selection(&mut self, selection: Option<Selection>) {
         self.change(|stack| stack.selection = selection.map(Arc::new));
+    }
+
+    /// Takes back the changes since the last commit.
+    pub fn revert(&mut self) {
+        if let Some(before) = self.pending.take() {
+            self.changed.extend(before.visible_differences(&self.stack));
+            self.stack = before;
+        }
     }
 
     /// Makes the changes since the last commit one step to undo, unless they came to nothing.
@@ -674,6 +692,14 @@ impl Document {
         self.change_layer(layer, |layer| (layer.slots, layer.object) = (slots, Some(Arc::new(object))));
     }
 
+    /// Says what the picture on a layer is now, after [`Self::change_object`] has shown it.
+    pub fn change_picture(&mut self, layer: usize, picture: Picture) {
+        self.change_layer(layer, |layer| {
+            let object = layer.object.as_mut().expect("a layer with a picture");
+            Arc::make_mut(object).content = Content::Picture(picture);
+        });
+    }
+
     /// Makes the texts and pictures of the chosen layers ordinary paint, which can be painted on but not changed as such.
     pub fn turn_into_paint(&mut self) {
         self.commit();
@@ -742,13 +768,15 @@ impl Document {
     }
 
     /// Takes the selected paint off the chosen layers, on all slots; half of it where half is selected. Returns whether
-    /// there was any: without a selection there is none.
+    /// there was any: without a selection there is none. Texts and pictures stay. It is one step with changes that are none
+    /// yet.
     pub fn delete_selected(&mut self) -> bool {
-        self.commit();
         let Some(selection) = self.selection().cloned() else { return false };
         let mut is_any = false;
         for layer in self.chosen() {
-            is_any |= self.delete_within(layer, &selection);
+            if self.stack.layers[layer].object.is_none() {
+                is_any |= self.delete_within(layer, &selection);
+            }
         }
         self.commit();
         is_any
@@ -756,7 +784,6 @@ impl Document {
 
     fn delete_within(&mut self, number: usize, selection: &Selection) -> bool {
         let layer = self.stack.layers[number].clone();
-        assert!(layer.object.is_none(), "a text or a picture is no paint");
         let painted: Vec<_> = layer.tiles().collect();
         let left = painted.into_par_iter().filter_map(|(slot, number, tile)| {
             let mask = selection.tile((slot, number))?;

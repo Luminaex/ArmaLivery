@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec3};
 use paint_core::{
-    Alignment, Cutout, Document, Layer, Moving, Placed, Selection, Spots, Squares, Surface, spots, upright,
+    Alignment, Cutout, Document, Layer, Lie, Moving, Placed, STEEP, Selection, Spots, Squares, Surface, spots, upright,
 };
 use rayon::prelude::*;
 
@@ -41,8 +41,8 @@ const LEAST_HELD: f32 = 0.5;
 /// A smaller share of the paint than this is lost along edges anyway, and nothing to speak of.
 const LITTLE: f32 = 0.02;
 pub const NO_PAINT: &str = "There is no paint to transform on what is chosen, within the selection";
-/// This many texels are looked up exactly while the pointer is dragged.
-const QUICK_TEXELS: f32 = 50_000.0;
+/// Of each slot this many texels are looked up exactly while the pointer is dragged.
+const QUICK_TEXELS: f32 = 30_000.0;
 
 /// A box around paint, in the plane of the surface or the texture.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,6 +75,8 @@ pub struct Placement {
     pub scale: f32,
     /// Left and right, and top and bottom.
     pub flips: [bool; 2],
+    /// It stays in the plane that it lies in, as a part of a picture does.
+    is_flat: bool,
 }
 
 /// The box as a view shows it, in points from the view's middle.
@@ -112,10 +114,14 @@ pub trait Held: Copy {
 
     /// A place on the target and the direction the surface faces there, for something as large as this.
     fn place_and_lean(&self, scene: &Scene<'_>, place: &Place) -> (Vec3, Vec3) {
-        match self.target() {
-            Target::Texture(_) => (place.at, place.normal),
-            Target::Model => (place.at, scene.leaning(place.at, place.normal, self.breadth() / 3.0)),
-        }
+        lean(self, scene, place)
+    }
+}
+
+fn lean(held: &impl Held, scene: &Scene<'_>, place: &Place) -> (Vec3, Vec3) {
+    match held.target() {
+        Target::Texture(_) => (place.at, place.normal),
+        Target::Model => (place.at, scene.leaning(place.at, place.normal, held.breadth() / 3.0)),
     }
 }
 
@@ -189,7 +195,16 @@ impl Placement {
     fn new(target: Target, source: Option<usize>, frame: Frame) -> Self {
         let (from, to) = (frame.centre, frame.centre);
         let touches = from;
-        Self { target, source, frame, from, to, touches, lie: Mat3::IDENTITY, turn: 0.0, scale: 1.0, flips: [false; 2] }
+        let (lie, turn, scale, flips) = (Mat3::IDENTITY, 0.0, 1.0, [false; 2]);
+        Self { target, source, frame, from, to, touches, lie, turn, scale, flips, is_flat: false }
+    }
+
+    /// Of a part of a picture that lies there. `centre`, `half`: the part's middle and half of its sides.
+    pub fn in_plane(lie: &Lie, centre: Vec3, half: Vec2) -> Self {
+        let half = half.extend(0.0);
+        let frame = Frame { centre, axes: lie.axes(), min: -half, max: half };
+        let target = lie.slot.map_or(Target::Model, Target::Texture);
+        Self { is_flat: true, ..Self::new(target, lie.slot, frame) }
     }
 
     /// How ways on the source change.
@@ -201,7 +216,7 @@ impl Placement {
         self.lie * self.frame.axes * turn * flip * self.frame.axes.transpose() * self.scale
     }
 
-    fn there(&self, place: Vec3) -> Vec3 {
+    pub fn there(&self, place: Vec3) -> Vec3 {
         self.to + self.linear() * (place - self.from)
     }
 
@@ -217,26 +232,42 @@ impl Placement {
         }
     }
 
-    fn is_where_it_was(&self) -> bool {
+    pub fn is_where_it_was(&self) -> bool {
         let is_still = self.from.distance(self.to) < 1e-5;
         is_still && self.linear().abs_diff_eq(Mat3::IDENTITY, 1e-4)
     }
 
-    fn handles(&self, sight: &Sight<'_>) -> Option<Handles> {
+    pub fn handles(&self, sight: &Sight<'_>) -> Option<Handles> {
         let Frame { centre, axes, min, max } = self.frame;
         let at = |x: f32, y: f32| self.there(centre + axes * Vec3::new(x, y, 0.0));
         Handles::new(sight, [at(min.x, min.y), at(max.x, min.y), at(max.x, max.y), at(min.x, max.y)])
     }
 
-    /// Where every texel of the new place gets its paint from. If it need not be `exact`, large paint on the model is
-    /// looked up more roughly, to keep up with the pointer.
-    /// `is_painted`: gets the numbers of the mesh's triangles.
+    /// Per slot the side of the squares of texels that are looked up at once. If it need not be `exact`, large paint on the
+    /// model is looked up more roughly, to keep up with the pointer: as much so as each slot's own texture needs.
+    fn sides(&self, scene: &Scene<'_>, exact: bool) -> Vec<usize> {
+        let area = (self.frame.max - self.frame.min).truncate().element_product() * self.scale * self.scale;
+        let side = |slot: &crate::model::SlotLayout| {
+            let texels = area * slot.density.unwrap_or(0.0).powi(2);
+            match texels / QUICK_TEXELS {
+                _ if exact || self.target != Target::Model => 1,
+                ..1.0 => 1,
+                ..4.0 => 2,
+                ..16.0 => 4,
+                _ => 8,
+            }
+        };
+        scene.model.slots.iter().map(side).collect()
+    }
+
+    /// Where every texel of the new place gets its paint from. `is_painted`: gets the numbers of the mesh's triangles.
+    /// `sides`: from [`Self::sides`].
     fn spots(
         &self,
         scene: &Scene<'_>,
         textures: &Surface,
         is_painted: impl Fn(usize) -> bool + Sync,
-        exact: bool,
+        sides: &[usize],
     ) -> Spots {
         let Frame { centre, axes, min, max } = self.frame;
         let back = self.linear().inverse();
@@ -247,7 +278,7 @@ impl Placement {
                 let radius = min.length().max(max.length()) * self.scale;
                 let densities = vec![1.0 / self.scale; scene.model.slots.len()];
                 let triangles = [2 * shown, 2 * shown + 1];
-                spots(textures, &triangles, self.there(centre), radius, &densities, 1, |place, _, _| {
+                spots(textures, &triangles, self.there(centre), radius, &densities, sides, |place, _, _| {
                     let from = self.from + back * (place - self.to);
                     let within = from - centre;
                     let is_inside = within.cmpge(min).all() && within.cmple(max).all();
@@ -275,30 +306,28 @@ impl Placement {
                 let density = |slot: &crate::model::SlotLayout| slot.density.unwrap_or(0.0) / self.scale;
                 let densities: Vec<_> = scene.model.slots.iter().map(density).collect();
                 let triangles = scene.triangles(middle, radius);
-                let size = (max - min).truncate() * self.scale;
-                let densest = scene.model.slots.iter().filter_map(|slot| slot.density).fold(0.0, f32::max);
-                let texels = size.element_product() * densest * densest;
-                let side = match texels / QUICK_TEXELS {
-                    _ if exact => 1,
-                    ..1.0 => 1,
-                    ..4.0 => 2,
-                    ..16.0 => 4,
-                    _ => 8,
-                };
-                spots(scene.surface, &triangles, middle, radius, &densities, side, |place, normal, guess| {
+                spots(scene.surface, &triangles, middle, radius, &densities, sides, |place, normal, guess| {
                     let from = self.from + back * (place - self.to);
                     let within = to_frame * (from - centre);
                     if within.cmplt(min).any() || within.cmpgt(max).any() {
                         return None;
                     }
                     let deeper = flat.0.z - within.z;
-                    if deeper > 0.0
-                        && (deeper > bent(within) || normal.dot(facing) <= 0.0 || !is_in_front(place, within))
-                    {
+                    let is_reached = || {
+                        let (before, behind) = ((max.z - within.z) * self.scale, (within.z - min.z) * self.scale);
+                        scene.is_reached((place, normal), facing, before, behind)
+                    };
+                    let is_plain = || normal.dot(facing) > 0.0 && is_in_front(place, within);
+                    if deeper > 0.0 && (deeper > bent(within) || !is_plain() && !is_reached()) {
                         return None;
                     }
                     let faces = (back * normal).normalize();
-                    scene.texel_near(from, faces, limit + deeper.max(0.0), guess, &is_painted)
+                    let limit = limit + deeper.max(0.0);
+                    // a step that is not there where the paint was gets what is behind it
+                    scene.texel_near(from, faces, limit, guess, &is_painted).or_else(|| {
+                        let is_step = normal.dot(facing) <= STEEP && is_reached();
+                        is_step.then(|| scene.texel_near(from, axes.z_axis, limit, guess, &is_painted))?
+                    })
                 })
             }
         }
@@ -320,6 +349,14 @@ impl Held for Placement {
 
     fn about_middle(&self) -> Self {
         Self { from: self.frame.centre, to: self.there(self.frame.centre), ..*self }
+    }
+
+    fn place_and_lean(&self, scene: &Scene<'_>, place: &Place) -> (Vec3, Vec3) {
+        if self.is_flat {
+            let facing = self.frame.axes.z_axis;
+            return (place.at - facing * facing.dot(place.at - self.frame.centre), facing);
+        }
+        lean(self, scene, place)
     }
 
     fn moved(&self, _: &Scene<'_>, grabbed: (Vec3, Vec3), to: (Vec3, Vec3)) -> Self {
@@ -625,14 +662,14 @@ impl Transforming {
         Some(1.0 - self.held).filter(|lost| self.placement.is_some() && *lost > LITTLE)
     }
 
-    fn spots_of(&self, placement: &Placement, scene: &Scene<'_>, textures: &Surface, exact: bool) -> Spots {
+    fn spots_of(&self, placement: &Placement, scene: &Scene<'_>, textures: &Surface, sides: &[usize]) -> Spots {
         let is_painted = |triangle: usize| self.on_model.as_ref().is_some_and(|on| on.is_painted[triangle]);
-        placement.spots(scene, textures, is_painted, exact)
+        placement.spots(scene, textures, is_painted, sides)
     }
 
-    /// The share of the paint that comes to some spot.
-    fn share(&mut self, spots: &Spots, source: Option<usize>, exact: bool) -> f32 {
-        let side = Squares::side(spots, exact);
+    /// The share of the paint that comes to some spot. `sides`: those that the spots were found with.
+    fn share(&mut self, spots: &Spots, source: Option<usize>, sides: &[usize]) -> f32 {
+        let side = Squares::side(spots, sides);
         let squares = self.squares.take().filter(|squares| squares.is_for(side, source));
         self.squares.insert(squares.unwrap_or_else(|| Squares::new(&self.cutouts, side, source))).held(spots)
     }
@@ -644,15 +681,17 @@ impl Transforming {
         if self.placed.is_some_and(|(placed, was_exact)| placed == placement && (was_exact || !exact)) {
             return;
         }
-        let mut spots = self.spots_of(&placement, scene, textures, exact);
-        self.held = self.share(&spots, placement.source, exact);
+        let sides = placement.sides(scene, exact);
+        let mut spots = self.spots_of(&placement, scene, textures, &sides);
+        self.held = self.share(&spots, placement.source, &sides);
         let last = self.placed.map(|(placed, _)| placed);
         if last != Some(placement) && self.held < LEAST_HELD * self.first_share(&placement, scene, textures) {
             (self.placement, self.is_kept_back) = (last, true);
             let Some(last) = last else { return self.held = 1.0 };
             placement = last;
-            spots = self.spots_of(&placement, scene, textures, exact);
-            self.held = self.share(&spots, placement.source, exact);
+            let sides = placement.sides(scene, exact);
+            spots = self.spots_of(&placement, scene, textures, &sides);
+            self.held = self.share(&spots, placement.source, &sides);
         }
         self.placed = Some((placement, exact));
         let moving = self.moving.take().unwrap_or_else(|| {
@@ -677,8 +716,9 @@ impl Transforming {
             return share;
         }
         let first = Placement::new(placement.target, placement.source, placement.frame);
-        let spots = self.spots_of(&first, scene, textures, true);
-        let share = self.share(&spots, placement.source, true);
+        let sides = first.sides(scene, true);
+        let spots = self.spots_of(&first, scene, textures, &sides);
+        let share = self.share(&spots, placement.source, &sides);
         self.first_held = Some((placement.target, share));
         share
     }

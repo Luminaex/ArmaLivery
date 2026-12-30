@@ -99,7 +99,11 @@ impl<V: Opened> Editor<'_, V> {
     fn delete_selected(&mut self) {
         self.step(|_| {}); // which puts down what is moved
         if let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) {
-            *self.error = open.canvas.delete_selected().err().map(|error| format!("{error:#}"));
+            *self.error = open
+                .canvas
+                .delete_selected(&open.vehicle, self.display, self.tool)
+                .err()
+                .map(|error| format!("{error:#}"));
         }
     }
 
@@ -361,7 +365,10 @@ impl<V: Opened> Editor<'_, V> {
 /// Whether deleting is about the selected paint. Several texts and pictures have none, so that it is about them.
 fn deletes_paint(document: &Document) -> bool {
     let chosen = document.chosen();
-    let has_paint = chosen.iter().any(|&layer| document.layers()[layer].object().is_none());
+    let is_text = |layer: usize| {
+        document.layers()[layer].object().is_some_and(|object| matches!(object.content, Content::Text(_)))
+    };
+    let has_paint = chosen.iter().any(|&layer| !is_text(layer));
     document.selection().is_some() && (chosen.len() == 1 || has_paint)
 }
 

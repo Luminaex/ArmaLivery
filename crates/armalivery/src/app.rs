@@ -765,10 +765,9 @@ impl Panels {
             self.variants_button(ui);
             self.colours_button(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hint = "Show it in the running game: in a test mission that ArmaLivery makes";
+                let hint = "Show everything that is open in the running game: in a test mission that ArmaLivery makes";
                 let label = (icon::PAPER_PLANE_TILT, "Send to game");
-                let is_own = self.open.as_ref().is_some_and(|open| open.vehicle.is_own());
-                let button = ui.add_enabled(!is_own, egui::Button::new(label).selected(true));
+                let button = ui.add_enabled(self.can_send(), egui::Button::new(label).selected(true));
                 let button = button.on_disabled_hover_text(live::NOT_OWN);
                 if button.on_hover_text(self.hint(hint, Action::SendToGame)).clicked() {
                     self.send_to_game(ui.ctx());

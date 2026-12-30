@@ -18,6 +18,8 @@ use crate::tiles::{Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, on_slots, til
 /// Places between two texels are rounded to one of this many, so that a texel that comes to lie on another one, but for
 /// the rounding of the numbers, keeps its colour.
 const PARTS_OF_A_TEXEL: f32 = 256.0;
+/// So many rows of a tile are looked up at a time. No square of [`spots`] is larger.
+const BAND: usize = 32;
 
 /// The selected paint of a layer, or all of it when nothing is selected, where it was.
 pub struct Cutout {
@@ -70,11 +72,11 @@ pub struct Spot {
 }
 
 impl Squares {
-    /// The squares are large enough that some spot is in each, if its paint has a place. `exact`: every texel was looked up.
-    pub fn side(spots: &Spots, exact: bool) -> u32 {
+    /// The squares are large enough that some spot is in each, if its paint has a place. `sides`: as for [`spots`].
+    pub fn side(spots: &Spots, sides: &[usize]) -> u32 {
         let level = spots.iter().flat_map(|(_, spots)| spots).map(|spot| spot.level).max();
-        let least = if exact { 8 } else { 16 };
-        (least << level.unwrap_or(0)).min(TILE)
+        let apart = spots.iter().map(|((slot, _), _)| sides[*slot] as u32).max();
+        ((2 * apart.unwrap_or(1)).max(8) << level.unwrap_or(0)).min(TILE)
     }
 
     /// `cutouts`: at least one, all of the same document. `source`: the only slot that counts, if not all do.
@@ -311,14 +313,15 @@ fn around(at: Vec2) -> [((i32, i32), f32); 4] {
 ///
 /// `source`: for a place on the surface and the direction it faces, a slot and a place on its texture in texels, or `None`;
 /// its number is as for [`crate::Source`]. `densities`: per slot, how many texels of the cut-out paint are as long as 1 is
-/// here. `side`: squares of this many texels get their paint from one place, which saves time while something is dragged.
+/// here. `sides`: per slot; squares of this many texels get their paint from one place, which saves time while something is
+/// dragged.
 pub fn spots(
     surface: &Surface,
     triangles: &[usize],
     centre: Vec3,
     radius: f32,
     densities: &[f32],
-    side: usize,
+    sides: &[usize],
     source: impl Fn(Vec3, Vec3, &mut usize) -> Option<(usize, Vec2)> + Sync,
 ) -> Spots {
     let ball = Ball { centre, radius };
@@ -328,31 +331,42 @@ pub fn spots(
         ball,
         |_| true,
         |pieces| {
-            let (mut out, mut hint) = (Vec::new(), 0);
-            // parts that share a place on the texture cannot both have their way: the first one that finds something does
-            let mut is_found = vec![false; TILE_PIXELS];
-            for piece in pieces {
-                let triangle = &surface.triangles[piece.triangle];
-                let across = TILE as usize / side;
-                let mut squares = vec![None; if side > 1 { across * across } else { 0 }];
-                visit(surface, piece, ball, |index, _, from_centre| {
-                    if is_found[index] {
-                        return;
-                    }
-                    let mut look_up = || source(centre + from_centre, triangle.normal, &mut hint);
-                    let (x, y) = (index % TILE as usize, index / TILE as usize);
-                    let from = match squares.get_mut(y / side * across + x / side) {
-                        Some(square) => *square.get_or_insert_with(look_up),
-                        None => look_up(),
-                    };
-                    if let Some(from) = from {
-                        is_found[index] = true;
-                        let ratio = (triangle.texel * densities[from.0]).max(1.0);
-                        let level = (ratio.log2().round() as usize).min(Cutout::LAST_LEVEL);
-                        out.push(Spot { index, from, level });
-                    }
-                });
-            }
+            let side = sides[pieces[0].tile.0];
+            let across = TILE as usize / side;
+            // paint is often on a few tiles only, which would leave most of the processor idle
+            let in_band = |band: usize| {
+                let (mut out, mut hint) = (Vec::new(), 0);
+                // parts that share a place on the texture cannot both have their way: the first one that finds something does
+                let mut is_found = vec![false; TILE_PIXELS];
+                // each with the piece that it was looked up for, as the next one does not lie in the same place
+                let mut squares = vec![(usize::MAX, None); if side > 1 { across * across } else { 0 }];
+                for (number, piece) in pieces.iter().enumerate() {
+                    let triangle = &surface.triangles[piece.triangle];
+                    visit(surface, piece, ball, |index, _, from_centre| {
+                        let (x, y) = (index % TILE as usize, index / TILE as usize);
+                        if y / BAND != band || is_found[index] {
+                            return;
+                        }
+                        let mut look_up = || source(centre + from_centre, triangle.normal, &mut hint);
+                        let from = match squares.get_mut(y / side * across + x / side) {
+                            Some((of, from)) if *of == number => *from,
+                            Some(square) => {
+                                *square = (number, look_up());
+                                square.1
+                            }
+                            None => look_up(),
+                        };
+                        if let Some(from) = from {
+                            is_found[index] = true;
+                            let ratio = (triangle.texel * densities[from.0]).max(1.0);
+                            let level = (ratio.log2().round() as usize).min(Cutout::LAST_LEVEL);
+                            out.push(Spot { index, from, level });
+                        }
+                    });
+                }
+                out
+            };
+            let out: Vec<_> = (0..TILE as usize / BAND).into_par_iter().flat_map_iter(in_band).collect();
             (!out.is_empty()).then_some(out)
         },
     )
@@ -552,13 +566,33 @@ mod tests {
         // everything above a row stays where it is, and the rest has no place
         let held = |row: f32| {
             let source = |place: Vec3, _: Vec3, _: &mut usize| (place.y < row).then_some((LEFT, place.truncate()));
-            let spots = spots(&textures, &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], 1, source);
-            Squares::new(&cutouts, Squares::side(&spots, true), None).held(&spots)
+            let spots = spots(&textures, &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], &[1; 2], source);
+            Squares::new(&cutouts, Squares::side(&spots, &[1; 2]), None).held(&spots)
         };
         assert_eq!((held(512.0), held(0.0)), (1.0, 0.0));
         // of 1536 texels 256 are in the line at the bottom
         let above = held(240.0);
         assert!((0.75..0.9).contains(&above), "{above}");
+    }
+
+    #[test]
+    fn a_fine_texture_does_not_make_a_coarse_one_rough() {
+        let textures = Surface::flat(&SIZES);
+        let source = |place: Vec3, _: Vec3, _: &mut usize| Some((LEFT, place.truncate()));
+        let places = |sides: &[usize]| {
+            let spots = spots(&textures, &[0, 1, 2, 3], Vec3::ZERO, 200.0, &[1.0; 2], sides, source);
+            let count = |slot: usize| {
+                let all = spots.iter().filter(|((other, _), _)| *other == slot).flat_map(|(_, spots)| spots);
+                let all: Vec<_> = all.map(|spot| spot.from.1.to_array().map(f32::to_bits)).collect();
+                (all.len(), all.into_iter().collect::<BTreeSet<_>>().len())
+            };
+            ([0, 1].map(count), Squares::side(&spots, sides))
+        };
+        let ([coarse, fine], side) = places(&[1, 8]);
+        assert_eq!((coarse.0, side), (coarse.1, 16));
+        assert!(fine.0 == coarse.0 && (fine.0 / 64..fine.0 / 40).contains(&fine.1), "{fine:?}");
+        // where each was looked up, small squares tell how much finds a place
+        assert_eq!(places(&[1, 1]).1, 8);
     }
 
     #[test]
@@ -568,8 +602,9 @@ mod tests {
         document.commit();
         let cutouts = [(0, Arc::new(Cutout::take(&document, 0).unwrap()))];
         let source = |place: Vec3, _: Vec3, _: &mut usize| Some((LEFT, place.truncate()));
-        let spots = spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], 1, source);
-        let held = |source| Squares::new(&cutouts, Squares::side(&spots, true), source).held(&spots);
+        let spots =
+            spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(128.0, 128.0, 0.0), 300.0, &[1.0; 2], &[1; 2], source);
+        let held = |source| Squares::new(&cutouts, Squares::side(&spots, &[1; 2]), source).held(&spots);
         assert_eq!(held(Some(LEFT)), 1.0);
         assert!(held(None) < 0.1);
     }
@@ -593,7 +628,7 @@ mod tests {
         };
         let (centre, radius) = (middle.extend(0.0), (min.distance(max) / 2.0 + 2.0) * scale);
         let textures = Surface::flat(&SIZES);
-        let spots = spots(&textures, &[2 * to, 2 * to + 1], centre, radius, &[1.0 / scale; 2], 1, source);
+        let spots = spots(&textures, &[2 * to, 2 * to + 1], centre, radius, &[1.0 / scale; 2], &[1; 2], source);
         let mut moving = Moving::new(document, vec![(0, cutout)], &[]);
         moving.place(document, &spots, |slot| slot == LEFT);
         moving.finish(document, &spots, |slot| slot == LEFT);
@@ -718,7 +753,7 @@ mod tests {
             let from = place - Vec3::X;
             (from.x < 0.0).then(|| (LEFT, Vec2::new(from.x + 1.0, 0.5 - from.y) * 256.0 + 128.0))
         };
-        let spots = spots(&surface, &[0, 1, 2, 3], Vec3::new(0.5, 0.0, 0.0), 0.6, &[256.0; 2], 1, source);
+        let spots = spots(&surface, &[0, 1, 2, 3], Vec3::new(0.5, 0.0, 0.0), 0.6, &[256.0; 2], &[1; 2], source);
         let mut moving = Moving::new(&document, vec![(0, cutout)], &[]);
         moving.place(&mut document, &spots, |_| true);
         moving.finish(&mut document, &spots, |_| true);
@@ -747,7 +782,8 @@ mod tests {
         let cutout = Arc::new(Cutout::take(&document, 0).unwrap());
         let mut moving = Moving::new(&document, vec![(0, cutout)], &[]);
         let source = |place: Vec3, _: Vec3, _: &mut usize| Some((LEFT, place.truncate()));
-        let spots = spots(&Surface::flat(&SIZES), &[2, 3], Vec3::new(170.0, 200.0, 0.0), 80.0, &[1.0; 2], 1, source);
+        let spots =
+            spots(&Surface::flat(&SIZES), &[2, 3], Vec3::new(170.0, 200.0, 0.0), 80.0, &[1.0; 2], &[1; 2], source);
         moving.place(&mut document, &spots, |_| true);
         assert!(document.flatten(LEFT) != before && document.is_painted(1) && !document.is_settled());
         moving.restore(&mut document);
@@ -775,7 +811,8 @@ mod tests {
             let from = place.truncate() - Vec2::new(200.0, 100.0);
             (from.cmpge(Vec2::ZERO).all()).then_some((LEFT, from))
         };
-        let spots = spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(370.0, 300.0, 0.0), 80.0, &[1.0; 2], 1, source);
+        let spots =
+            spots(&Surface::flat(&SIZES), &[0, 1], Vec3::new(370.0, 300.0, 0.0), 80.0, &[1.0; 2], &[1; 2], source);
         let mut moving = Moving::new(&document, cutouts(&document), &[]);
         moving.place(&mut document, &spots, |slot| slot == LEFT);
         moving.restore(&mut document);

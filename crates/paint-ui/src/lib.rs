@@ -22,6 +22,7 @@ pub mod mesh;
 pub mod model;
 pub mod open;
 pub mod palettes;
+pub mod picturing;
 pub mod placing;
 pub mod remembered;
 pub mod selecting;

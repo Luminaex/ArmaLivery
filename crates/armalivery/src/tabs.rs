@@ -2,7 +2,8 @@
 //! behind it as they were left.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, vec2};
 use egui_phosphor::regular as icon;
@@ -125,10 +126,8 @@ impl Panels {
 
     /// The tab that a project is open in.
     pub fn tab_of(&self, project: &Path) -> Option<usize> {
-        let wanted = fs::canonicalize(project).ok()?;
-        let is_it = |open: &OpenVehicle| {
-            open.project.as_ref().and_then(|own| fs::canonicalize(own).ok()) == Some(wanted.clone())
-        };
+        let wanted = file_at(project)?;
+        let is_it = |open: &OpenVehicle| open.project.as_deref().and_then(file_at).as_ref() == Some(&wanted);
         self.tabs().find(|(_, open)| is_it(open)).map(|(number, _)| number)
     }
 
@@ -153,13 +152,23 @@ impl Panels {
                 }
             }
         });
-        match click {
+        // a key in the same frame may have begun something that is for the tab in front
+        match click.filter(|_| !self.is_blocked()) {
             Some(Click::Show(number)) => self.show_tab(number),
             Some(Click::Close(number)) => self.request(ui.ctx(), Next::CloseTab(number)),
             Some(Click::New) => self.new_tab(),
             None => {}
         }
     }
+}
+
+/// The one name of a file, however its path is written. One that is gone, but could be written again, has one too: its folder
+/// and its name, in which capital letters do not count.
+fn file_at(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().or_else(|| {
+        let folder = fs::canonicalize(path.parent()?).ok()?;
+        Some(folder.join(path.file_name()?.to_string_lossy().to_lowercase()))
+    })
 }
 
 /// What its tab, and a question about it, call something that is open.
@@ -172,7 +181,8 @@ pub fn title(open: &OpenVehicle) -> String {
 fn tab(ui: &mut egui::Ui, open: Option<&OpenVehicle>, number: usize, is_front: bool, width: f32) -> Option<Click> {
     let (space, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
     let rect = space.with_min_y(space.top() + 5.0);
-    let id = ui.scope_id().with(("project tab", number));
+    // not by its number, which is another one's once a tab before it is closed
+    let id = ui.scope_id().with(("project tab", open.map(|open| Arc::as_ptr(&open.vehicle))));
     let response = ui.interact(rect, id, Sense::click());
     let close = Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
     let close = ui.interact(close, id.with("close"), Sense::click());

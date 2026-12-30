@@ -86,8 +86,8 @@ Whatever you open gets a tab of its own, in the strip under the top bar. **+** o
 changes; a star before the name means that something is not saved. Another variant or colour of what you are painting stays in the
 same tab. A project that is open already is shown, not opened twice.
 
-Closing a tab asks about unsaved work, and closing ArmaLivery asks once about all tabs. **Send to game** and the export are about
-the tab in front. Every tab takes memory, on the graphics card too, so close those you are done with.
+Closing a tab asks about unsaved work, and closing ArmaLivery asks once about all tabs. **Send to game** shows all tabs, and
+the export is about the one in front. Every tab takes memory, on the graphics card too, so close those you are done with.
 
 ## Save your work
 

@@ -5,12 +5,15 @@
 1. Press **Send to game**. With several Arma 3 profiles, ArmaLivery asks once which one you play with;
    [Settings](Settings.md) can change it.
 2. In Arma 3, open the editor on the map **Virtual Reality**, open the scenario `ArmaLivery_live_test` and play it in
-   singleplayer. What you painted stands in front of you.
-3. Paint on, press **Send to game** again and switch back to the game: it changes after about a second.
+   singleplayer. What is open stands in a row in front of you, each tab with its own painting. The action menu (the mouse wheel)
+   takes you to each: **Go to ...**.
+3. Paint on, press **Send to game** again and switch back to the game: it changes after about a second. What you opened in the
+   meantime comes along, and what you closed goes.
 
 It needs no mod, but Arma 3 2.20 or newer. If nothing changes, look whether the scenario is really playing and whether it is
 in the profile that you play with. A profile that the game was told to keep elsewhere (`-profiles`) is not found. It has been
-tried in the game with a vehicle; uniforms and backpacks not yet.
+tried in the game with one vehicle and with several; uniforms and backpacks not yet. A scenario that is still being played from
+ArmaLivery 0.1.2 or older has to be started again once.
 
 The mission is a folder in the profile's `missions`. You may change it in the editor (time of day, weather), but `init.sqf` is
 put back to ArmaLivery's own. ArmaLivery never writes to a folder of that name that it did not make. You can delete it while the
@@ -38,7 +41,7 @@ tried in the game yet. When a player whose own squad has a logo gets in, the gam
 
 If you painted several [variants](Painting.md#variants), every texture is written once. A file is named after the variant that
 was open when its texture first came up. The export window shows the code for the open variant, **Code for** that of the others,
-and the text file has it for all of them. **Send to game** shows the open one.
+and the text file has it for all of them. **Send to game** shows the open one of each tab.
 
 The squad logo is only in the code of the variant that is open.
 
@@ -61,8 +64,8 @@ backpack, so the script has to run again then, and after a respawn.
 
 For a [model of your own](Getting-started.md#open-your-own-model) there are only textures: a `.paa` and a `.png` for each slot that has
 paint. They have the names that the model has for them, so they can go to the same place in your addon. A slot without a texture is
-named after the model and its selection. There is no code, and **Send to game** does not work, because the game does not know
-the model.
+named after the model and its selection. There is no code, and **Send to game** leaves it out and says so,
+because the game does not know the model.
 
 An export never writes over a file that lies under your paint: choose another folder.
 

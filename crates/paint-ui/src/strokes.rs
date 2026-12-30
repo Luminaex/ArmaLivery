@@ -4,11 +4,11 @@
 use anyhow::{Result, ensure};
 use glam::{Vec2, Vec3};
 use paint_core::{
-    Alignment, Brush, Dab, Document, Dynamics, Ink, Pixel, Snapshot, Source, Spacing, Stroke, Surface, Tip, mirrored,
-    upright,
+    Alignment, Brush, Dab, Document, Dynamics, Ink, Pixel, STEEP, Snapshot, Source, Spacing, Stroke, Surface,
+    TURNED_AWAY, Tip, mirrored, upright,
 };
 
-use crate::bvh::Ray;
+use crate::bvh::{Hit, Ray};
 use crate::canvas::{Kind, Place, Target, Tool};
 use crate::model::{Display, Model};
 
@@ -139,6 +139,11 @@ impl Cloning {
     }
 }
 
+/// Metres. What lies this close over a place is not in the way.
+const NOT_HIDING: f32 = 0.002;
+/// The way along a step leaves it at this slope, for the sake of steps that are not quite flat.
+const OFF_A_STEP: f32 = 0.05;
+
 impl Scene<'_> {
     pub fn shows(&self, number: usize) -> bool {
         self.display.shows(self.model.mesh.group_of(self.mesh_numbers[number]))
@@ -178,6 +183,30 @@ impl Scene<'_> {
         let hit = self.model.pick(ray, self.display).filter(|hit| hit.distance <= 2.0 * reach)?;
         let faces = self.model.mesh.normal(hit.triangle);
         (faces.dot(normal) > 0.0).then_some((ray.origin + ray.direction * hit.distance, faces))
+    }
+
+    /// Whether what is thrown onto the surface gets to a place that faces the direction `normal`. `facing`: where it comes
+    /// from. `before`, `behind`: it comes from so far away, and goes so far past the place.
+    ///
+    /// Steps in what it falls on get some too, such as the underside of a ledge, and so does what lies in the shadow of one.
+    /// The way there is along the step then. A step has something behind it that the rest falls on: a belly or a roof has not.
+    pub fn is_reached(&self, (place, normal): (Vec3, Vec3), facing: Vec3, before: f32, behind: f32) -> bool {
+        let hit = |origin: Vec3, direction: Vec3| self.model.pick(Ray { origin, direction }, self.display);
+        let faces = |hit: &Hit| self.model.mesh.normal(hit.triangle).dot(facing);
+        let along = |step: Vec3, way: Vec3| (way - step * way.dot(step) + step * OFF_A_STEP).normalize();
+        let beside = place + normal * NOT_HIDING;
+        let is_open = |way: Vec3| hit(beside, way).is_none_or(|hit| hit.distance > before);
+        if normal.dot(facing) > STEEP {
+            let in_the_way = hit(place + facing * NOT_HIDING, facing).filter(|hit| hit.distance <= before);
+            return in_the_way.is_none_or(|hit| {
+                // of a ledge one sees the underside from here
+                let is_ledge = (TURNED_AWAY..0.0).contains(&faces(&hit));
+                is_ledge && is_open(along(self.model.mesh.normal(hit.triangle), facing))
+            });
+        }
+        let is_backed =
+            || hit(beside, along(normal, -facing)).is_some_and(|hit| hit.distance <= behind && faces(&hit) > STEEP);
+        normal.dot(facing) > TURNED_AWAY && is_open(along(normal, facing)) && is_backed()
     }
 
     /// The slot and the texel on the surface next to a place that faces a direction; `None` where the surface has ended
@@ -237,6 +266,16 @@ impl ActiveStroke {
             dabs: Vec::new(),
             mirrored: Vec::new(),
         }
+    }
+
+    /// Paints on this side of the model only.
+    pub fn without_mirror(self) -> Self {
+        Self { mirror: false, ..self }
+    }
+
+    /// Whether there are dabs that are not painted yet.
+    pub fn is_waiting(&self) -> bool {
+        !self.dabs.is_empty()
     }
 
     /// The pointer went to a place, or off the target.

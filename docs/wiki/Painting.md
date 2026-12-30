@@ -12,7 +12,7 @@ The left button paints: in the 3D view across every texture slot under the brush
 | **S** | Clone: **Alt**+click where to copy from, then paint |
 | **G** | Fill: a whole UV island, or the part of it with a similar colour |
 | **I** | Eyedropper (or **Alt**+click with any tool but Clone) |
-| **M** | Select by rectangle, lasso, UV island or colour. With **Island**, click parts one by one to add them, and click one again to take it out. With the others **Shift** adds and **Alt** subtracts; **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layers |
+| **M** | Select by rectangle, lasso, UV island, triangle or colour. With **Island**, click parts one by one to add them, and click one again to take it out. **Triangle** does the same with [single triangles](#single-triangles). With the others **Shift** adds and **Alt** subtracts; **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layers |
 | **T** | Transform: move, scale, turn or flip. **Enter** puts it down, **Esc** cancels |
 | **X** | Text: write it at the top, then click where it should go |
 | **P** | Picture: a PNG, placed in the same way |
@@ -22,6 +22,13 @@ The left button paints: in the 3D view across every texture slot under the brush
 out alike, such as another colour of the same vehicle.
 
 In the 3D view a selection takes what you can see, not what is behind. Brush, eraser, fill and clone stay inside it.
+
+### Single triangles
+
+With Select and **Triangle** both views show the wireframe, whether it is switched on or not, and the triangle under the pointer is
+marked. Click one to add it, and again to take it out. Drag to add all that the pointer passes; a drag that starts on a selected
+one takes them out. Each drag is one step to undo. In the 3D view only what you see is picked, and in the UV view every shown part
+that uses the place. Zoom in for small ones: a triangle smaller than a pixel of its texture cannot be selected.
 
 ## Colours
 
@@ -38,7 +45,8 @@ pressure and presets. Presets from the community are listed below your own.
 ## Texts and pictures
 
 A text or a picture has a layer of its own, lies on the surface across panels and slots, and stays editable: choose its
-layer to change, move, turn, scale or flip it. **Another** puts the next one down, **To paint** turns it into ordinary paint.
+layer to change, move, turn, scale or flip it. **Another** puts the next one down, like the one in hand, and **To paint** turns
+it into ordinary paint.
 A click in the UV view lays it flat on that texture.
 
 Drag it, or its corners and knob. A click anywhere else, on the model or beside it, only lets go of it: nothing moves, and
@@ -49,6 +57,33 @@ other. Transform treats paint in the same way: a click beside the box leaves the
 Dragged over a seam or an edge, paint follows the surface. Where less than half of it would find a place it stays at the last one
 that holds it, and the line at the bottom says so. It also says how much is cut off when you put it down, such as over a window or
 past the end of the model. A text or picture that went along to where nothing of it can be seen is still in the list of layers.
+
+Texts, pictures and moved paint also cover steps in what they lie on, such as the underside of a ledge, and there the picture is
+drawn out along the step. A step has something behind it that is covered too: the belly and the roof of a vehicle get nothing from
+its side. Glass has no texture that could be painted.
+
+### Changing a picture itself
+
+Choose the picture's layer and take the brush or the eraser: they paint on the picture and take parts of it away, in both views,
+and nothing beside it changes. The bar says **On the picture** then. It stays a picture that you can move, turn, scale and
+duplicate, with what you did to it. Choose another layer to paint on that again.
+
+To cut a part out, such as the white background of a logo:
+
+1. Choose its layer and take Select (**M**) with **Colour**.
+2. Click the background. With **Everywhere** the same colour inside letters is selected too, and **Tolerance** says how different
+   it may be.
+3. Press **Delete**.
+
+Rectangle and lasso work in the same way, and the brush and the eraser stay inside what is selected. A colour is selected by the
+picture's own pixels, and rectangle and lasso by those of the model's texture. The PNG file on your disk stays as it is. Clone and
+Fill do not work on a picture, and nothing here does on a text: **To paint** makes ordinary paint of them first.
+
+To move only a part of a picture, select it and take **Transform** (**T**): the box goes round what is selected, and dragging,
+turning, scaling and flipping it leaves the rest where it is. **Enter** or another tool puts it down as one step to undo, and
+**Esc** puts it back. The place it came from is see-through then, and the picture grows if the part goes out over its edge. The part
+stays in the plane of the picture. The box can be a little larger than what you drew where the picture runs over a window or a gap:
+its pixels there belong to what is next to them. With nothing selected, Transform moves the whole picture.
 
 You can also drop a PNG onto the window: the Picture tool then has it in hand, and the next click puts it on a new layer.
 
@@ -93,7 +128,8 @@ One stack covers all slots. Each layer has an opacity and a blend mode.
   to move. A right click on a layer has all of this too, and **Clear**, which takes everything off it.
 - While something is selected, **Delete** only takes the selected paint off the chosen layers, on all slots at once. The button
   then says **Delete selected**, and **Clear** in the right click menu becomes **Delete selected paint**; **Delete layer** is
-  still there. A text or picture has to be turned into paint first, with **To paint**.
+  still there. Of a [picture](#changing-a-picture-itself) it takes that part out; a text has to be turned into paint first,
+  with **To paint**.
 - **Alt**+click on a layer's tick shows only that layer, or all that are chosen. The same again brings back those that were shown before. If you change
   a tick by hand in between, that counts from then on.
 - Deleting the only layer asks first: its paint goes and an empty layer takes its place. Undo brings it back.
