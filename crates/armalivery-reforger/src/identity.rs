@@ -138,6 +138,15 @@ impl Identity {
         Ok(())
     }
 
+    /// Makes it the mod that a project's file has by now, under its own name and with the newer version of the two.
+    pub fn go_on_from(&mut self, newest: Self) {
+        let version = self.published();
+        *self = Self { name: std::mem::take(&mut self.name), ..newest };
+        if version > self.published() {
+            self.set_published(version).expect("a mod with a version has a name that can be used");
+        }
+    }
+
     /// The number for something in the mod: 16 digits, the same each time for the same `what`.
     pub fn guid(&self, what: &str) -> Result<String> {
         let seed = self.seed.to_le_bytes();
@@ -207,6 +216,22 @@ mod tests {
         assert_eq!(identity, named("One"));
         let before: Identity = serde_json::from_str(r#"{"seed": 1, "name": "One"}"#).unwrap();
         assert_eq!(before.published(), None, "projects from before there was publishing");
+    }
+
+    #[test]
+    fn a_copy_goes_on_as_the_mod_that_was_published_since() {
+        let version = |text: &str| Some(text.parse().unwrap());
+        let mut file = named("One");
+        file.set_published(version("1.0.2")).unwrap();
+        for (seed, own, both) in [(file.seed, "1.0.1", "1.0.2"), (1, "1.0.1", "1.0.2"), (1, "1.0.3", "1.0.3")] {
+            let mut copy = Identity { seed, ..named("One") };
+            copy.set_published(version(own)).unwrap();
+            copy.go_on_from(file.clone());
+            assert_eq!((copy.seed, copy.published()), (file.seed, version(both)));
+        }
+        let mut renamed = Identity { seed: 1, ..named("Two") };
+        renamed.go_on_from(file.clone());
+        assert_eq!((renamed.name.as_str(), renamed.seed, renamed.published()), ("Two", file.seed, None));
     }
 
     #[test]

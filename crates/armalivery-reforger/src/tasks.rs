@@ -25,6 +25,7 @@ use crate::export_window::{self, ExportAnswer, ExportWindow, Target};
 use crate::identity::{Identity, Version};
 use crate::programs::{self, Programs, Progress};
 use crate::publish_window::{self, PublishAnswer, PublishWindow};
+use crate::tabs::{self, ExportedAs, is_same_file, is_unsaved};
 use crate::vehicle::Vehicle;
 
 pub const PROJECT: Format = Format { program: "ArmaLivery Reforger", former: None, ending: "reforgerlivery" };
@@ -42,6 +43,8 @@ pub struct Busy {
 pub enum Done {
     /// With the mod that its project was exported as before.
     Opened(Box<Open<Vehicle>>, Option<Identity>),
+    /// As `Opened`, from an autosave that was left behind. There may be more of them.
+    Recovered(Box<Open<Vehicle>>, Option<Identity>),
     Saved {
         path: PathBuf,
         version: u64,
@@ -55,13 +58,17 @@ pub enum Done {
     Published(Version),
 }
 
-/// What comes after the open document is saved, most of which gives it up.
+/// What the user wants to be done, as far as something else can come before it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     /// The vehicle's prefab.
     OpenVehicle(String),
     OpenProject(PathBuf),
     Recover(Orphan),
+    /// By its number in the strip.
+    CloseTab(usize),
+    /// Saves everything that this would lose, one after the other, and then does it.
+    AfterSaving(Box<Next>),
     /// The folder in which the mod gets one of its own.
     Export(PathBuf),
     /// The same, then opens it in Workbench.
@@ -72,7 +79,7 @@ pub enum Next {
 }
 
 pub enum Dialog {
-    /// The document has changes that are not saved.
+    /// It would lose changes that are not saved.
     Unsaved(Next),
     /// Autosaves that a crash left behind.
     Recover(Recovery),
@@ -127,9 +134,12 @@ fn open(
             let identity = project.map(|path| identity_in(path)).transpose()?.flatten();
             Ok((opened, identity))
         }
-        Next::Export(_) | Next::OpenInWorkbench(_) | Next::Publish(..) | Next::Quit => {
-            unreachable!("this opens nothing")
-        }
+        Next::CloseTab(_)
+        | Next::AfterSaving(_)
+        | Next::Export(_)
+        | Next::OpenInWorkbench(_)
+        | Next::Publish(..)
+        | Next::Quit => unreachable!("this opens nothing"),
     }
 }
 
@@ -139,29 +149,56 @@ fn identity_in(project: &Path) -> Result<Option<Identity>> {
 }
 
 impl Workspace {
-    /// Does what the user asked for, after asking about unsaved changes.
+    /// Does what the user asked for, after asking about unsaved changes that would be lost.
     pub fn request(&mut self, ctx: &egui::Context, next: Next) {
         self.error = None;
-        if self.has_unsaved_changes() {
-            self.dialog = Some(Dialog::Unsaved(next));
-        } else {
+        let unsaved = self.unsaved_before(&next);
+        if unsaved.is_empty() {
             self.perform(ctx, next);
+        } else {
+            if !unsaved.contains(&self.place) {
+                self.show_tab(unsaved[0]); // so that one sees what the question is about
+            }
+            self.dialog = Some(Dialog::Unsaved(next));
         }
     }
 
-    /// Changes include a stroke that is still being painted.
-    fn has_unsaved_changes(&mut self) -> bool {
-        self.open.as_mut().is_some_and(|open| {
-            open.canvas.settle();
-            open.canvas.document.has_unsaved_changes()
-        })
+    /// The tabs whose changes something would lose. Changes include a stroke that is still being painted.
+    fn unsaved_before(&mut self, next: &Next) -> Vec<usize> {
+        self.tabs_mut().for_each(|open| open.canvas.settle());
+        let is_lost = |number: usize| match next {
+            Next::CloseTab(closed) => number == *closed,
+            Next::Quit => true,
+            _ => false,
+        };
+        let unsaved =
+            self.tabs().filter(|(number, open, exported_as)| is_lost(*number) && is_unsaved(open, exported_as));
+        unsaved.map(|(number, ..)| number).collect()
+    }
+
+    /// Saves the first tab that something would lose and comes back for the next one, until it can be done.
+    fn save_before(&mut self, ctx: &egui::Context, next: Next) {
+        match self.unsaved_before(&next).first() {
+            Some(&number) => {
+                self.show_tab(number);
+                self.save(ctx, false, Some(Next::AfterSaving(Box::new(next))));
+            }
+            None => self.perform(ctx, next),
+        }
     }
 
     fn perform(&mut self, ctx: &egui::Context, next: Next) {
+        if let Next::OpenProject(path) = &next
+            && let Some(number) = self.tab_of(path)
+        {
+            return self.show_tab(number);
+        }
         let what = match &next {
             Next::OpenVehicle(path) => path.clone(),
             Next::OpenProject(path) => path.display().to_string(),
             Next::Recover(orphan) => format!("the autosave of {}", orphan.about.name),
+            Next::CloseTab(number) => return self.close_tab(*number),
+            Next::AfterSaving(next) => return self.save_before(ctx, (**next).clone()),
             Next::Export(addons) => return self.export(ctx, addons.clone()),
             Next::OpenInWorkbench(addons) => return self.open_in_workbench(ctx, addons.clone()),
             Next::Publish(addons, version, notes) => {
@@ -176,11 +213,15 @@ impl Workspace {
         let (catalogue, gpu, autosaves) = (self.catalogue.clone(), self.gpu.clone(), self.places.autosaves());
         self.start(ctx, format!("Opening {what}"), None, move || {
             let (opened, identity) = open(&catalogue, &gpu, &autosaves, &next)?;
-            Ok(Done::Opened(Box::new(opened), identity))
+            let opened = Box::new(opened);
+            Ok(match next {
+                Next::Recover(_) => Done::Recovered(opened, identity),
+                _ => Done::Opened(opened, identity),
+            })
         });
     }
 
-    /// Asks about autosaves that a crash left behind.
+    /// Asks about autosaves that a crash left behind, as long as there are any.
     pub fn offer_recovery(&mut self) {
         match Orphan::find(PROJECT, &self.places.autosaves()) {
             Ok((orphans, problems)) => {
@@ -193,19 +234,12 @@ impl Workspace {
         }
     }
 
-    /// Lets go of the open document, once it is saved or the user does not want it.
-    fn give_up_document(&mut self) {
-        if let Some(open) = self.open.take()
-            && let Err(error) = open.autosave.discard()
-        {
-            self.error = Some(format!("{error:#}"));
-        }
-    }
-
     /// Called as the program ends. Unsaved changes that nobody was asked about keep their autosave.
     pub fn leave(&mut self) {
-        if self.may_close || !self.has_unsaved_changes() {
-            self.give_up_document();
+        let kept = if self.may_close { Vec::new() } else { self.unsaved_before(&Next::Quit) };
+        let all: Vec<_> = self.tabs().map(|(number, ..)| number).collect();
+        for number in all.into_iter().rev().filter(|number| !kept.contains(number)) {
+            self.close_tab(number);
         }
     }
 
@@ -246,8 +280,11 @@ impl Workspace {
         }
         if let Some(busy) = &mut self.busy {
             busy.then = Some(Next::Quit);
-        } else if self.has_unsaved_changes() {
-            self.dialog = Some(Dialog::Unsaved(Next::Quit));
+        } else if !self.unsaved_before(&Next::Quit).is_empty() {
+            if let Some(Dialog::Publish(window)) = self.dialog.take() {
+                self.exported_as.change_notes = window.notes; // the question takes its place
+            }
+            self.request(ctx, Next::Quit);
         } else {
             return;
         }
@@ -261,31 +298,22 @@ impl Workspace {
         let Some(result) = self.busy.as_ref().and_then(|busy| busy.job.finished()) else { return };
         let Some(Busy { what, then, .. }) = self.busy.take() else { return };
         match result {
-            Ok(Done::Opened(opened, identity)) => {
-                self.display.switched_off_slots.clear();
-                self.display.parts = opened.vehicle.start();
-                self.display.model = opened.vehicle.path.clone();
-                self.give_up_document();
-                if let Some(path) = &opened.project {
-                    self.remember_project(path);
-                }
-                self.identity =
-                    identity.clone().unwrap_or_else(|| Identity::new(format!("{} livery", opened.vehicle.name)));
-                // what a recovered document has of it is in the file that it does not go over by itself
-                self.saved_identity = identity.filter(|_| opened.project.is_some());
-                self.open = Some(*opened);
+            Ok(Done::Opened(opened, identity)) => self.show_opened(*opened, identity),
+            Ok(Done::Recovered(opened, identity)) => {
+                self.show_opened(*opened, identity);
+                self.offer_recovery();
             }
             Ok(Done::Exported(exported)) => self.dialog = Some(Dialog::Exported(exported)),
             Ok(Done::Tried) => self.dialog = Some(Dialog::Tried),
             Ok(Done::OpenedInWorkbench) => self.offer_to_publish(),
             Ok(Done::Published(version)) => {
-                self.change_notes.clear();
+                self.exported_as.change_notes.clear();
                 self.dialog = Some(Dialog::Published(version));
-                self.note_published(ctx, Some(version));
+                return self.note_published(ctx, Some(version), then);
             }
             Ok(Done::Saved { path, version, identity }) => {
                 self.remember_project(&path);
-                self.saved_identity = Some(identity);
+                self.exported_as.saved = Some(identity);
                 if let Some(open) = &mut self.open {
                     open.canvas.document.mark_saved(version);
                     open.project = Some(path);
@@ -301,6 +329,21 @@ impl Workspace {
         }
         if let Some(next) = then {
             self.request(ctx, next);
+        }
+    }
+
+    fn show_opened(&mut self, opened: Open<Vehicle>, identity: Option<Identity>) {
+        // what a recovered document has of it is in the file that it does not go over by itself
+        let saved = identity.clone().filter(|_| opened.project.is_some());
+        let mut exported_as = ExportedAs::new(format!("{} livery", opened.vehicle.name));
+        exported_as.saved = saved;
+        if let Some(identity) = identity {
+            exported_as.identity = identity;
+        }
+        let project = opened.project.clone();
+        self.add_tab(opened, exported_as);
+        if let Some(path) = project {
+            self.remember_project(&path);
         }
     }
 
@@ -333,10 +376,22 @@ impl Workspace {
     }
 
     pub fn save_to(&mut self, ctx: &egui::Context, path: PathBuf, then: Option<Next>) {
+        if self.is_behind(&path) {
+            let problem = format!("{} is open in another tab. Save this one as another file", path.display());
+            return self.error = Some(problem);
+        }
         let Some(open) = &mut self.open else { return };
         open.canvas.settle();
+        // it may have been published since, from another tab
+        if open.recovered_from.as_ref().is_some_and(|before| before.exists() && is_same_file(before, &path)) {
+            match identity_in(&path) {
+                Ok(Some(newest)) => self.exported_as.identity.go_on_from(newest),
+                Ok(None) => {}
+                Err(error) => return self.error = Some(format!("{error:#}")),
+            }
+        }
         let (document, prefab) = (open.canvas.document.clone(), open.vehicle.path.clone());
-        let identity = self.identity.clone();
+        let identity = self.exported_as.identity.clone();
         self.start(ctx, format!("Saving {}", path.display()), then, move || {
             let mut file = Cursor::new(Vec::new());
             project::save(PROJECT, &document, &prefab, &mut file)?;
@@ -351,7 +406,7 @@ impl Workspace {
         let open = self.open.as_mut()?;
         open.canvas.settle();
         let (document, catalogue, identity) =
-            (open.canvas.document.clone(), self.catalogue.clone(), self.identity.clone());
+            (open.canvas.document.clone(), self.catalogue.clone(), self.exported_as.identity.clone());
         let mesh = &open.vehicle.mesh;
         let subject = Subject { prefab: open.vehicle.path.clone(), width: mesh.max.x - mesh.min.x };
         Some(move |addons: &Path| export::run(&catalogue.files, &subject, &document, &identity, addons))
@@ -360,7 +415,7 @@ impl Workspace {
     /// The project has to know by then which mod it is.
     fn export(&mut self, ctx: &egui::Context, addons: PathBuf) {
         let Some(export) = self.exporting() else { return };
-        let what = format!("Exporting {}", self.identity.name);
+        let what = format!("Exporting {}", self.exported_as.identity.name);
         self.start(ctx, what, None, move || Ok(Done::Exported(export(&addons)?)));
     }
 
@@ -370,7 +425,7 @@ impl Workspace {
     }
 
     fn know_mod_then(&mut self, ctx: &egui::Context, next: Next) {
-        if self.saved_identity.as_ref() == Some(&self.identity) {
+        if self.exported_as.saved.as_ref() == Some(&self.exported_as.identity) {
             self.perform(ctx, next);
         } else {
             self.save(ctx, false, Some(next));
@@ -384,7 +439,7 @@ impl Workspace {
         }
         let Some(export) = self.exporting() else { return };
         let (folder, profile) = (self.places.trying(), self.places.game_profile());
-        self.start_steps(ctx, format!("Trying {}", self.identity.name), move |progress| {
+        self.start_steps(ctx, format!("Trying {}", self.exported_as.identity.name), move |progress| {
             let programs = Programs::find()?;
             let packed = pack_for_trying(&programs, export, &folder, progress)?;
             progress.go_on("Starting the game")?;
@@ -395,7 +450,7 @@ impl Workspace {
 
     fn open_in_workbench(&mut self, ctx: &egui::Context, addons: PathBuf) {
         let Some(export) = self.exporting() else { return };
-        self.start(ctx, format!("Opening {} in Workbench", self.identity.name), None, move || {
+        self.start(ctx, format!("Opening {} in Workbench", self.exported_as.identity.name), None, move || {
             let programs = Programs::find()?;
             programs::check_workbench_is_closed()?;
             programs.open(&export(&addons)?)?;
@@ -406,7 +461,7 @@ impl Workspace {
     fn publish(&mut self, ctx: &egui::Context, addons: PathBuf, version: Version, notes: String) {
         let Some(export) = self.exporting() else { return };
         let folder = self.places.publishing();
-        let what = format!("Publishing {} {version}", self.identity.name);
+        let what = format!("Publishing {} {version}", self.exported_as.identity.name);
         self.start_steps(ctx, what, move |progress| {
             let programs = Programs::find()?;
             programs::check_workbench_is_closed()?;
@@ -419,18 +474,18 @@ impl Workspace {
         });
     }
 
-    /// Keeps in the project's file which version is on the Workshop.
-    fn note_published(&mut self, ctx: &egui::Context, version: Option<Version>) {
-        match self.identity.set_published(version) {
-            Ok(()) => self.save(ctx, false, None),
+    /// Keeps in the project's file which version is on the Workshop. `then`: as in [`Self::save`].
+    fn note_published(&mut self, ctx: &egui::Context, version: Option<Version>, then: Option<Next>) {
+        match self.exported_as.identity.set_published(version) {
+            Ok(()) => self.save(ctx, false, then),
             Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
 
     pub fn offer_to_publish(&mut self) {
         if self.is_painted() {
-            let target = Target::new(self.identity.clone(), self.places.addons.clone());
-            self.dialog = Some(Dialog::Publish(PublishWindow::new(target, self.change_notes.clone())));
+            let target = Target::new(self.exported_as.identity.clone(), self.places.addons.clone());
+            self.dialog = Some(Dialog::Publish(PublishWindow::new(target, self.exported_as.change_notes.clone())));
         }
     }
 
@@ -447,30 +502,32 @@ impl Workspace {
     /// Opens the window with what there is to choose.
     pub fn offer_export(&mut self) {
         if self.is_painted() {
-            let target = Target::new(self.identity.clone(), self.places.addons.clone());
-            self.dialog = Some(Dialog::Export(ExportWindow::new(target, self.saved_identity.clone())));
+            let target = Target::new(self.exported_as.identity.clone(), self.places.addons.clone());
+            self.dialog = Some(Dialog::Export(ExportWindow::new(target, self.exported_as.saved.clone())));
         }
     }
 
     /// Takes over what was chosen in a window.
     fn choose(&mut self, target: Target) -> PathBuf {
-        self.identity = target.identity;
+        self.exported_as.identity = target.identity;
         self.places.addons.clone_from(&target.addons); // for the next time
         target.addons
     }
 
     fn answer_publishing(&mut self, ctx: &egui::Context, window: PublishWindow, answer: PublishAnswer) {
-        self.change_notes = window.notes;
+        self.exported_as.change_notes = window.notes;
         let addons = self.choose(window.target);
         match answer {
             PublishAnswer::OpenInWorkbench => self.know_mod_then(ctx, Next::OpenInWorkbench(addons)),
             PublishAnswer::Note(version) => {
-                self.note_published(ctx, version);
-                self.offer_to_publish();
+                self.note_published(ctx, version, None);
+                if self.error.is_none() {
+                    self.offer_to_publish();
+                }
             }
             // what goes to the Workshop is always in the project's file too
             PublishAnswer::Update(version) => {
-                let next = Next::Publish(addons, version, self.change_notes.clone());
+                let next = Next::Publish(addons, version, self.exported_as.change_notes.clone());
                 self.save(ctx, false, Some(next));
             }
         }
@@ -496,19 +553,27 @@ impl Workspace {
         }
         match self.dialog.take() {
             Some(Dialog::Unsaved(next)) => {
-                let name = self.open.as_ref().map(|open| open.vehicle.name.as_str()).unwrap_or_default();
-                let text = format!("The changes to {name} are not saved.");
-                match ask(ctx, "Save your painting?", &text, &["Save", "Don't save", "Cancel"]) {
-                    Some("Save") => self.save(ctx, false, Some(next)),
+                let numbers = self.unsaved_before(&next);
+                let unsaved = self.tabs().filter(|(number, ..)| numbers.contains(number));
+                let names: Vec<_> = unsaved.map(|(_, open, _)| tabs::title(open)).collect();
+                let (text, save) = match names.as_slice() {
+                    [name] => (format!("The changes to {name} are not saved."), "Save"),
+                    names => (format!("There are changes that are not saved in:\n{}", names.join("\n")), "Save all"),
+                };
+                match ask(ctx, "Save your painting?", &text, &[save, "Don't save", "Cancel"]) {
+                    Some("Save" | "Save all") => self.save_before(ctx, next),
                     Some("Don't save") => self.perform(ctx, next),
                     Some(_) => {}
                     None => self.dialog = Some(Dialog::Unsaved(next)),
                 }
             }
             Some(Dialog::DeleteLastLayer) => {
-                let text =
-                    "Everything painted on it goes, and a new, empty layer takes its place. Undo brings it back.";
-                match ask(ctx, "Delete the only layer?", text, &["Delete", "Cancel"]) {
+                let layers = self.open.as_ref().map_or(1, |open| open.canvas.document.layers().len());
+                let (which, them) = if layers == 1 { ("the only layer", "it") } else { ("every layer", "them") };
+                let text = format!(
+                    "Everything painted on {them} goes, and a new, empty layer is left. Undo brings {them} back."
+                );
+                match ask(ctx, &format!("Delete {which}?"), &text, &["Delete", "Cancel"]) {
                     Some("Delete") => self.editor().step(Document::delete_layer),
                     Some(_) => {}
                     None => self.dialog = Some(Dialog::DeleteLastLayer),
@@ -528,13 +593,13 @@ impl Workspace {
                 }
             }
             Some(Dialog::Tried) => {
-                if publish_window::show_how_to_try(ctx, &self.identity.name) {
+                if publish_window::show_how_to_try(ctx, &self.exported_as.identity.name) {
                     self.dialog = Some(Dialog::Tried);
                 }
             }
             Some(Dialog::Publish(mut window)) => match window.show(ctx) {
                 Some(Some(answer)) => self.answer_publishing(ctx, window, answer),
-                Some(None) => self.change_notes = window.notes,
+                Some(None) => self.exported_as.change_notes = window.notes,
                 None => self.dialog = Some(Dialog::Publish(window)),
             },
             Some(Dialog::Published(version)) => {

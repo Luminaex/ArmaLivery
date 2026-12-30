@@ -15,8 +15,9 @@ Paint Arma Reforger vehicles in 3D.
 ArmaLivery Reforger is a Windows program that opens the vehicles in your own copy of Arma Reforger, and lets you paint straight
 onto the model. A stroke runs over every panel and texture under the brush, with the flat texture beside it.
 
-There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. **Export** writes a mod that puts
-the painted vehicle into the game beside the original, and **Try in game** starts the game with it.
+There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. Choose several layers, texts or
+pictures and change them together, and keep several vehicles open in tabs. **Export** writes a mod that puts the painted vehicle
+into the game beside the original, and **Try in game** starts the game with it.
 
 It is the sibling of [ArmaLivery](https://github.com/Luminaex/ArmaLivery) for Arma 3, and an early version: it paints the
 vehicles of the game itself, not those of mods, and no uniforms.
@@ -33,7 +34,8 @@ start `armalivery-reforger.exe`. Windows may say that it protected your PC, beca
 **More info**, then **Run anyway**. It does not look for newer versions, so come back here for them.
 If you would rather not download it, [build it yourself](docs/Building.md).
 
-Choose a vehicle and paint. [Into the game](docs/Into-the-game.md) says how to try it, export it and put it on the Workshop.
+Choose a vehicle and paint. [Painting](docs/Painting.md) has the tabs, and how to select and change several things at once.
+[Into the game](docs/Into-the-game.md) says how to try it, export it and put it on the Workshop.
 
 ---
 

@@ -1,5 +1,8 @@
 # Into the game
 
+**Try in game**, **Export** and **Publish** are about the tab in front. Each project has its own mod name and its own version on
+the Workshop.
+
 ## Try it
 
 **Try in game** packs the painted vehicle as it is now and starts Arma Reforger with it. It needs Arma Reforger Tools. Close

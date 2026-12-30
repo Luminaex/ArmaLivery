@@ -1,6 +1,6 @@
 //! An opened vehicle: from the game's files to a model that can be shown and painted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 
 use anyhow::{Result, ensure};
@@ -44,6 +44,8 @@ impl Deref for Vehicle {
 /// A material with all triangles that show it.
 struct Sheet {
     material: String,
+    /// The same for the other colours of the vehicle, whose materials are laid out alike.
+    layout: String,
     look: Look,
     faces: Vec<Face>,
 }
@@ -78,7 +80,7 @@ impl Vehicle {
 
         let (mesh, sheet_of) = mesh(&sheets, &entry.path);
         let (mut slots, mut layouts, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
-        for (number, Sheet { material, look, .. }) in sheets.into_iter().enumerate() {
+        for (number, Sheet { material, layout, look, .. }) in sheets.into_iter().enumerate() {
             let is_paintable = look.is_paintable();
             let (size, pixels) = (look.image.size, look.image.pixels);
             if !is_paintable {
@@ -90,7 +92,8 @@ impl Vehicle {
             let is_plain = size == [1, 1];
             let wanted = if is_plain { [PLAIN_SIDE; 2] } else { size };
             let origin = mesh.slots[number].origin.clone();
-            let slot = Slot::new(short(&material).to_owned(), wanted, mips::resized(pixels, size, wanted))?;
+            let mut slot = Slot::new(short(&material).to_owned(), wanted, mips::resized(pixels, size, wanted))?;
+            slot.layout = layout;
             slots.push(slot.of(origin, Some(number)));
             layouts.push(SlotLayout::new(gpu, &mesh, number, wanted, !is_plain));
         }
@@ -143,13 +146,21 @@ fn sheets(files: &GameFiles, found: &[Part], parts: &[String]) -> (Vec<Sheet>, V
             Ok(Some(look)) => {
                 let mut faces: Vec<_> = found.iter().flat_map(|part| faces(part, &look, parts)).collect();
                 faces.sort_by_key(|face| face.part);
-                sheets.push(Sheet { material: material.to_owned(), look, faces });
+                sheets.push(Sheet { material: material.to_owned(), layout: layout(&found, &look), look, faces });
             }
             Err(error) => problems.push(format!("{error:#}")),
         }
     }
     sheets.retain(|sheet| !sheet.faces.is_empty());
     (sheets, problems)
+}
+
+/// What a material takes the place of on most of its surface, and how it is laid on there.
+fn layout(found: &[&Part], look: &Look) -> String {
+    let mut triangles = BTreeMap::new();
+    found.iter().for_each(|part| *triangles.entry(part.source.as_str()).or_insert(0) += part.triangles.len());
+    let (source, _) = triangles.into_iter().max_by_key(|(_, count)| *count).expect("a material is on some part");
+    format!("{source}, UV set {} by {} from {}", look.uv_set, look.scale, look.offset)
 }
 
 /// Those without a surface are left out: nothing can be seen of them, and they face nowhere.
@@ -269,7 +280,12 @@ mod tests {
         };
         let image = Image { size: [1; 2], pixels: vec![[255; 4]], roughness: vec![255] };
         let look = Look { kind: Kind::Plain, image, uv_set: 0, scale: Vec2::ONE, offset: Vec2::ZERO };
-        Sheet { material: "a/Body_int.emat".into(), look, faces: squares.iter().enumerate().flat_map(part).collect() }
+        Sheet {
+            material: "a/Body_int.emat".into(),
+            layout: String::new(),
+            look,
+            faces: squares.iter().enumerate().flat_map(part).collect(),
+        }
     }
 
     #[test]

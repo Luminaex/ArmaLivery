@@ -17,6 +17,7 @@ use paint_ui::editor::{Editor, Scenery, Wish, staying_open};
 use paint_ui::gpu::Gpu;
 use paint_ui::job::Job;
 use paint_ui::kept::Kept;
+use paint_ui::menus::Menus;
 use paint_ui::mesh::PartState;
 use paint_ui::model::Display;
 use paint_ui::open::Open;
@@ -27,9 +28,9 @@ use paint_ui::theme;
 use paint_ui::widgets::{Clicked, list_button, list_row, row_height, search_field, shortened};
 
 use crate::catalogue::{Catalogue, Entry};
-use crate::identity::Identity;
 use crate::places::Places;
 use crate::steam;
+use crate::tabs::{self, Behind, ExportedAs, is_unsaved};
 use crate::tasks::{Busy, Dialog, Next, PROJECT};
 use crate::vehicle::{INSIDE, OUTSIDE, Vehicle, is_inside};
 
@@ -78,23 +79,21 @@ pub struct Workspace {
     pub catalogue: Arc<Catalogue>,
     pub search: String,
     /// The start screen offers the list.
-    choosing: bool,
+    pub choosing: bool,
+    /// The tab in front; `None` for the start screen.
     pub open: Option<Open<Vehicle>>,
-    /// The mod that the open vehicle is exported as.
-    pub identity: Identity,
-    /// What the open project's file has of it.
-    pub saved_identity: Option<Identity>,
-    /// What was written of the next version for the Workshop.
-    pub change_notes: String,
+    /// How it is shown.
     pub display: Display,
+    pub exported_as: ExportedAs,
+    /// The other tabs, from the left, without the one in front, whose place among them is `place`.
+    pub behind: Vec<Behind>,
+    pub place: usize,
     pub tool: Tool,
     pub brushes: Brushes,
     pub palettes: Palettes,
     pub decals: Decals,
-    shortcuts: Shortcuts,
+    pub shortcuts: Shortcuts,
     mouse: Mouse,
-    /// A menu was open as this frame began.
-    menu_open: bool,
     pub error: Option<String>,
     pub places: Places,
     pub remembered: Kept<Remembered>,
@@ -105,7 +104,7 @@ pub struct Workspace {
     /// The window may close without another question.
     pub may_close: bool,
     title: String,
-    unfinished: Option<f64>,
+    pub unfinished: Option<f64>,
     effects_open: bool,
     wish: Option<Wish>,
 }
@@ -113,6 +112,7 @@ pub struct Workspace {
 impl App {
     pub fn new(ctx: &egui::Context, gpu: Gpu, open_first: Option<String>, places: Places) -> Self {
         theme::apply(ctx);
+        ctx.add_plugin(Menus::default());
         let remembered = places.remembered();
         let read = move || {
             let catalogue = Catalogue::load(&steam::find_game()?)?;
@@ -125,9 +125,8 @@ impl App {
 
     /// What goes on whether the window is seen or not.
     pub fn work_in_background(&mut self, ctx: &egui::Context) {
-        if let Stage::Ready(ready) = &mut self.stage
-            && let Some(open) = &mut ready.1.open
-        {
+        let Stage::Ready(ready) = &mut self.stage else { return };
+        for open in ready.1.tabs_mut() {
             let (vehicle, project) = (&open.vehicle, open.project.as_ref().or(open.recovered_from.as_ref()));
             open.autosave.keep(ctx, &open.canvas.document, AUTOSAVE, || About {
                 class: vehicle.path.clone(),
@@ -275,17 +274,16 @@ impl Workspace {
             search: String::new(),
             choosing: false,
             open: None,
-            identity: Identity::new(String::new()),
-            saved_identity: None,
-            change_notes: String::new(),
             display: Display::default(),
+            exported_as: ExportedAs::new(String::new()),
+            behind: Vec::new(),
+            place: 0,
             tool: Tool::default(),
             brushes,
             palettes,
             decals: Decals::new(places.decals()),
             shortcuts: Shortcuts::default(),
             mouse: Mouse::default(),
-            menu_open: false,
             error: None,
             places,
             remembered,
@@ -301,7 +299,6 @@ impl Workspace {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, dock: &mut DockState<Tab>) {
-        self.menu_open = egui::Popup::is_any_open(ui.ctx());
         self.finish_work(ui.ctx());
         if let Some(open) = &mut self.open {
             if self.display.shared {
@@ -316,10 +313,13 @@ impl Workspace {
         if self.open.is_some() {
             self.painting(ui, dock);
         } else {
+            if !self.behind.is_empty() {
+                self.show_tabs(ui);
+            }
             egui::Panel::bottom("readout").show(ui, |ui| self.readout(ui));
             egui::CentralPanel::default().show(ui, |ui| self.start_screen(ui));
         }
-        self.look_after_menus();
+        self.look_after_menus(ui.ctx());
         self.show_dialogs(ui.ctx());
         if let Some(open) = &mut self.open {
             if open.is_selection_outdated() {
@@ -332,9 +332,15 @@ impl Workspace {
         self.update_title(ui.ctx());
     }
 
+    fn show_tabs(&mut self, ui: &mut egui::Ui) {
+        let strip = egui::Panel::top("project tabs").exact_size(tabs::HEIGHT).frame(egui::Frame::NONE);
+        strip.show(ui, |ui| self.tab_strip(ui));
+    }
+
     /// The panels round an open vehicle.
     fn painting(&mut self, ui: &mut egui::Ui, dock: &mut DockState<Tab>) {
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        self.show_tabs(ui);
         egui::Panel::top("options").show(ui, |ui| self.editor().tool_options(ui));
         self.grant_wish();
         let strip = egui::Frame::side_top_panel(ui.style()).inner_margin(4);
@@ -377,8 +383,8 @@ impl Workspace {
     }
 
     fn with_scenery(&mut self, show: impl FnOnce(&mut Editor<'_, Vehicle>, &Scenery<'_>)) {
-        let (mouse, menu_open) = (self.mouse.clone(), self.menu_open);
-        let scenery = Scenery { mouse: &mouse, background: BACKGROUND, worn: None, menu_open };
+        let mouse = self.mouse.clone();
+        let scenery = Scenery { mouse: &mouse, background: BACKGROUND, worn: None };
         show(&mut self.editor(), &scenery);
     }
 
@@ -392,12 +398,13 @@ impl Workspace {
     }
 
     /// What went wrong in the menus of palettes and decals, and what is to be shared from any menu.
-    fn look_after_menus(&mut self) {
+    fn look_after_menus(&mut self, ctx: &egui::Context) {
         if let Some(problem) = self.palettes.problem.take().or_else(|| self.decals.problem.take()) {
             self.error = Some(format!("{problem:#}"));
         }
         let share = self.brushes.share.take().or_else(|| self.palettes.share.take());
         if let Some(share) = share.or_else(|| self.decals.share.take()) {
+            egui::Popup::close_all(ctx);
             self.offer_to_share(&share);
         }
     }
@@ -409,6 +416,23 @@ impl Workspace {
         }
         for event in ui.input(|input| input.events.clone()) {
             let Some(action) = Shortcut::of(&event).and_then(|key| self.shortcuts.action(key)) else { continue };
+            // these would take what is in the middle of a drag as it is
+            let is_painting = self.open.as_ref().is_some_and(|open| open.canvas.is_painting());
+            if is_painting
+                && matches!(
+                    action,
+                    Action::Open
+                        | Action::Save
+                        | Action::SaveAs
+                        | Action::NewTab
+                        | Action::CloseTab
+                        | Action::NextTab
+                        | Action::PreviousTab
+                        | Action::Apply
+                )
+            {
+                continue;
+            }
             let is_repeated = matches!(event, Event::Key { repeat: true, .. });
             if !is_repeated
                 || matches!(action, Action::SmallerBrush | Action::LargerBrush | Action::Undo | Action::Redo)
@@ -424,8 +448,13 @@ impl Workspace {
     fn act(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Open => self.choose_project(ctx),
+            Action::CloseTab => self.request(ctx, Next::CloseTab(self.place)),
+            Action::NextTab => self.step_tab(1),
+            Action::PreviousTab => self.step_tab(-1),
+            _ if self.open.is_none() => {}
             Action::Save => self.save(ctx, false, None),
             Action::SaveAs => self.save(ctx, true, None),
+            Action::NewTab => self.new_tab(),
             _ => {
                 self.editor().act(ctx, action);
                 self.grant_wish();
@@ -438,9 +467,11 @@ impl Workspace {
             let mut chosen = None;
             ui.menu_button("File", |ui| {
                 for (label, action, hint) in [
-                    ("Open...", Action::Open, "Open a project"),
+                    ("New tab", Action::NewTab, "Open something else as well"),
+                    ("Open...", Action::Open, "Open a project, in a tab of its own"),
                     ("Save", Action::Save, "Save the project"),
                     ("Save as...", Action::SaveAs, "Save it as another file"),
+                    ("Close tab", Action::CloseTab, "It asks first if something is not saved"),
                 ] {
                     let key = self.shortcuts.of(action).map_or(String::new(), |key| key.to_string());
                     if ui.add(egui::Button::new(label).shortcut_text(key)).on_hover_text(hint).clicked() {
@@ -474,7 +505,7 @@ impl Workspace {
                 ui.set_height(LIST.y.min(ui.ctx().content_rect().height() - 100.0));
                 self.vehicle_list(ui);
             });
-            button.on_hover_text("Paint another vehicle");
+            button.on_hover_text("Paint another vehicle, in a tab of its own");
             ui.separator();
             let hint = "Start Arma Reforger with the painted vehicle as it is now. Needs Arma Reforger Tools";
             if ui.button("Try in game").on_hover_text(hint).clicked() {
@@ -490,7 +521,7 @@ impl Workspace {
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = match &self.open {
             Some(open) => {
-                let mark = if open.canvas.document.has_unsaved_changes() { "*" } else { "" };
+                let mark = if is_unsaved(open, &self.exported_as) { "*" } else { "" };
                 let file = open.project.as_ref().and_then(|path| path.file_name());
                 let file = file.map(|name| format!("{} - ", name.to_string_lossy())).unwrap_or_default();
                 format!("{mark}{file}{} ({}) - {}", open.vehicle.name, open.vehicle.short(), PROJECT.program)
@@ -506,7 +537,7 @@ impl Workspace {
     /// The bottom line: an error, or what the pointer is on.
     fn readout(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if let Some(problem) = self.open.as_ref().and_then(|open| open.autosave.problem.as_ref()) {
+            if let Some(problem) = self.tabs().find_map(|(_, open, _)| open.autosave.problem.as_ref()) {
                 ui.colored_label(ui.visuals().error_fg_color, format!("Autosave does not work: {problem}"));
             }
             if let Some(error) = &self.error {
@@ -514,7 +545,9 @@ impl Workspace {
                 return;
             }
             let Some(open) = &self.open else { return };
-            if open.canvas.is_object_shared(&self.tool) {
+            if let Some(note) = open.canvas.placing_note(&self.tool) {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            } else if open.canvas.is_object_shared(&self.tool) {
                 let text = "Several parts use the same place on the texture here, so it is on all of them, in the game as \
                             well. Shared, over the 3D view, shows where that is.";
                 ui.colored_label(ui.visuals().warn_fg_color, text);
@@ -725,6 +758,8 @@ impl Workspace {
     }
 
     pub fn remember_project(&mut self, path: &std::path::Path) {
+        self.recent_projects.retain(|other| other != path);
+        self.recent_projects.insert(0, path.to_owned());
         if self.remembered.now.note_project(path) {
             self.keep_remembered();
         }

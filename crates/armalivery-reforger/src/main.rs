@@ -13,6 +13,7 @@ mod places;
 mod programs;
 mod publish_window;
 mod steam;
+mod tabs;
 mod tasks;
 mod vehicle;
 

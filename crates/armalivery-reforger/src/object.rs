@@ -17,6 +17,8 @@ const NOT_THE_VEHICLE: [&str; 2] = ["SupplyStorage", "ShadowAO"];
 pub struct Part {
     /// The `.emat`.
     pub material: String,
+    /// The one that the model has in its place. Models of all colours have the same.
+    pub source: String,
     /// The vehicle's own slot that it hangs in, with whatever hangs on it in turn; empty for the body itself.
     pub slot: String,
     pub positions: Vec<Vec3>,
@@ -153,8 +155,10 @@ fn add_model(
     for mesh in meshes {
         let own = &model.materials[mesh.material];
         let other = assigned.iter().find(|(name, _)| name.eq_ignore_ascii_case(&own.name));
+        let source = files.database().path_of(&own.resource);
         out.push(Part {
-            material: other.map_or(files.database().path_of(&own.resource), |(_, path)| path).to_owned(),
+            material: other.map_or(source, |(_, path)| path).to_owned(),
+            source: source.to_owned(),
             slot: slot.to_owned(),
             positions: mesh.positions.iter().map(|&position| to_ours.transform_point3(position)).collect(),
             uv_sets: mesh.uv_sets,
