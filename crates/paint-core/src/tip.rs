@@ -20,7 +20,7 @@ const LARGEST_SIDE: usize = 1024;
 /// Pictures may not be larger than this in the first place.
 const MAX_SOURCE_SIDE: usize = 4096;
 /// Surfaces steeper than this (sine of the angle) are walls, on which a tip stands upright.
-const WALL: f32 = 0.9;
+pub const WALL: f32 = 0.9;
 
 #[derive(Clone)]
 pub enum Tip {

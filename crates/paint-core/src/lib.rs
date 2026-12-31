@@ -30,7 +30,9 @@ pub use document::{Document, Layer, Origin, Slot};
 pub use dynamics::{Dynamics, Variation};
 pub use effects::{Effects, OutlineEffect, ShadowEffect};
 pub use fill::{Fill, Reach, fill};
-pub use placed::{Beam, Content, Image, Lie, Picture, Placed, Rendered, STEEP, TURNED_AWAY, Text, render, selected_on};
+pub use placed::{
+    Beam, Content, Image, Lie, Picture, Placed, Rendered, STEEP, TURNED_AWAY, Text, render, render_again, selected_on,
+};
 pub use preview::{Patch, Preview};
 pub use selection::{Combine, Outline, Selection};
 pub use sheet::{MovedPart, PictureMask, PicturePart, Sheet};
@@ -38,4 +40,4 @@ pub use stroke::{Brush, Dab, Ink, Source, Spacing, Stroke};
 pub use surface::{Surface, Triangle};
 pub use symmetry::{Lifted, mirrored};
 pub use tiles::{Pixel, TILE};
-pub use tip::{BuiltIn, Tip, TipImage, upright};
+pub use tip::{BuiltIn, Tip, TipImage, WALL, upright};

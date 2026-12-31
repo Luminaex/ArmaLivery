@@ -54,6 +54,28 @@ nothing new is placed by that click. After that a click on a text or picture tak
 on a free place puts the next one there. **Ctrl**+click brings what you have in hand to the pointer, also from one view to the
 other. Transform treats paint in the same way: a click beside the box leaves the paint where it is now.
 
+**Snapping.** What you drag catches where it is straight, and a pink line shows by what. Hold **Ctrl** while dragging to move
+freely.
+
+- In the UV view, moving and scaling catch at the four borders of the texture. A border goes before anything else that is near;
+  zoom in to get at a panel's edge right beside it.
+- They also catch at the edges and the middle of the UV panel it lies on, and at the edges and middles of other texts and pictures.
+  What is larger than the panel, such as a picture over most of the texture, is not caught by it. A panel counts
+  as the upright rectangle around it, so slanted and round edges are not followed.
+- Edges and borders only catch when the text or picture stands straight on the texture (0°, 90°, 180° or 270°); its middle always
+  catches at other middles.
+- Scaling also catches at the width or height of the panel in the UV view, and at the size of another text or picture in both
+  views.
+- Turning catches every 15° and where it is level with the vehicle, also on panels that lie turned on the texture. On a roof there
+  is no level, and it catches along and across the vehicle. In the UV view this needs a fairly flat part: on a strong curve only
+  the 15° steps are left. With **Shift** it turns only in steps of 15°.
+
+**Fit panel** and **Fit texture** stretch a picture to fill the upright rectangle around the UV panel under its middle, or the whole
+texture. They do not keep its proportions, and turn a picture that leans to the nearest quarter turn. They work on one picture that
+lies flat in the UV view; **Ctrl**+click there brings one from the 3D view. It stays stretched whatever you do with it: to go back,
+undo it or choose the picture's file again. A panel that runs over the border of the texture is only filled up to there. Projects
+saved in ArmaLivery 0.1.4 do not open in 0.1.3 or older.
+
 Dragged over a seam or an edge, paint follows the surface. Where less than half of it would find a place it stays at the last one
 that holds it, and the line at the bottom says so. It also says how much is cut off when you put it down, such as over a window or
 past the end of the model. A text or picture that went along to where nothing of it can be seen is still in the list of layers.

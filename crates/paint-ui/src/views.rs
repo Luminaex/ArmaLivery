@@ -25,6 +25,8 @@ const RING: Stroke = Stroke { width: 1.5, color: Color32::WHITE };
 /// For the brush on the other side of the model.
 const MIRRORED_RING: Stroke = Stroke { width: 1.5, color: Color32::from_rgb(140, 200, 255) };
 const RING_EDGE: Stroke = Stroke { width: 3.5, color: Color32::from_black_alpha(140) };
+/// Along what something was caught by.
+const GUIDE: Stroke = Stroke { width: 2.0, color: Color32::from_rgb(255, 80, 200) };
 const ZOOM_PER_POINT: f32 = 0.004;
 /// How much larger the brush gets when it is dragged for that. 70 points double it.
 const SIZE_PER_POINT: f32 = 0.01;
@@ -113,6 +115,10 @@ impl<V: Opened> Work<'_, V> {
             && let Some(handles) = self.canvas.handles(self.tool, target, sight)
         {
             draw_handles(ui, rect, &handles, on_screen);
+            for guide in self.canvas.guides(target) {
+                let [Some(from), Some(to)] = guide.line.map(|end| sight.at(end)) else { continue };
+                draw_guide(ui, rect, [from, to].map(on_screen), guide.label.as_deref());
+            }
         }
     }
 }
@@ -182,6 +188,7 @@ impl ModelView {
             eye: Some(self.camera.eye()),
             worn: worn.map(|worn| &**worn),
             snap: ui.input(|input| input.modifiers.shift),
+            is_free: ui.input(|input| input.modifiers.command),
         };
         work.prepare(ui, Target::Model, &sight);
         let moves = work.moves(&mut self.trail, ui, &response, |from, to| {
@@ -322,6 +329,7 @@ impl UvView {
             eye: None,
             worn: None,
             snap: ui.input(|input| input.modifiers.shift),
+            is_free: ui.input(|input| input.modifiers.command),
         };
         work.prepare(ui, Target::Texture(slot), &sight);
         let moves = work.moves(&mut self.trail, ui, &response, |from, to| {
@@ -577,6 +585,18 @@ fn draw_handles(ui: &egui::Ui, rect: Rect, handles: &Handles, on_screen: impl Fn
         painter.rect(square, 0.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK), egui::StrokeKind::Outside);
     }
     painter.circle(knob, 5.5, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
+}
+
+fn draw_guide(ui: &egui::Ui, rect: Rect, line: [Pos2; 2], label: Option<&str>) {
+    let painter = ui.painter_at(rect);
+    painter.line_segment(line, RING_EDGE);
+    painter.line_segment(line, GUIDE);
+    if let Some(label) = label {
+        let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE);
+        let at = Rect::from_center_size(line[1] + (line[1] - line[0]).normalized() * 28.0, galley.size());
+        painter.rect_filled(at.expand(3.0), 3.0, RING_EDGE.color);
+        painter.galley(at.min, galley, Color32::WHITE);
+    }
 }
 
 fn circle() -> impl Iterator<Item = Vec2> {

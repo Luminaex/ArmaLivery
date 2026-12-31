@@ -206,7 +206,7 @@ impl PicturePart {
         let mut pixels = vec![[0; 4]; width * size[1] as usize];
         let mut amounts = vec![0; full_width * size[1] as usize];
         let back = way.inverse();
-        let footprint = back.matrix2.x_axis.length();
+        let footprint = back.matrix2.x_axis.length().max(back.matrix2.y_axis.length());
         let (left, top) = ((-corner.x) as usize, (-corner.y) as usize);
         let columns = (first.x - corner.x) as usize..(last.x - corner.x) as usize;
         let rows = (first.y - corner.y) as usize..(last.y - corner.y) as usize;
@@ -217,9 +217,9 @@ impl PicturePart {
             }
             for x in columns.clone().filter(|_| rows.contains(&y)) {
                 let at = back.transform_point2(Vec2::new(x as f32, y as f32) + 0.5 + corner) - self.min;
-                let (colour, alpha) = self.paint.colour(at, footprint);
+                let (colour, alpha) = self.paint.colour(at, footprint, false);
                 pixels[x] = over(pixels[x], colour, alpha);
-                amounts[x] = (self.selected.colour(at, footprint).1 * 255.0 + 0.5) as u8;
+                amounts[x] = (self.selected.colour(at, footprint, false).1 * 255.0 + 0.5) as u8;
             }
         });
         let mask = PictureMask::new(size, |index| amounts.get(index).copied().unwrap_or(0));

@@ -5,19 +5,21 @@
 //! only where nothing is in the way. The app may let steps in that surface have some too, such as the underside of a ledge.
 
 use std::collections::BTreeMap;
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use glam::{Mat3, Vec2, Vec3};
+use glam::{IVec2, Mat3, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::cutout::mixed;
+use crate::document::Layer;
 use crate::mips;
 use crate::selection::Selection;
 use crate::sheet::{PictureMask, full};
 use crate::surface::Surface;
 use crate::symmetry::mirrored;
-use crate::texels::{Ball, by_tile, visit, visit_covered};
+use crate::texels::{BAND_PIXELS, Ball, by_band, by_tile, visit, visit_covered};
 use crate::tiles::{Pixel, TILE_PIXELS, Tile};
 use crate::tip::upright;
 
@@ -38,7 +40,7 @@ const SHARED: f32 = 0.1;
 pub struct Placed {
     pub content: Content,
     pub lie: Lie,
-    /// Width and height of the content, in multiples of [`Lie::size`].
+    /// Width and height of the content as it is without [`Lie::stretch`], in multiples of [`Lie::size`].
     pub extent: Vec2,
     /// What of the model was shown when it was placed, in whatever way the app writes it. Null on a texture.
     pub view: serde_json::Value,
@@ -80,6 +82,9 @@ pub struct Lie {
     pub turn: f32,
     /// Height of a capital letter, or of the whole picture.
     pub size: f32,
+    /// This many times as wide as its proportions make it. Since version 6 of the projects.
+    #[serde(default = "unstretched")]
+    pub stretch: f32,
     /// Left and right, and top and bottom.
     pub flips: [bool; 2],
     /// The same lies on the other side of the model too, readable there.
@@ -102,7 +107,22 @@ pub struct Rendered {
     pub is_shared: bool,
 }
 
+fn unstretched() -> f32 {
+    1.0
+}
+
 impl Lie {
+    /// The sides of something that lies there. `extent`: as in [`Placed`].
+    pub fn sides_of(&self, extent: Vec2) -> Vec2 {
+        extent * Vec2::new(self.stretch, 1.0) * self.size
+    }
+
+    /// Its edges go along the rows and columns of the texture that it lies on.
+    fn is_straight(&self) -> bool {
+        let quarters = self.turn / FRAC_PI_2;
+        self.slot.is_some() && (quarters - quarters.round()).abs() < 1e-5
+    }
+
     /// To the right and down as one reads it, and the direction it faces.
     pub fn axes(&self) -> Mat3 {
         let [right, down] = if self.slot.is_some() { [Vec3::X, Vec3::Y] } else { upright(self.facing) };
@@ -121,8 +141,12 @@ impl Lie {
     }
 
     pub(crate) fn check(&self, slots: usize) -> Result<()> {
-        let is_finite = self.centre.is_finite() && self.turn.is_finite() && self.size.is_finite() && self.size > 0.0;
-        ensure!(is_finite && self.facing.is_normalized(), "it lies nowhere");
+        let is_length = |length: f32| length.is_finite() && length > 0.0;
+        let is_finite = self.centre.is_finite() && self.turn.is_finite();
+        ensure!(
+            is_finite && is_length(self.size) && is_length(self.stretch) && self.facing.is_normalized(),
+            "it lies nowhere"
+        );
         ensure!(self.slot.is_none_or(|slot| slot < slots), "it lies on a slot that does not exist");
         Ok(())
     }
@@ -145,12 +169,23 @@ impl Image {
         self.size / self.unit
     }
 
+    /// What it can reach where it lies.
+    fn ball(&self, side: &Lie, depth: f32) -> Ball {
+        Ball { centre: side.centre, radius: (side.sides_of(self.extent()) / 2.0).extend(depth).length() }
+    }
+
     /// The colour at a place in pixels of the largest version, and its alpha from 0 to 1. `footprint`: this many of
-    /// these pixels fall on one that is painted.
-    pub(crate) fn colour(&self, at: Vec2, footprint: f32) -> (Pixel, f32) {
+    /// these pixels fall on one that is painted. `is_sharp`: it ends at its edge at once, and does not fade out there.
+    pub(crate) fn colour(&self, at: Vec2, footprint: f32, is_sharp: bool) -> (Pixel, f32) {
+        if is_sharp && !(at.cmpge(Vec2::ZERO).all() && at.cmplt(self.size).all()) {
+            return ([0; 4], 0.0);
+        }
         let level = ((footprint.max(1.0).log2() + 1.0 - HALVE_AT) as usize).min(self.levels.len() - 1);
         let (pixels, [width, height]) = &self.levels[level];
+        // the last that is full
+        let last = (self.size / (1 << level) as f32).as_ivec2().max(IVec2::ONE) - 1;
         mixed(at / (1 << level) as f32, |x, y| {
+            let (x, y) = if is_sharp { (x.clamp(0, last.x), y.clamp(0, last.y)) } else { (x, y) };
             let is_inside = (0..*width as i32).contains(&x) && (0..*height as i32).contains(&y);
             if is_inside { pixels[y as usize * *width as usize + x as usize] } else { [0; 4] }
         })
@@ -161,8 +196,8 @@ impl Image {
 pub struct Beam {
     centre: Vec3,
     to_image: Mat3,
-    /// Pixels in a metre or a texel.
-    pub per_length: f32,
+    /// Pixels in a metre or a texel, across and down.
+    pub per_length: Vec2,
     flip: Vec2,
     half: Vec2,
 }
@@ -176,7 +211,7 @@ impl Beam {
     fn of(lie: &Lie, size: Vec2, unit: f32) -> Self {
         let flip = Vec2::from(lie.flips.map(|is_flipped| if is_flipped { -1.0 } else { 1.0 }));
         let (to_image, half) = (lie.axes().transpose(), size / 2.0);
-        Self { centre: lie.centre, to_image, per_length: unit / lie.size, flip, half }
+        Self { centre: lie.centre, to_image, per_length: unit / lie.sides_of(Vec2::ONE), flip, half }
     }
 
     /// The pixel that falls on a place, and how high the place is over the middle.
@@ -208,13 +243,100 @@ pub fn render(
     triangles: impl Fn(&Lie, f32) -> Vec<usize>,
     is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync,
 ) -> Rendered {
+    render_marked(surface, lie, image, depth, &triangles, &is_lit, None)
+}
+
+/// As [`render`], for an image of which only the pixels in a rectangle, from `min` to `max`, are other ones than when `layer`
+/// got its tiles. Only the texels that show those are worked out, and the other tiles stay the same ones. It does not find
+/// out whether both sides use the same place.
+#[allow(clippy::too_many_arguments, reason = "it takes what `render` takes, and what has changed")]
+pub fn render_again(
+    surface: &Surface,
+    lie: &Lie,
+    image: &Image,
+    depth: f32,
+    triangles: impl Fn(&Lie, f32) -> Vec<usize>,
+    is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync,
+    [min, max]: [Vec2; 2],
+    layer: &Layer,
+) -> Rendered {
+    let mut marked = Marked::new();
+    for side in lie.sides() {
+        let beam = Beam::of(&side, image.size, image.unit);
+        let ball = image.ball(&side, depth);
+        // a texel mixes the pixels around it, more of them where the image is reduced
+        let reach =
+            |triangle: usize| 2.5 * (surface.triangles[triangle].texel * beam.per_length.max_element()).max(1.0);
+        let shows = |triangle: &usize| {
+            let corners = surface.triangles[*triangle].corners.map(|corner| beam.pixel_at(corner).0);
+            let (least, most) =
+                (corners[0].min(corners[1]).min(corners[2]), corners[0].max(corners[1]).max(corners[2]));
+            let reach = reach(*triangle);
+            let is_near = most.cmpge(min - reach).all() && least.cmple(max + reach).all();
+            is_near && surface.normal(*triangle).dot(side.facing) > TURNED_AWAY
+        };
+        let triangles: Vec<_> = triangles(&side, ball.radius).into_iter().filter(shows).collect();
+        let found = by_tile(
+            surface,
+            &triangles,
+            ball,
+            |_| true,
+            |pieces| {
+                let mut texels = vec![false; TILE_PIXELS];
+                for piece in pieces {
+                    let reach = reach(piece.triangle);
+                    visit(surface, piece, ball, |index, _, from_centre| {
+                        let (at, height) = beam.seen_along(from_centre);
+                        texels[index] |=
+                            height.abs() <= depth && at.cmpge(min - reach).all() && at.cmple(max + reach).all();
+                    });
+                }
+                texels.contains(&true).then_some(texels)
+            },
+        );
+        for (tile, texels) in found {
+            match marked.get_mut(&tile) {
+                Some(before) => before.iter_mut().zip(texels).for_each(|(before, new)| *before |= new),
+                None => drop(marked.insert(tile, texels)),
+            }
+        }
+    }
+    let new = render_marked(surface, lie, image, depth, &triangles, &is_lit, Some(&marked));
+    let mut tiles: BTreeMap<_, _> = layer.tiles().map(|(slot, tile, pixels)| ((slot, tile), pixels.clone())).collect();
+    let mut new: BTreeMap<_, _> = new.tiles.into_iter().collect();
+    for (tile, texels) in marked {
+        let (old, new) = (tiles.remove(&tile), new.remove(&tile));
+        let pixel = |of: &Option<Tile>, index: usize| of.as_ref().map_or([0; 4], |pixels| pixels[index]);
+        let pixels = texels.iter().enumerate().map(|(i, &is_new)| pixel(if is_new { &new } else { &old }, i));
+        let pixels: Vec<_> = pixels.collect();
+        if old.as_ref().is_some_and(|old| **old == pixels) {
+            tiles.extend(old.map(|old| (tile, old)));
+        } else if pixels.iter().any(|pixel| pixel[3] > 0) {
+            tiles.insert(tile, Arc::new(pixels));
+        }
+    }
+    Rendered { tiles: tiles.into_iter().collect(), is_shared: false }
+}
+
+/// Of some tiles, the texels that are to be worked out.
+type Marked = BTreeMap<(usize, usize), Vec<bool>>;
+
+/// `marked`: `None` for all there are.
+fn render_marked(
+    surface: &Surface,
+    lie: &Lie,
+    image: &Image,
+    depth: f32,
+    triangles: &impl Fn(&Lie, f32) -> Vec<usize>,
+    is_lit: &(impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync),
+    marked: Option<&Marked>,
+) -> Rendered {
     let mut out: BTreeMap<(usize, usize), Reached> = BTreeMap::new();
     let mut shared = 0;
     for side in lie.sides() {
-        let half = image.extent() * side.size / 2.0;
-        let radius = half.extend(depth).length();
-        let triangles = triangles(&side, radius);
-        for (tile, pixels) in render_side(surface, &side, image, depth, radius, &triangles, &is_lit) {
+        let ball = image.ball(&side, depth);
+        let triangles = triangles(&side, ball.radius);
+        for (tile, pixels) in render_side(surface, &side, image, depth, ball, &triangles, is_lit, marked) {
             let Some(before) = out.get_mut(&tile) else {
                 out.insert(tile, pixels);
                 continue;
@@ -240,49 +362,59 @@ pub fn render(
 /// The pixels of a tile; `None` where the box does not reach.
 type Reached = Vec<Option<Pixel>>;
 
+#[allow(clippy::too_many_arguments, reason = "it is a part of `render_marked`")]
 fn render_side(
     surface: &Surface,
     lie: &Lie,
     image: &Image,
     depth: f32,
-    radius: f32,
+    ball: Ball,
     triangles: &[usize],
     is_lit: &(impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync),
+    marked: Option<&Marked>,
 ) -> Vec<((usize, usize), Reached)> {
     let beam = Beam::of(lie, image.size, image.unit);
     let faces = |triangle: usize| surface.normal(triangle).dot(lie.facing);
     let facing: Vec<usize> = triangles.iter().copied().filter(|&triangle| faces(triangle) > TURNED_AWAY).collect();
-    let ball = Ball { centre: lie.centre, radius };
     by_tile(
         surface,
         &facing,
         ball,
-        |_| true,
+        |tile| marked.is_none_or(|marked| marked.contains_key(&tile)),
         |pieces| {
-            let (mut pixels, mut is_any) = (vec![None; TILE_PIXELS], false);
+            let marked = marked.map(|marked| &marked[&pieces[0].tile]);
             // where several show the same texel, a step is the last to get it
             let (steps, plain): (Vec<_>, Vec<_>) = pieces.iter().partition(|piece| faces(piece.triangle) <= STEEP);
-            for piece in plain.into_iter().chain(steps) {
-                let normal = surface.normal(piece.triangle);
-                let footprint = surface.triangles[piece.triangle].texel * beam.per_length;
-                visit(surface, piece, ball, |index, _, from_centre| {
-                    let (at, height) = beam.seen_along(from_centre);
-                    if height.abs() > depth || pixels[index].is_some_and(|pixel: Pixel| pixel[3] > 0) {
-                        return;
-                    }
-                    // the edge fades out a little further on
-                    let is_inside = (at - beam.half).abs().cmple(beam.half + 2.0 * footprint.max(1.0)).all();
-                    let (colour, alpha) = image.colour(at, footprint);
-                    let alpha = (alpha * 255.0 + 0.5) as u8;
-                    if (alpha > 0 || is_inside && lie.both_sides)
-                        && is_lit(lie, lie.centre + from_centre, height, normal)
-                    {
-                        pixels[index] = Some(if alpha > 0 { [colour[0], colour[1], colour[2], alpha] } else { [0; 4] });
-                        is_any = true;
-                    }
-                });
-            }
-            is_any.then_some(pixels)
+            let ordered: Vec<_> = plain.into_iter().chain(steps).collect();
+            let bands = by_band(surface, &ordered, |first, pieces| {
+                let mut pixels = vec![None; BAND_PIXELS];
+                for piece in pieces {
+                    let normal = surface.normal(piece.triangle);
+                    let footprint = surface.triangles[piece.triangle].texel * beam.per_length.max_element();
+                    visit(surface, piece, ball, |index, _, from_centre| {
+                        if marked.is_some_and(|marked| !marked[index]) {
+                            return;
+                        }
+                        let index = index - first;
+                        let (at, height) = beam.seen_along(from_centre);
+                        if height.abs() > depth || pixels[index].is_some_and(|pixel: Pixel| pixel[3] > 0) {
+                            return;
+                        }
+                        // the edge fades out a little further on
+                        let is_inside = (at - beam.half).abs().cmple(beam.half + 2.0 * footprint.max(1.0)).all();
+                        let (colour, alpha) = image.colour(at, footprint, lie.is_straight());
+                        let alpha = (alpha * 255.0 + 0.5) as u8;
+                        if (alpha > 0 || is_inside && lie.both_sides)
+                            && is_lit(lie, lie.centre + from_centre, height, normal)
+                        {
+                            pixels[index] =
+                                Some(if alpha > 0 { [colour[0], colour[1], colour[2], alpha] } else { [0; 4] });
+                        }
+                    });
+                }
+                pixels
+            });
+            bands.iter().flatten().any(Option::is_some).then(|| bands.concat())
         },
     )
 }
@@ -312,23 +444,26 @@ pub fn selected_on(
             ball,
             |_| true,
             |pieces| {
-                let mut found = Vec::new();
-                for piece in pieces {
-                    let mask = selection.tile(piece.tile);
-                    let normal = surface.normal(piece.triangle);
-                    // what paint runs into beside an island is seen nowhere
-                    visit_covered(surface, piece, ball, |index, _, from_centre| {
-                        let (at, height) = beam.seen_along(from_centre);
-                        let is_inside = at.cmpge(Vec2::ZERO).all() && at.cmplt(beam.half * 2.0).all();
-                        if height.abs() <= depth
-                            && is_inside
-                            && is_lit(&side, side.centre + from_centre, height, normal)
-                        {
-                            found.push(([at.x as u32, at.y as u32], mask.map_or(0, |mask| mask[index])));
-                        }
-                    });
-                }
-                Some(found)
+                let bands = by_band(surface, &pieces.iter().collect::<Vec<_>>(), |_, pieces| {
+                    let mut found = Vec::new();
+                    for piece in pieces {
+                        let mask = selection.tile(piece.tile);
+                        let normal = surface.normal(piece.triangle);
+                        // what paint runs into beside an island is seen nowhere
+                        visit_covered(surface, piece, ball, |index, _, from_centre| {
+                            let (at, height) = beam.seen_along(from_centre);
+                            let is_inside = at.cmpge(Vec2::ZERO).all() && at.cmplt(beam.half * 2.0).all();
+                            if height.abs() <= depth
+                                && is_inside
+                                && is_lit(&side, side.centre + from_centre, height, normal)
+                            {
+                                found.push(([at.x as u32, at.y as u32], mask.map_or(0, |mask| mask[index])));
+                            }
+                        });
+                    }
+                    found
+                });
+                Some(bands.concat())
             },
         );
         let mut known = vec![None; amounts.len()];
@@ -438,7 +573,16 @@ pub(crate) mod tests {
 
     pub fn on_the_right() -> Lie {
         let centre = Vec3::new(1.0, 0.5, 0.0);
-        Lie { slot: None, centre, facing: Vec3::X, turn: 0.0, size: 0.5, flips: [false; 2], both_sides: false }
+        Lie {
+            slot: None,
+            centre,
+            facing: Vec3::X,
+            turn: 0.0,
+            size: 0.5,
+            stretch: 1.0,
+            flips: [false; 2],
+            both_sides: false,
+        }
     }
 
     fn rendered(lie: &Lie, is_lit: impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync) -> (Rendered, Surface) {
@@ -468,6 +612,56 @@ pub(crate) mod tests {
     }
 
     pub const INSIDE: fn(&Lie, Vec3, f32, Vec3) -> bool = |_, place, _, _| place.x.abs() > 0.95;
+
+    #[test]
+    fn a_changed_part_of_a_picture_is_worked_out_like_the_whole() {
+        let surface = a_box();
+        let all: Vec<usize> = (0..surface.triangles.len()).collect();
+        for lie in [
+            on_the_right(),
+            Lie { both_sides: true, turn: 0.4, size: 0.9, ..on_the_right() },
+            Lie { stretch: 0.4, turn: 0.4, size: 0.9, ..on_the_right() },
+        ] {
+            let document = with_an_object(lie);
+            let layer = &document.layers()[1];
+            // a hole, a green spot and something half see-through, from pixel 10, 5 to 40, 20
+            let changed = |i: usize| match (i % 64, i / 64) {
+                (10..15, 5..12) => [0; 4],
+                (30..40, 8..20) => [0, 200, 0, 255],
+                (15..20, 12..20) => [9, 9, 9, 100],
+                (..32, _) => RED,
+                _ => BLUE,
+            };
+            let image = Image::new(&(0..64 * 32).map(changed).collect::<Vec<_>>(), [64, 32], 32.0);
+            let whole = render(&surface, &lie, &image, 0.3, |_, _| all.clone(), INSIDE);
+            let within = [Vec2::new(10.0, 5.0), Vec2::new(40.0, 20.0)];
+            let again = render_again(&surface, &lie, &image, 0.3, |_, _| all.clone(), INSIDE, within, layer);
+            assert!(!whole.tiles.is_empty() && whole.tiles == again.tiles);
+            let nothing = [Vec2::splat(-900.0), Vec2::splat(-800.0)];
+            let same = render_again(&surface, &lie, &image, 0.3, |_, _| all.clone(), INSIDE, nothing, layer);
+            assert!(same.tiles.iter().zip(layer.tiles()).all(|(new, (.., old))| Arc::ptr_eq(&new.1, old)));
+        }
+    }
+
+    #[test]
+    fn stretched_and_straight_it_fills_its_place_up_to_the_edges() {
+        // 200 x 100 texels from 20, 30 on, each pixel much larger than one of them; and the same on its side
+        let turned = |turn: f32, size: f32, stretch: f32| {
+            let (centre, facing) = (Vec3::new(120.0, 80.0, 0.0), Vec3::Z);
+            Lie { slot: Some(1), centre, facing, turn, size, stretch, ..on_the_right() }
+        };
+        let (flat, picture) = (Surface::flat(&SIZES), Image::new(&[RED, BLUE], [2, 1], 1.0));
+        for (lie, blue_at) in [(turned(0.0, 100.0, 1.0), [215, 35]), (turned(FRAC_PI_2, 200.0, 0.25), [25, 125])] {
+            let out = render(&flat, &lie, &picture, 1.0, |_, _| vec![2, 3], |_, _, _, _| true);
+            let [(_, pixels)] = &out.tiles[..] else { panic!("not one tile") };
+            let is_right = |i: usize| {
+                let is_inside = (20..220).contains(&(i % 256)) && (30..130).contains(&(i / 256));
+                pixels[i][3] == if is_inside { 255 } else { 0 }
+            };
+            assert!((0..256 * 256).all(is_right));
+            assert_eq!([pixels[blue_at[1] * 256 + blue_at[0]], pixels[35 * 256 + 25]], [BLUE, RED]);
+        }
+    }
 
     #[test]
     fn it_crosses_from_one_slot_to_another() {
@@ -513,6 +707,7 @@ pub(crate) mod tests {
             on_the_right(),
             lie(|lie| (lie.turn, lie.flips) = (0.4, [true, false])),
             lie(|lie| (lie.both_sides, lie.turn) = (true, -0.3)),
+            lie(|lie| (lie.stretch, lie.turn, lie.size) = (0.5, 0.4, 0.7)),
             lie(|lie| (lie.centre.y, lie.size) = (0.95, 0.4)),
             lie(|lie| {
                 (lie.slot, lie.facing, lie.centre, lie.size) = (Some(1), Vec3::Z, Vec3::new(90.0, 60.0, 0.0), 90.0)

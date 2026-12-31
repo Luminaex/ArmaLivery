@@ -190,22 +190,36 @@ impl Scene<'_> {
     ///
     /// Steps in what it falls on get some too, such as the underside of a ledge, and so does what lies in the shadow of one.
     /// The way there is along the step then. A step has something behind it that the rest falls on: a belly or a roof has not.
-    pub fn is_reached(&self, (place, normal): (Vec3, Vec3), facing: Vec3, before: f32, behind: f32) -> bool {
-        let hit = |origin: Vec3, direction: Vec3| self.model.pick(Ray { origin, direction }, self.display);
+    pub fn is_reached(&self, on: (Vec3, Vec3), facing: Vec3, before: f32, behind: f32) -> bool {
+        let towards = |origin: Vec3| self.model.pick(Ray { origin, direction: facing }, self.display);
+        self.is_reached_from(on, facing, before, behind, towards)
+    }
+
+    /// As [`Self::is_reached`]. `towards`: what is met first from a place in the direction `facing`.
+    pub fn is_reached_from(
+        &self,
+        (place, normal): (Vec3, Vec3),
+        facing: Vec3,
+        before: f32,
+        behind: f32,
+        towards: impl Fn(Vec3) -> Option<Hit>,
+    ) -> bool {
         let faces = |hit: &Hit| self.model.mesh.normal(hit.triangle).dot(facing);
         let along = |step: Vec3, way: Vec3| (way - step * way.dot(step) + step * OFF_A_STEP).normalize();
-        let beside = place + normal * NOT_HIDING;
-        let is_open = |way: Vec3| hit(beside, way).is_none_or(|hit| hit.distance > before);
+        let beside = |direction: Vec3| Ray { origin: place + normal * NOT_HIDING, direction };
+        let is_open = |way: Vec3| !self.model.is_blocked(beside(way), before, self.display);
         if normal.dot(facing) > STEEP {
-            let in_the_way = hit(place + facing * NOT_HIDING, facing).filter(|hit| hit.distance <= before);
+            let in_the_way = towards(place + facing * NOT_HIDING).filter(|hit| hit.distance <= before);
             return in_the_way.is_none_or(|hit| {
                 // of a ledge one sees the underside from here
                 let is_ledge = (TURNED_AWAY..0.0).contains(&faces(&hit));
                 is_ledge && is_open(along(self.model.mesh.normal(hit.triangle), facing))
             });
         }
-        let is_backed =
-            || hit(beside, along(normal, -facing)).is_some_and(|hit| hit.distance <= behind && faces(&hit) > STEEP);
+        let is_backed = || {
+            let hit = self.model.pick_within(beside(along(normal, -facing)), behind, self.display);
+            hit.is_some_and(|hit| hit.distance <= behind && faces(&hit) > STEEP)
+        };
         normal.dot(facing) > TURNED_AWAY && is_open(along(normal, facing)) && is_backed()
     }
 

@@ -58,8 +58,10 @@ pub struct Sight<'a> {
     pub eye: Option<Vec3>,
     /// In front of the model, maybe.
     pub worn: Option<&'a Worn>,
-    /// Turns go in steps.
+    /// Turns only go in steps.
     pub snap: bool,
+    /// Nothing catches where it is straight.
+    pub is_free: bool,
 }
 
 impl Sight<'_> {

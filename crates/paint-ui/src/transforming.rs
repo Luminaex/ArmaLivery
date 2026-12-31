@@ -5,7 +5,7 @@
 //! the texel they show. On the model that place is rarely exactly on the surface, so the nearest one counts, as for the
 //! clone tool.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -19,14 +19,13 @@ use crate::bvh::Ray;
 use crate::canvas::{Place, Target};
 use crate::placing::PlacedBox;
 use crate::selecting::Sight;
+use crate::snapping::{Guide, Snapping};
 use crate::strokes::Scene;
 
 /// Points. The box's handles are caught from this far away.
 const CATCH: f32 = 9.0;
 /// Points. How far the handle for turning is above the box.
 const KNOB: f32 = 26.0;
-/// With Shift the box turns by multiples of this.
-const TURN_STEP: f32 = PI / 12.0;
 pub const SCALES: std::ops::RangeInclusive<f32> = 0.05..=20.0;
 /// Two surfaces that are laid on each other are not alike: they may be this many metres apart, or this share of the paint's
 /// size.
@@ -111,6 +110,14 @@ pub trait Held: Copy {
     fn turn(&self) -> f32;
     fn turned(&self, turn: f32) -> Self;
     fn scaled(&self, factor: f32) -> Self;
+    /// The box, clockwise from the top left corner.
+    fn corners(&self) -> [Vec3; 4];
+    /// Moved within the plane of its target.
+    fn shifted(&self, way: Vec3) -> Self;
+
+    fn handles(&self, sight: &Sight<'_>) -> Option<Handles> {
+        Handles::new(sight, self.corners())
+    }
 
     /// A place on the target and the direction the surface faces there, for something as large as this.
     fn place_and_lean(&self, scene: &Scene<'_>, place: &Place) -> (Vec3, Vec3) {
@@ -235,12 +242,6 @@ impl Placement {
     pub fn is_where_it_was(&self) -> bool {
         let is_still = self.from.distance(self.to) < 1e-5;
         is_still && self.linear().abs_diff_eq(Mat3::IDENTITY, 1e-4)
-    }
-
-    pub fn handles(&self, sight: &Sight<'_>) -> Option<Handles> {
-        let Frame { centre, axes, min, max } = self.frame;
-        let at = |x: f32, y: f32| self.there(centre + axes * Vec3::new(x, y, 0.0));
-        Handles::new(sight, [at(min.x, min.y), at(max.x, min.y), at(max.x, max.y), at(min.x, max.y)])
     }
 
     /// Per slot the side of the squares of texels that are looked up at once. If it need not be `exact`, large paint on the
@@ -374,6 +375,18 @@ impl Held for Placement {
     fn scaled(&self, factor: f32) -> Self {
         Self { scale: (self.scale * factor).clamp(*SCALES.start(), *SCALES.end()), ..*self }
     }
+
+    fn corners(&self) -> [Vec3; 4] {
+        let Frame { centre, axes, min, max } = self.frame;
+        let at = |x: f32, y: f32| self.there(centre + axes * Vec3::new(x, y, 0.0));
+        [at(min.x, min.y), at(max.x, min.y), at(max.x, max.y), at(min.x, max.y)]
+    }
+
+    fn shifted(&self, way: Vec3) -> Self {
+        // by whole texels, which keeps every colour, unless that is lost anyway
+        let way = if self.scale == 1.0 { way.round() } else { way };
+        Self { to: self.to + way, ..*self }
+    }
 }
 
 impl Handles {
@@ -433,20 +446,20 @@ impl<P: Held> Grip<P> {
         *start
     }
 
-    /// Follows the pointer. `None` while there is nothing to follow it with.
-    pub fn drag(&mut self, scene: &Scene<'_>, sight: &Sight<'_>, at: Vec2, place: Option<Place>) -> Option<P> {
+    /// Follows the pointer, and catches where it is straight. `None` while there is nothing to follow it with.
+    pub fn drag(&mut self, snapping: &Snapping<'_>, at: Vec2, place: Option<Place>) -> Option<(P, Vec<Guide>)> {
+        let scene = snapping.scene;
         match self {
             Self::Move { start, grabbed } => {
                 let place = start.place_and_lean(scene, &place?);
-                Some(start.moved(scene, *grabbed.get_or_insert(place), place))
+                Some(snapping.moved(start.moved(scene, *grabbed.get_or_insert(place), place)))
             }
             Self::Turn { start, middle, pressed } => {
                 let turn = start.turn() + (at - *middle).to_angle() - (*pressed - *middle).to_angle();
-                let turn = if sight.snap { (turn / TURN_STEP).round() * TURN_STEP } else { turn };
-                Some(start.turned(turn - (turn / TAU).round() * TAU))
+                Some(snapping.turned(start, turn - (turn / TAU).round() * TAU, at.distance(*middle)))
             }
             Self::Scale { start, middle, pressed } => {
-                Some(start.scaled(at.distance(*middle) / pressed.distance(*middle).max(1.0)))
+                Some(snapping.scaled(start, at.distance(*middle) / pressed.distance(*middle).max(1.0)))
             }
         }
     }
@@ -627,15 +640,14 @@ impl Transforming {
     /// Follows the pointer.
     pub fn drag(
         &mut self,
-        scene: &Scene<'_>,
         grip: &mut Grip<Placement>,
-        sight: &Sight<'_>,
+        snapping: &Snapping<'_>,
         at: Vec2,
         place: Option<Place>,
-    ) {
-        if let Some(placement) = grip.drag(scene, sight, at, place) {
-            (self.placement, self.is_kept_back) = (Some(placement), false);
-        }
+    ) -> Vec<Guide> {
+        let Some((placement, guides)) = grip.drag(snapping, at, place) else { return Vec::new() };
+        (self.placement, self.is_kept_back) = (Some(placement), false);
+        guides
     }
 
     /// Turns, scales or flips it about its middle, or puts it back on another target.
@@ -792,6 +804,8 @@ impl OnModel {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
+
     use glam::Mat4;
 
     use super::*;
@@ -846,7 +860,7 @@ mod tests {
     fn sight() -> Sight<'static> {
         let projection = Mat4::from_translation(Vec3::new(-1.0, 1.0, 0.0))
             * Mat4::from_scale(Vec3::new(2.0 / 400.0, -2.0 / 200.0, 1.0));
-        Sight { projection, half: Vec2::new(200.0, 100.0), eye: None, worn: None, snap: false }
+        Sight { projection, half: Vec2::new(200.0, 100.0), eye: None, worn: None, snap: false, is_free: false }
     }
 
     #[test]

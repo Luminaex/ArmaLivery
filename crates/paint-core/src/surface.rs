@@ -38,6 +38,8 @@ pub(crate) struct Prepared {
     pub slot: usize,
     /// Moved by whole repeats, so that they start within the first one.
     pub at: [Vec2; 3],
+    /// How far it was moved for that.
+    pub moved_by: Vec2,
     pub corners: [Vec3; 3],
     pub normal: Vec3,
     /// What one texel to the right and one down are on the surface; `None` when the triangle has no area on the texture.
@@ -92,6 +94,14 @@ impl Surface {
         out
     }
 
+    /// Makes the texels of a [`Self::flat`] one this many times as wide as they are high.
+    pub fn stretch(&mut self, stretch: f32) {
+        for triangle in &mut self.triangles {
+            triangle.put(triangle.corners.map(|corner| corner * Vec3::new(stretch, 1.0, 1.0)));
+            triangle.normal = Vec3::Z;
+        }
+    }
+
     /// Moves the triangles. Their places on the texture stay as they are.
     pub fn pose(&mut self, corners: impl Fn(usize) -> [Vec3; 3] + Sync) {
         self.triangles.par_iter_mut().enumerate().for_each(|(number, triangle)| triangle.put(corners(number)));
@@ -99,6 +109,31 @@ impl Surface {
 
     pub fn normal(&self, triangle: usize) -> Vec3 {
         self.triangles[triangle].normal
+    }
+
+    /// The bounds of the UV island at a place on a slot's texture, in texels: of the one there or, in a hole of it such as a
+    /// window, the nearest one. All texels that it touches are within them. `None` where the nearest one does not reach round
+    /// the place. Triangles count where [`crate`]'s users see them: with their middle on the texture itself. What has no area
+    /// there is no panel.
+    pub fn island_bounds(&self, slot: usize, place: Vec2, shown: impl Fn(usize) -> bool + Sync) -> Option<[Vec2; 2]> {
+        /// Texels. An edge this little past a texel does not touch the next one.
+        const LITTLE: f32 = 0.05;
+        let size = Vec2::new(self.sizes[slot][0] as f32, self.sizes[slot][1] as f32);
+        let in_slot = || self.triangles.par_iter().enumerate().filter(|(_, triangle)| triangle.slot == slot);
+        let repeat = |triangle: &Prepared| (triangle.at.iter().sum::<Vec2>() / 3.0 / size).floor() * size;
+        let near = in_slot().filter(|(number, triangle)| triangle.steps.is_some() && shown(*number));
+        let near = near.map(|(number, triangle)| (triangle.nearest(place + repeat(triangle)).0, number));
+        let (_, nearest) = near.min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))?;
+        let nearest = &self.triangles[nearest];
+        let to_view = nearest.moved_by + repeat(nearest);
+        let island = in_slot().filter(|(_, triangle)| triangle.island == nearest.island);
+        let corners = island.flat_map_iter(|(_, triangle)| triangle.at.map(|at| at + triangle.moved_by - to_view));
+        let nothing = || [Vec2::INFINITY, Vec2::NEG_INFINITY];
+        let bounds = corners.fold(nothing, |[min, max], at| [min.min(at), max.max(at)]);
+        let [min, max] = bounds.reduce(nothing, |a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        let min = (min + LITTLE).floor();
+        let max = (max - LITTLE).ceil().max(min + 1.0);
+        (place.cmpge(min).all() && place.cmple(max).all()).then_some([min, max])
     }
 
     /// Every texel near a triangle but under none belongs to the nearest one, or to all of them when several are equally
@@ -234,6 +269,7 @@ fn prepare(triangle: &Triangle, size: [u32; 2]) -> Prepared {
     let mut out = Prepared {
         slot: triangle.slot,
         at,
+        moved_by: first * size,
         corners: triangle.corners,
         normal: Vec3::ZERO,
         steps: None,
@@ -369,6 +405,49 @@ mod tests {
         let surface = Surface::new(&[[128, 128]], squares.into_iter().flatten().collect());
         let islands: Vec<_> = surface.triangles.iter().map(|triangle| triangle.island).collect();
         assert_eq!(islands, [0, 0, 0, 0, 4, 4, 6, 6, 0, 0]);
+    }
+
+    #[test]
+    fn the_bounds_of_an_island_hold_every_texel_it_touches() {
+        // a frame around a hole, from texel 16.5 to 80.5 and from 16 to 80, partly drawn a repeat further on; and a square
+        let quad = |corners: [[f32; 2]; 4]| {
+            let [a, b, c, d] = corners.map(|corner| corner.map(|texel| texel / 128.0));
+            [triangle([a, b, c]), triangle([a, c, d])]
+        };
+        let (out, hole) = ([16.5, 16.0, 80.5, 80.0], [40.0, 40.0, 60.0, 60.0]);
+        let ring = |[l, t, r, b]: [f32; 4]| [[l, t], [r, t], [r, b], [l, b]];
+        let (outer, inner) = (ring(out), ring(hole));
+        let sides = (0..4).flat_map(|i| {
+            let next = (i + 1) % 4;
+            quad([outer[i], outer[next], inner[next], inner[i]])
+        });
+        let further = |triangle: Triangle| Triangle { uvs: triangle.uvs.map(|uv| uv + Vec2::X), ..triangle };
+        let square = quad(ring([100.0, 16.0, 110.0, 26.0]));
+        let surface = Surface::new(&[[128, 128]], sides.map(further).chain(square).collect());
+        let bounds = |x: f32, y: f32| surface.island_bounds(0, Vec2::new(x, y), |_| true);
+        let frame = Some([Vec2::new(16.0, 16.0), Vec2::new(81.0, 80.0)]);
+        assert_eq!([bounds(20.0, 50.0), bounds(50.0, 50.0)], [frame, frame], "on it and in its hole");
+        assert_eq!(bounds(105.0, 20.0), Some([Vec2::new(100.0, 16.0), Vec2::new(110.0, 26.0)]));
+        assert_eq!([bounds(90.0, 50.0), bounds(5.0, 5.0)], [None, None], "beside them");
+        assert_eq!(surface.island_bounds(0, Vec2::new(105.0, 20.0), |number| number < 8), None, "hidden");
+    }
+
+    #[test]
+    fn the_bounds_of_an_island_are_never_empty() {
+        let square = [
+            triangle([[0.25, 0.25], [0.75, 0.25], [0.75, 0.75]]),
+            triangle([[0.25, 0.25], [0.75, 0.75], [0.25, 0.75]]),
+        ];
+        let (spot, line) = (triangle([[0.5, 0.5]; 3]), triangle([[0.5, 0.25], [0.5, 0.75], [0.5, 0.5]]));
+        let all = [spot, line].into_iter().chain(square).collect();
+        let surface = Surface::new(&[[128, 128]], all);
+        let bounds = |surface: &Surface, shown: fn(usize) -> bool| surface.island_bounds(0, Vec2::splat(64.0), shown);
+        assert_eq!(bounds(&surface, |_| true), Some([Vec2::splat(32.0), Vec2::splat(96.0)]), "the panel around them");
+        assert_eq!(bounds(&surface, |number| number < 2), None);
+        // so thin that it is in no texel by more than a little
+        let thin = triangle([[0.5, 0.25], [0.5003, 0.25], [0.5, 0.75]]);
+        let thin = bounds(&Surface::new(&[[128, 128]], vec![thin]), |_| true);
+        assert_eq!(thin, Some([Vec2::new(64.0, 32.0), Vec2::new(65.0, 96.0)]));
     }
 
     #[test]

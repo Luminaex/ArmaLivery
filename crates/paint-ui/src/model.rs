@@ -9,7 +9,7 @@ use paint_core::{Triangle, mips};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bvh::{Bvh, Hit, Nearest, Ray};
+use crate::bvh::{Beams, Bvh, Hit, Nearest, Ray};
 use crate::canvas::Canvas;
 use crate::gpu::{self, Gpu, LineVertex, Lines, Material, Pass, SurfaceVertex, Surfaces};
 use crate::mesh::{Group, Hidden, Kind, Mesh, PartState};
@@ -226,6 +226,21 @@ impl Model {
     /// The nearest shown triangle on the ray.
     pub fn pick(&self, ray: Ray, display: &Display) -> Option<Hit> {
         self.bvh.pick(ray, |triangle| display.shows(self.mesh.group_of(triangle)))
+    }
+
+    /// As [`Self::pick`]; what is further away than `limit` need not be found.
+    pub fn pick_within(&self, ray: Ray, limit: f32, display: &Display) -> Option<Hit> {
+        self.bvh.pick_within(ray, limit, |triangle| display.shows(self.mesh.group_of(triangle)))
+    }
+
+    /// Whether something that is shown is on the ray, no further away than `limit`.
+    pub fn is_blocked(&self, ray: Ray, limit: f32, display: &Display) -> bool {
+        self.bvh.is_blocked(ray, limit, |triangle| display.shows(self.mesh.group_of(triangle)))
+    }
+
+    /// As [`Self::pick`], for many rays in one direction that start within `radius` of a point.
+    pub fn beams(&self, direction: Vec3, centre: Vec3, radius: f32, display: &Display) -> Beams<'_> {
+        self.bvh.beams(direction, centre, radius, |triangle| display.shows(self.mesh.group_of(triangle)))
     }
 
     /// The shown triangles that can be painted and come within `radius` of a point.

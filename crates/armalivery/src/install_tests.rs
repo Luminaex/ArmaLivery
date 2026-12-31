@@ -40,6 +40,7 @@ use crate::update::tests::Fake;
 use crate::update::{Release, Releases};
 use crate::vehicle::Vehicle;
 use crate::{family, layouts, live, steam, textures, turntable};
+use paint_ui::placing::PlacedBox;
 use paint_ui::selecting::Shape;
 use paint_ui::testing::OffScreen;
 use paint_ui::transforming::{Held, Placement};
@@ -1911,7 +1912,8 @@ fn what_lies_across_a_ledge_covers_it() {
         let (textures, model) = (flat(window), &window.opened().vehicle);
         let (mesh, axes) = (
             &model.mesh,
-            Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides: false }.axes(),
+            Lie { slot: None, centre, facing, turn: 0.0, size, stretch: 1.0, flips: [false; 2], both_sides: false }
+                .axes(),
         );
         let mut sums = [[0.0_f32; 2]; 2];
         for triangle in 0..mesh.triangles.len() {
@@ -2208,7 +2210,9 @@ fn a_placed_picture_is_edited() {
         window.panels().tool.hand = Hand::Another;
         window.frame(vec![]);
         let there = pos2(1223.0, 322.0);
-        window.click(there);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND)]); // exactly there: nothing is to catch it
+        window.click_with(there, Modifiers::COMMAND);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         assert_eq!(window.panels().error, None);
         assert!(object(&window).lie.slot.is_some());
         window.key(Key::B, Modifiers::NONE);
@@ -2690,6 +2694,15 @@ fn texts_and_pictures_are_changed_together() {
     assert!(turns[0].abs() > 14.0 && (turns[0] / 15.0 - (turns[0] / 15.0).round()).abs() < 0.01, "{turns:?}");
     assert!((turns[1] - turns[0]).abs() < 0.01 && turns[2] == 0.0, "{turns:?}");
     assert_eq!(chosen(&window), [1, 2]);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert!(lies(&window) == before);
+
+    // without Shift the one that leads still catches where it is level
+    window.change_object(|object| object.lie.turn += 0.02);
+    window.drag(knob, knob + vec2(0.5, 0.0));
+    let turns: Vec<_> = lies(&window).iter().map(|lie| lie.turn).collect();
+    assert!(turns.iter().all(|turn| turn.abs() < 1e-4), "{turns:?}");
+    window.key(Key::Z, Modifiers::COMMAND);
     window.key(Key::Z, Modifiers::COMMAND);
     assert!(lies(&window) == before);
 
@@ -3625,6 +3638,22 @@ fn everything_fits_in_the_window() {
         picture(&mut window, "4_text_placed");
         fits(&window, "a placed text");
         window.panels().effects_open = false;
+        window.frame(vec![]);
+        window.key(Key::P, Modifiers::NONE);
+        window.panels().tool.hand = Hand::Another;
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 40, 20);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&[90, 200, 120].repeat(800)).unwrap();
+        let name = "A long name for a picture.png".into();
+        window.panels().tool.placing.picture = Some(Picture { name, file: Arc::new(file) });
+        window.click(pos2(size[0] as f32 * 0.33, size[1] as f32 * 0.55 + tabs::HEIGHT / 2.0));
+        assert_eq!(window.panels().error, None);
+        assert_eq!(window.opened().canvas.document.layers().len(), 3);
+        picture(&mut window, "4_picture_placed");
+        fits(&window, "a placed picture");
+        window.key(Key::Z, Modifiers::COMMAND);
+        window.key(Key::X, Modifiers::NONE);
         window.click_label("Show");
         picture(&mut window, "5_show");
         window.key(Key::Escape, Modifiers::NONE);
@@ -4789,7 +4818,7 @@ fn paint_goes_from_one_colour_to_another() {
 /// A project as the version before colours went together wrote it.
 fn as_version_4(from: &Path, to: &Path) {
     rewritten(from, to, |description| {
-        assert_eq!(description["version"], 5);
+        assert_eq!(description["version"], 6);
         description["version"] = 4.into();
     });
 }
@@ -5288,6 +5317,423 @@ fn a_binarised_model_is_read_like_its_source() {
     });
     assert_eq!(shapes[0].len(), 4);
     assert_eq!(shapes[0], shapes[1]);
+}
+
+/// In the UV view a text catches the edges and the middle of its panel, and a turn catches the nearest step. With Ctrl they
+/// do not.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_text_catches_where_it_is_straight() {
+    let mut window = Window::open("B_GEN_Van_02_vehicle_F");
+    let lie = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        document.layers()[document.active()].object().unwrap().lie
+    };
+    let drag = |window: &mut Window, from: Pos2, to: Pos2, modifiers: Modifiers| {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        window.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
+        window.frame(vec![button(from, true)]);
+        (1..=10).for_each(|step| window.frame(vec![Event::PointerMoved(from.lerp(to, step as f32 / 10.0))]));
+        let target = paint_ui::canvas::Target::Texture(window.opened().slot);
+        let guides = window.opened().canvas.guides(target).to_vec();
+        window.frame(vec![button(to, false)]);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(window.panels().error, None);
+        guides
+    };
+    window.panels().tool.placing.text.text = "TEXT".into();
+    window.key(Key::X, Modifiers::NONE);
+    let there = pos2(1223.0, 322.0);
+    window.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND)]);
+    window.click_with(there, Modifiers::COMMAND);
+    window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let start = lie(&window);
+
+    // along the panel by single points: with Ctrl every one counts, without it several end at the same place
+    let (mut free, mut caught) = (Vec::new(), Vec::new());
+    for step in 0..12 {
+        for (modifiers, places) in [(Modifiers::COMMAND, &mut free), (Modifiers::NONE, &mut caught)] {
+            let guides = drag(&mut window, there, there + vec2(0.0, step as f32 - 3.5), modifiers);
+            places.push((lie(&window).centre.y, guides.len()));
+            window.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(lie(&window), start);
+        }
+    }
+    assert!(free.windows(2).all(|two| two[1].0 > two[0].0) && free.iter().all(|(_, guides)| *guides == 0));
+    assert!(caught.windows(2).any(|two| two[0].0 == two[1].0 && two[0].1 > 0));
+
+    // by the knob: from 10 degrees to about 1
+    window.change_object(|object| object.lie.turn = 10f32.to_radians());
+    let points = 11.0 / (free[11].0 - free[0].0);
+    // both textures have the same size
+    let knob = |window: &Window, middle: Pos2, degrees: f32| {
+        let corners =
+            PlacedBox::of(window.opened().canvas.document.layers().last().unwrap().object().unwrap()).corners();
+        let radius = corners[1].distance(corners[2]) / 2.0 * points + 26.0;
+        middle + vec2(degrees.to_radians().sin(), -degrees.to_radians().cos()) * radius
+    };
+    let (from, to) = (knob(&window, there, 10.0), knob(&window, there, 1.0));
+    let guides = drag(&mut window, from, to, Modifiers::NONE);
+    assert!(lie(&window).turn.abs() < 1e-4 && guides.len() == 1);
+    window.key(Key::Z, Modifiers::COMMAND);
+    drag(&mut window, from, to, Modifiers::COMMAND);
+    assert!((lie(&window).turn.to_degrees() - 1.0).abs() < 0.5, "{}", lie(&window).turn.to_degrees());
+
+    // on a panel that leans on the texture it is level when it leans as much
+    let mut window = Window::open("B_Heli_Transport_01_F");
+    window.panels().tool.placing.text.text = "TEXT".into();
+    window.key(Key::X, Modifiers::NONE);
+    let there = pos2(1120.0, 490.0);
+    window.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND)]);
+    window.click_with(there, Modifiers::COMMAND);
+    let (from, to) = (knob(&window, there, 0.0), knob(&window, there, -12.5));
+    let guides = drag(&mut window, from, to, Modifiers::NONE);
+    let turn = lie(&window).turn.to_degrees();
+    assert!((turn + 13.3).abs() < 0.1 && guides[0].label.as_deref() == Some("Level"), "{turn} {guides:?}");
+}
+
+/// In the UV view a large picture catches the borders of the texture: moved, and scaled by each corner, also with the pointer
+/// outside. Paint in the hand of the transform tool does too. The panel under its middle, which it is larger than, leaves it
+/// alone.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_picture_catches_the_borders_of_the_texture() {
+    let mut window = Window::open("B_Heli_Transport_01_F");
+    let slot = window.opened().slot;
+    let size = window.opened().canvas.document.slots()[slot].size()[0] as f32;
+    let corners = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        PlacedBox::of(document.layers()[document.active()].object().unwrap()).corners()
+    };
+    let guides = |window: &Window| window.opened().canvas.guides(paint_ui::canvas::Target::Texture(slot)).to_vec();
+    // what is there before the button is released
+    let drag = |window: &mut Window, from: Pos2, to: Pos2| {
+        let modifiers = Modifiers::NONE;
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        window.frame(vec![Event::PointerMoved(from)]);
+        window.frame(vec![button(from, true)]);
+        (1..=10).for_each(|step| window.frame(vec![Event::PointerMoved(from.lerp(to, step as f32 / 10.0))]));
+        let guides = guides(window);
+        window.frame(vec![button(to, false)]);
+        assert_eq!(window.panels().error, None);
+        guides
+    };
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, 60, 50);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&[90, 200, 120].repeat(3000)).unwrap();
+    window.panels().tool.placing.picture = Some(Picture { name: "green.png".into(), file: Arc::new(file) });
+    window.key(Key::P, Modifiers::NONE);
+    let there = pos2(1223.0, 322.0);
+    let place = |window: &mut Window, at: Pos2| {
+        window.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND)]);
+        window.click_with(at, Modifiers::COMMAND);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let corners = corners(window);
+        (corners[0] + corners[2]) / 2.0
+    };
+    // where texels are on the screen
+    let (first, second) = (place(&mut window, there), place(&mut window, there + vec2(20.0, 20.0)));
+    let points = 20.0 / (second.x - first.x);
+    let on_screen = |at: glam::Vec3| there + vec2(at.x - first.x, at.y - first.y) * points;
+
+    // as large as most of the texture, over many panels
+    let middle = glam::Vec3::new(size * 0.489, size * 0.476, 0.0);
+    window.change_object(|object| {
+        object.lie.centre = middle;
+        object.lie.turn = 0.0;
+        object.lie.size *=
+            size * 0.94 / PlacedBox::of(object).corners()[0].distance(PlacedBox::of(object).corners()[1]);
+    });
+    let start = corners(&window);
+    let hold = on_screen(middle) + vec2(5.0, 5.0);
+    let to_left = start[0].x * points;
+    for (away, is_caught) in [(-5.0, true), (-2.0, true), (3.0, true), (5.0, true), (9.0, false), (11.0, false)] {
+        let guides = drag(&mut window, hold, hold + vec2(away - to_left, 0.0));
+        let left = corners(&window)[0].x;
+        assert_eq!((left.abs() < 0.01, !guides.is_empty()), (is_caught, is_caught), "{away}: {left} {guides:?}");
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(corners(&window), start);
+    }
+
+    // by each corner: the side that is nearest to its border gets there first
+    let margins = [start[0].x, start[0].y, size - start[2].x, size - start[2].y];
+    let nearest = margins.into_iter().fold(f32::INFINITY, f32::min);
+    for corner in 0..4 {
+        for past in [-4.0, 0.0, 4.0] {
+            let (from, way) = (on_screen(start[corner]), start[corner] - middle);
+            let half = if nearest == margins[0] || nearest == margins[2] { way.x.abs() } else { way.y.abs() };
+            let to = from + vec2(way.x, way.y) / half * (nearest * points + past);
+            let guides = drag(&mut window, from, to);
+            let now = corners(&window);
+            let away = [now[0].x, now[0].y, size - now[2].x, size - now[2].y];
+            let met = away.into_iter().map(f32::abs).fold(f32::INFINITY, f32::min);
+            assert!(met < 0.01 && !guides.is_empty(), "corner {corner}, {past} past: {away:?}");
+            window.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(corners(&window), start);
+        }
+    }
+
+    // paint
+    window.change(|document| document.add_layer());
+    window.key(Key::M, Modifiers::NONE);
+    window.panels().tool.select.shape = Shape::Rectangle;
+    window.drag(there - vec2(30.0, 30.0), there + vec2(30.0, 30.0));
+    window.key(Key::B, Modifiers::NONE);
+    window.panels().tool.brush.size = 2.0;
+    window.click(there);
+    window.key(Key::T, Modifiers::NONE);
+    drag(&mut window, there, there + vec2(15.0, 0.0));
+    let held = |window: &Window| window.opened().canvas.placement().unwrap().corners();
+    let left = held(&window)[0].x * points;
+    let there = there + vec2(15.0, 0.0);
+    let guides = drag(&mut window, there, there - vec2(left + 3.0, 0.0));
+    assert!(held(&window)[0].x.abs() < 0.01 && !guides.is_empty(), "{:?}", held(&window));
+}
+
+/// A picture is stretched to fill a panel or the texture, and stays so whatever is done with it. Undo is the way back.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_picture_is_stretched_to_fit() {
+    const COLOURS: [Pixel; 4] = [[200, 0, 0, 255], [0, 200, 0, 255], [0, 0, 200, 255], [200, 200, 0, 255]];
+    let mut window = Window::open("B_Heli_Transport_01_F");
+    let slot = window.opened().slot;
+    let size = window.opened().canvas.document.slots()[slot].size()[0] as usize;
+    let object = |window: &Window| {
+        let document = &window.opened().canvas.document;
+        Placed::clone(document.layers()[document.active()].object().unwrap())
+    };
+    let bounds = |corners: [glam::Vec3; 4]| {
+        let corners = corners.map(glam::Vec3::truncate);
+        let of = |f: fn(glam::Vec2, glam::Vec2) -> glam::Vec2| corners.into_iter().reduce(f).unwrap();
+        [of(glam::Vec2::min), of(glam::Vec2::max)]
+    };
+    let is_near = |a: [glam::Vec2; 2], b: [[f32; 2]; 2], limit: f32| {
+        a.into_iter().zip(b).all(|(a, b)| a.abs_diff_eq(b.into(), limit))
+    };
+    // 40 x 10: a colour in each quarter
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, 40, 10);
+    encoder.set_color(png::ColorType::Rgba);
+    let pixels: Vec<_> = (0..400).flat_map(|i| COLOURS[i % 40 / 20 + i / 200 * 2]).collect();
+    encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+    window.panels().tool.placing.picture = Some(Picture { name: "quarters.png".into(), file: Arc::new(file) });
+    window.key(Key::P, Modifiers::NONE);
+
+    // on the model there is nothing that it could fill
+    window.click(pos2(494.0, 540.0));
+    assert_eq!(object(&window).lie.slot, None);
+    let before = object(&window);
+    window.click_label("Fit panel");
+    assert_eq!(object(&window), before);
+
+    let there = pos2(1223.0, 322.0);
+    let bring = |window: &mut Window, at: Pos2| {
+        window.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND)]);
+        window.click_with(at, Modifiers::COMMAND);
+        window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        object(window).lie.centre
+    };
+    let (first, second) = (bring(&mut window, there), bring(&mut window, there + vec2(20.0, 20.0)));
+    let points = 20.0 / (second.x - first.x);
+    let on_screen = |x: f32, y: f32| there + vec2(x - first.x, y - first.y) * points;
+
+    // one that leans fills the texture on its side
+    window.change_object(|object| object.lie.turn = 1.7);
+    let leaning = object(&window);
+    window.click_label("Fit texture");
+    assert_eq!(window.panels().error, None);
+    let whole = size as f32;
+    assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), [[0.0; 2], [whole; 2]], 0.01));
+    assert!((object(&window).lie.turn.to_degrees() - 90.0).abs() < 0.01);
+    let at = |window: &mut Window, x: usize, y: usize| flat(window)[slot][y * size + x];
+    let last = size - 1;
+    let [a, b, c, d] = [[0, 0], [last, 0], [0, last], [last, last]].map(|[x, y]| at(&mut window, x, y));
+    assert_eq!([a, b, c, d], [2, 0, 3, 1].map(|colour| COLOURS[colour]), "up to the edges");
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(object(&window), leaning, "one step");
+
+    // the panel under its middle
+    window.change_object(|object| {
+        (object.lie.turn, object.lie.centre) = (0.1, glam::Vec3::new(whole * 0.489, whole * 0.476, 0.0));
+    });
+    window.click_label("Fit panel");
+    let panel = [[35.0, 923.0], [2043.0, 1544.0]];
+    assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), panel, 0.01));
+    assert_eq!([at(&mut window, 35, 923), at(&mut window, 2042, 1543)], [COLOURS[0], COLOURS[3]]);
+
+    // moved, turned and flipped it is as large
+    let fitted = object(&window);
+    let sides = |object: &Placed| {
+        let [a, b, c, _] = PlacedBox::of(object).corners();
+        [a.distance(b), b.distance(c)]
+    };
+    let hold = on_screen(1000.0, 1200.0);
+    window.drag(hold, hold + vec2(0.0, -60.0));
+    window.click_label("Flip across");
+    window.change_object(|object| object.lie.turn = 0.3);
+    let moved = object(&window);
+    assert!(moved.lie.centre != fitted.lie.centre && moved.lie.stretch == fitted.lie.stretch);
+    assert!(sides(&moved).into_iter().zip([2008.0, 621.0]).all(|(a, b)| (a - b).abs() < 0.1), "{:?}", sides(&moved));
+    (0..3).for_each(|_| window.key(Key::Z, Modifiers::COMMAND));
+    assert_eq!(object(&window), fitted);
+
+    // the brush is round on it, as far as its pixels allow: they are 50 x 62 texels
+    let white = |window: &mut Window| {
+        let texture = &flat(window)[slot];
+        let found = (0..size * size).filter(|&i| texture[i][..3].iter().all(|part| *part > 230));
+        let found: Vec<_> = found.map(|i| glam::Vec2::new((i % size) as f32, (i / size) as f32)).collect();
+        let min = found.iter().copied().reduce(glam::Vec2::min).expect("something white");
+        let max = found.iter().copied().reduce(glam::Vec2::max).unwrap() + 1.0;
+        (min, max, max - min)
+    };
+    window.key(Key::B, Modifiers::NONE);
+    window.panels().tool.colour = [255; 3];
+    window.panels().tool.brush.hardness = 1.0;
+    let density = window.opened().vehicle.slots[slot].density.unwrap();
+    window.panels().tool.brush.size = 400.0 / density;
+    window.click(on_screen(600.0, 1230.0));
+    assert_eq!(window.panels().error, None);
+    let (_, _, round) = white(&mut window);
+    assert!((round - 400.0).abs().max_element() < 90.0, "{round}");
+    assert_eq!(object(&window).lie, fitted.lie);
+
+    // a part of it is moved and turned within it
+    window.key(Key::M, Modifiers::NONE);
+    window.panels().tool.select.shape = Shape::Rectangle;
+    window.drag(on_screen(340.0, 1000.0), on_screen(860.0, 1460.0));
+    window.key(Key::T, Modifiers::NONE);
+    let (hold, before) = (on_screen(600.0, 1230.0), white(&mut window));
+    window.drag(hold, hold + vec2(500.0 * points, 0.0));
+    assert_eq!(window.panels().error, None);
+    let after = white(&mut window);
+    assert!((after.0 - before.0 - glam::Vec2::new(500.0, 0.0)).abs().max_element() < 70.0, "{before:?} {after:?}");
+    // by the knob, a quarter: what is round stays so
+    let corners = window.opened().canvas.placement().unwrap().corners();
+    let (top, middle) = ((corners[0] + corners[1]) / 2.0, (corners[0] + corners[2]) / 2.0);
+    let (centre, radius) = (on_screen(middle.x, middle.y), top.distance(middle) * points + 26.0);
+    window.drag(centre - vec2(0.0, radius), centre + vec2(radius, 0.0));
+    assert!((window.opened().canvas.placement().unwrap().turn.to_degrees() - 90.0).abs() < 0.1);
+    let turned = white(&mut window);
+    assert!((turned.2 - glam::Vec2::new(after.2.y, after.2.x)).abs().max_element() < 90.0, "{after:?} {turned:?}");
+    window.key(Key::Enter, Modifiers::NONE);
+    // it grew by see-through rows for the turned part, and the rest lies where it did
+    let grown = bounds(PlacedBox::of(&object(&window)).corners());
+    assert!(is_near(grown, [[35.0, 923.0 - 62.1], [2043.0, 1544.0 + 62.1]], 0.5), "{grown:?}");
+    assert_eq!([at(&mut window, 65, 960), at(&mut window, 2012, 1506)], [COLOURS[0], COLOURS[3]]);
+
+    // in a project
+    let picture = object(&window);
+    let shown = flat(&window);
+    let project = std::env::temp_dir().join("ArmaLiveryScratch").join("fitted.armalivery");
+    let ctx = window.ctx.clone();
+    window.panels().save_to(&ctx, project.clone(), None);
+    window.wait();
+    window.reopen(&project);
+    window.wait();
+    assert_eq!(object(&window), picture);
+    assert!(flat(&window) == shown);
+}
+
+/// How long the frames take while a picture is changed: small and large, on the model and in the UV view, and after many
+/// changes. Prints the median and the longest.
+#[test]
+#[ignore = "reads the installed game"]
+fn a_picture_is_changed_without_a_wait() {
+    let picture_of = |side: u32| {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, side, side);
+        encoder.set_color(png::ColorType::Rgba);
+        let pixel = |i: u32| {
+            let (x, y) = (i % side * 16 / side, i / side * 16 / side);
+            if (3..13).contains(&x) && (3..13).contains(&y) {
+                [200, (x * 9) as u8, (y * 9) as u8, 255]
+            } else {
+                [255; 4]
+            }
+        };
+        let pixels: Vec<_> = (0..side * side).flat_map(pixel).collect();
+        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        Picture { name: "large.png".into(), file: Arc::new(file) }
+    };
+    // the frames of a drag, each with a move
+    let drag = |window: &mut Window, name: &str, from: Pos2, to: Pos2| {
+        let button = |pos, pressed| {
+            let modifiers = Modifiers::NONE;
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+        };
+        let mut timed = |events| {
+            let start = Instant::now();
+            window.frame(events);
+            start.elapsed().as_secs_f32() * 1000.0
+        };
+        timed(vec![Event::PointerMoved(from)]);
+        let pressed = timed(vec![button(from, true)]);
+        let mut frames: Vec<_> =
+            (1..=30).map(|step| timed(vec![Event::PointerMoved(from.lerp(to, step as f32 / 30.0))])).collect();
+        let released = timed(vec![button(to, false)]);
+        let mut idle: Vec<_> = (0..20).map(|_| timed(vec![])).collect();
+        frames.sort_by(f32::total_cmp);
+        idle.sort_by(f32::total_cmp);
+        println!(
+            "  {name:32} press {pressed:6.1}  drag {:6.1} (longest {:6.1})  release {released:6.1}  idle {:5.1} ms",
+            frames[15], frames[29], idle[10]
+        );
+    };
+    for (class, side, size) in [
+        ("B_Heli_Transport_01_F", 160, 2.5),
+        ("B_Heli_Transport_01_F", 2000, 2.5),
+        ("O_T_VTOL_02_vehicle_dynamicLoadout_F", 160, 2.5),
+        ("O_T_VTOL_02_vehicle_dynamicLoadout_F", 160, 8.0),
+    ] {
+        let mut window = Window::open(class);
+        println!("{class}, a picture of {side} pixels and {size} m");
+        window.panels().open.as_mut().unwrap().model_view.camera.look_from(View::Left);
+        window.frame(vec![]);
+        let on = pos2(494.0, 540.0);
+        window.panels().tool.placing.picture = Some(picture_of(side));
+        window.panels().tool.placing.picture_size = size;
+        window.key(Key::P, Modifiers::NONE);
+        window.click(on);
+        assert_eq!(window.panels().error, None);
+        let uv = pos2(1290.0, 332.0);
+        drag(&mut window, "picture moved, 3D", on, on + vec2(60.0, 0.0));
+        window.key(Key::B, Modifiers::NONE);
+        window.panels().tool.brush.size = 0.1;
+        drag(&mut window, "brush, 3D", on - vec2(40.0, 0.0), on + vec2(40.0, 10.0));
+        window.key(Key::E, Modifiers::NONE);
+        drag(&mut window, "eraser, 3D", on - vec2(40.0, 20.0), on + vec2(40.0, -20.0));
+        window.key(Key::B, Modifiers::NONE);
+        (0..40).for_each(|_| window.drag(on - vec2(40.0, 0.0), on + vec2(40.0, 10.0)));
+        drag(&mut window, "brush, 3D, after 40 strokes", on - vec2(40.0, 0.0), on + vec2(40.0, 10.0));
+        window.key(Key::M, Modifiers::NONE);
+        window.panels().tool.select.shape = Shape::Rectangle;
+        drag(&mut window, "rectangle, 3D", on - vec2(30.0, 30.0), on + vec2(30.0, 30.0));
+        window.key(Key::T, Modifiers::NONE);
+        drag(&mut window, "part moved, 3D", on, on + vec2(40.0, 10.0));
+        drag(&mut window, "part moved again, 3D", on + vec2(40.0, 10.0), on);
+        let start = Instant::now();
+        window.key(Key::M, Modifiers::NONE);
+        println!("  part put down {:?}", start.elapsed());
+        let start = Instant::now();
+        window.key(Key::Delete, Modifiers::NONE);
+        println!("  deleted {:?}", start.elapsed());
+        assert_eq!(window.panels().error, None);
+
+        // flat on a texture, with others beside it to catch it
+        window.key(Key::P, Modifiers::NONE);
+        window.panels().tool.hand = Hand::Another;
+        window.panels().tool.placing.picture_size = 0.5;
+        [vec2(-60.0, 40.0), vec2(60.0, 40.0), vec2(0.0, 0.0)].into_iter().for_each(|way| window.click(uv + way));
+        window.panels().tool.hand = Hand::Chosen;
+        drag(&mut window, "picture moved, UV", uv, uv + vec2(30.0, 10.0));
+        let uv = uv + vec2(30.0, 10.0);
+        let before = flat(&window);
+        window.key(Key::B, Modifiers::NONE);
+        window.panels().tool.brush.size = 0.03;
+        drag(&mut window, "brush, UV", uv - vec2(5.0, 0.0), uv + vec2(5.0, 2.0));
+        assert!(flat(&window) != before && window.panels().error.is_none());
+    }
 }
 
 struct Window {

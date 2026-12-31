@@ -17,13 +17,33 @@ impl Ball {
     pub const EVERYTHING: Self = Self { centre: Vec3::ZERO, radius: f32::INFINITY };
 }
 
+/// Rows of a tile that are looked at together when several threads share it.
+const BAND: u32 = 32;
+/// Pixels in those.
+pub(crate) const BAND_PIXELS: usize = (BAND * TILE) as usize;
+
 /// One triangle within one tile.
+#[derive(Clone)]
 pub(crate) struct Piece {
     /// Slot and tile.
     pub tile: (usize, usize),
     /// Where the tile lies in the triangle's coordinates, which may run past the texture's edge.
     corner: [i32; 2],
     pub triangle: usize,
+    /// Of the tile, those that are looked at.
+    rows: (i32, i32),
+}
+
+impl Piece {
+    /// Rows of the tile outside of which it has no texels.
+    fn reached_rows(&self, surface: &Surface) -> (i32, i32) {
+        let triangle = &surface.triangles[self.triangle];
+        let ([_, top], [_, bottom]) = triangle.bounds();
+        let (first, last) = ((top - GUTTER).floor() as i32, (bottom + GUTTER).ceil() as i32);
+        // where the texture repeats, the gutter is on its other side
+        let is_plain = first >= 0 && last <= surface.sizes[triangle.slot][1] as i32;
+        if is_plain { (first - self.corner[1], last - self.corner[1]) } else { self.rows }
+    }
 }
 
 /// The tiles in which the triangle may have texels within the ball.
@@ -64,6 +84,7 @@ pub(crate) fn pieces(surface: &Surface, ball: Ball, number: usize) -> Vec<Piece>
                 tile: (triangle.slot, tile as usize),
                 corner: [column * step[0], row * step[1]],
                 triangle: number,
+                rows: (0, TILE as i32),
             });
         }
     }
@@ -81,7 +102,7 @@ pub(crate) fn visit(surface: &Surface, piece: &Piece, ball: Ball, mut texel: imp
     let corner = [0, 1].map(|axis| piece.corner[axis].rem_euclid(texture[axis]));
     for gutter in &surface.gutter[triangle.gutter.clone()] {
         let (x, y) = (i32::from(gutter.x) - corner[0], i32::from(gutter.y) - corner[1]);
-        if (0..size[0]).contains(&x) && (0..size[1]).contains(&y) {
+        if (0..size[0]).contains(&x) && (piece.rows.0..piece.rows.1.min(size[1])).contains(&y) {
             let from_centre = triangle.on_side(gutter.side.into(), gutter.along) - ball.centre;
             if from_centre.length_squared() <= reach_squared {
                 texel(y as usize * TILE as usize + x as usize, from_centre.length_squared(), from_centre);
@@ -97,8 +118,8 @@ pub(crate) fn visit_covered(surface: &Surface, piece: &Piece, ball: Ball, mut te
     let reach_squared = ball.radius * ball.radius;
     if let Some([across, down]) = triangle.steps {
         let ([_, top], [_, bottom]) = triangle.bounds();
-        let first = ((top - 1.0).floor() as i32 - piece.corner[1]).max(0);
-        let last = ((bottom + 1.0).ceil() as i32 - piece.corner[1]).min(size[1]);
+        let first = ((top - 1.0).floor() as i32 - piece.corner[1]).max(piece.rows.0);
+        let last = ((bottom + 1.0).ceil() as i32 - piece.corner[1]).min(size[1]).min(piece.rows.1);
         let edges = triangle.edges();
         for y in first..last {
             let row = (y + piece.corner[1]) as f32 + 0.5;
@@ -126,6 +147,24 @@ pub(crate) fn visit_covered(surface: &Surface, piece: &Piece, ball: Ball, mut te
             }
         }
     }
+}
+
+/// What `work` makes of the parts of a tile's pieces in some of its rows, for all rows in turn. It gets the number of
+/// the first pixel there too. For work that takes long: most
+/// of what is looked at can lie in a single tile, which one thread would do while the others wait.
+pub(crate) fn by_band<T: Send>(
+    surface: &Surface,
+    pieces: &[&Piece],
+    work: impl Fn(usize, &[Piece]) -> T + Sync,
+) -> Vec<T> {
+    let reached: Vec<_> = pieces.iter().map(|piece| piece.reached_rows(surface)).collect();
+    let bands = (0..TILE / BAND).into_par_iter().map(|band| {
+        let rows = ((band * BAND) as i32, ((band + 1) * BAND) as i32);
+        let within = pieces.iter().zip(&reached).filter(|(_, reached)| reached.0 < rows.1 && reached.1 > rows.0);
+        let within: Vec<_> = within.map(|(&piece, _)| Piece { rows, ..piece.clone() }).collect();
+        work((band * BAND * TILE) as usize, &within)
+    });
+    bands.collect()
 }
 
 /// What `work` makes of each tile's pieces, for the tiles that `wanted` (slot and tile) lets through. The pieces are in

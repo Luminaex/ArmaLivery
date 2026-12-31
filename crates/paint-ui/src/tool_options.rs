@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text};
 
-use crate::canvas::{Canvas, Hand, Kind, Tool};
+use crate::canvas::{Canvas, FitTo, Hand, Kind, Tool};
 use crate::controls::BRUSH_DRAG;
 use crate::editor::{Editor, Wish};
 use crate::lettering::{Fonts, read_png};
@@ -314,8 +314,9 @@ impl<V: Opened> Editor<'_, V> {
             }
             if let Some(picture) = chosen {
                 settings.picture = Some(picture.clone());
-                if let Some(content) = &mut content {
+                if let Some((content, lie)) = content.as_mut().zip(lie.as_mut()) {
                     (*content, is_changed) = (Content::Picture(picture), true);
+                    lie.stretch = 1.0; // it has its own proportions
                 }
             }
         }
@@ -325,6 +326,7 @@ impl<V: Opened> Editor<'_, V> {
         match &mut lie {
             Some(Lie { slot: Some(_), size, .. }) => {
                 let field = egui::DragValue::new(size).range(1.0..=8192.0).max_decimals(1).suffix(" px");
+                let field = field.clamp_existing_to_range(false); // fitted to a texture or a panel it may be larger
                 is_changed |= ui.add(field).on_hover_text(hint).changed();
             }
             lie => {
@@ -333,6 +335,7 @@ impl<V: Opened> Editor<'_, V> {
                 let mut centimetres = *size * 100.0;
                 let range = SIZES.start() * 100.0..=SIZES.end() * 100.0;
                 let field = egui::DragValue::new(&mut centimetres).range(range).max_decimals(1).suffix(" cm");
+                let field = field.clamp_existing_to_range(false); // as above, once it is brought to the model
                 if ui.add(field.speed(0.2)).on_hover_text(hint).changed() {
                     (*size, is_changed) = (centimetres / 100.0, true);
                 }
@@ -342,6 +345,7 @@ impl<V: Opened> Editor<'_, V> {
             is_changed |= turn_field(ui, &mut lie.turn);
             is_changed |= flip_buttons(ui, &mut lie.flips);
         }
+        let fit = object.filter(|_| !is_text).and_then(|object| fit_buttons(ui, object.lie.slot.is_some(), count));
         if lie.is_none_or(|lie| lie.slot.is_none()) {
             let both_sides = lie.as_mut().map_or(&mut settings.both_sides, |lie| &mut lie.both_sides);
             let button = ui.toggle_value(both_sides, "Both sides");
@@ -373,6 +377,10 @@ impl<V: Opened> Editor<'_, V> {
             self.change_canvas(ui.ctx(), |canvas, model, display, tool| {
                 canvas.change_object(model, display, tool, change)
             });
+        }
+        if let Some(to) = fit {
+            self.change_canvas(ui.ctx(), |canvas, model, display, tool| canvas.fit_picture(model, display, tool, to));
+            self.step(Document::commit); // undoing it is the way back to the picture's proportions
         }
         if let Some(colour) = new_colour {
             self.change_canvas(ui.ctx(), |canvas, model, display, tool| {
@@ -470,7 +478,7 @@ fn turn_field(ui: &mut egui::Ui, turn: &mut f32) -> bool {
     ui.label("Turn");
     let mut degrees = turn.to_degrees();
     let field = egui::DragValue::new(&mut degrees).range(-180.0..=180.0).max_decimals(1).suffix("°");
-    let hint = "Clockwise. The round handle turns it too, with Shift in steps of 15°";
+    let hint = "Clockwise. The round handle turns it too, with Shift only in steps of 15°";
     let is_changed = ui.add(field).on_hover_text(hint).changed();
     if is_changed {
         *turn = degrees.to_radians();
@@ -487,6 +495,26 @@ fn flip_buttons(ui: &mut egui::Ui, flips: &mut [bool; 2]) -> bool {
         }
     }
     is_changed
+}
+
+/// `count`: of the layers that are chosen.
+fn fit_buttons(ui: &mut egui::Ui, is_flat: bool, count: usize) -> Option<FitTo> {
+    let why_not = if is_flat {
+        "Choose only this picture to fit it"
+    } else {
+        "Only for a picture that lies flat on a texture: Ctrl+click in the UV view brings this one there"
+    };
+    let panel = "Stretches the picture to fill the upright rectangle around the UV panel under its middle";
+    let texture = "Stretches the picture to fill the whole texture";
+    let mut clicked = None;
+    for (to, label, hint) in [(FitTo::Panel, "Fit panel", panel), (FitTo::Texture, "Fit texture", texture)] {
+        let hint = format!("{hint}. It does not keep its proportions, and if it leans it is turned straight");
+        let button = ui.add_enabled(is_flat && count < 2, egui::Button::new(label));
+        if button.on_hover_text(hint).on_disabled_hover_text(why_not).clicked() {
+            clicked = Some(to);
+        }
+    }
+    clicked
 }
 
 /// The picture in a PNG file.

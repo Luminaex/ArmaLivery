@@ -10,6 +10,7 @@ use paint_core::{
     Beam, Document, Image, Layer, Lie, MovedPart, Picture, PictureMask, PicturePart, Pixel, Placed, Rendered,
     Selection, Sheet, project,
 };
+use rayon::prelude::*;
 
 use crate::canvas::{Place, Target, Tool};
 use crate::lettering::{LARGEST_SIDE, decode_png};
@@ -36,6 +37,8 @@ pub struct PictureStroke {
     laid: Laid,
     sheet: Sheet,
     before: Vec<Pixel>,
+    /// Those that the layer shows now.
+    shown: Vec<Pixel>,
     stroke: ActiveStroke,
     /// Pixels; the brush reaches this far.
     reach: f32,
@@ -49,6 +52,18 @@ pub fn sheet_of(picture: &Picture) -> Result<(Sheet, Vec<Pixel>, [u32; 2])> {
     let [width, height] = size;
     ensure!(can_be_written(size), "{} is too large to be changed: {width} x {height}", picture.name);
     Ok((Sheet::new(&pixels, size)?, pixels, size))
+}
+
+/// The corners of the rectangle within which two pictures of the same size differ; `None` when they do not.
+fn difference(old: &[Pixel], new: &[Pixel], width: u32) -> Option<[Vec2; 2]> {
+    let rows = old.par_chunks(width as usize).zip(new.par_chunks(width as usize)).enumerate();
+    let rows = rows.filter(|(_, (old, new))| old != new).map(|(y, (old, new))| {
+        let is_other = |x: &usize| old[*x] != new[*x];
+        let (first, last) = ((0..old.len()).find(is_other), (0..old.len()).rfind(is_other));
+        let at = |x: Option<usize>, y: usize| Vec2::new(x.unwrap_or(0) as f32, y as f32);
+        [at(first, y), at(last, y) + 1.0]
+    });
+    rows.reduce_with(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
 }
 
 /// Whether it fits into a project again, however badly it can be compressed.
@@ -106,19 +121,21 @@ impl Laid {
         near.min_by(|a, b| a.distance(half).total_cmp(&b.distance(half)))
     }
 
+    /// `reach`: in pixels down the picture.
     fn is_within(&self, at: Vec2, reach: f32) -> bool {
+        let reach = Vec2::new(reach / self.lie.stretch, reach);
         let size = Vec2::from(self.size.map(|side| side as f32));
-        at.cmpge(Vec2::splat(-reach)).all() && at.cmple(size + reach).all()
+        at.cmpge(-reach).all() && at.cmple(size + reach).all()
     }
 
-    /// Pixels in a length on the target.
+    /// Pixels in a length on the target, down the picture.
     fn scale(&self, model: &Model, target: Target) -> Option<f32> {
         let own = self.lie.slot.map_or(Target::Model, Target::Texture);
         let density = |target| match target {
             Target::Model => Some(1.0),
             Target::Texture(slot) => model.slots[slot].density,
         };
-        Some(Beam::new(&self.lie, self.size).per_length * density(own)? / density(target)?)
+        Some(Beam::new(&self.lie, self.size).per_length.y * density(own)? / density(target)?)
     }
 }
 
@@ -138,6 +155,8 @@ impl PictureStroke {
             sheet.select(&mask);
         }
         let laid = Laid::new(object, size);
+        // so that the brush is round where the picture lies
+        sheet.surface.stretch(object.lie.stretch);
         let Some(scale) = laid.scale(model, Target::Model) else { return Ok(None) };
         let radius = tool.brush.size / 2.0 * scale;
         let on_picture = Target::Texture(0);
@@ -149,6 +168,7 @@ impl PictureStroke {
             name: picture.name.clone(),
             laid,
             sheet,
+            shown: before.clone(),
             before,
             stroke,
             reach: tool.tip().reach(radius),
@@ -168,25 +188,30 @@ impl PictureStroke {
             let at = self.laid.pixel(scene.model, self.target, &place, on_model)?;
             let jump = place.jump * self.laid.scale(scene.model, self.target)?;
             self.has_reached |= self.laid.is_within(at, self.reach);
-            Some(Place { at: at.extend(0.0), normal: Vec3::Z, jump, uv: Vec2::ZERO, triangle: None })
+            let at = (at * Vec2::new(self.laid.lie.stretch, 1.0)).extend(0.0);
+            Some(Place { at, normal: Vec3::Z, jump, uv: Vec2::ZERO, triangle: None })
         });
         self.stroke.move_to(scene, &mut Cloning::default(), place, pressure);
     }
 
-    /// Shows what has been painted. `render`: makes the pixels of the layer.
+    /// Shows what has been painted. `render`: makes the pixels of the layer again, of which the picture's pixels from one
+    /// corner to another have changed.
     pub fn paint(
         &mut self,
         document: &mut Document,
         scene: &Scene<'_>,
-        render: impl FnOnce(&Placed, &Image) -> Rendered,
+        render: impl FnOnce(&Placed, &Image, [Vec2; 2], &Layer) -> Rendered,
     ) {
         if !self.stroke.is_waiting() {
             return;
         }
         self.stroke.paint(&mut self.sheet.document, scene, &self.sheet.surface, &Cloning::default());
-        let [_, height] = self.laid.size;
-        let image = Image::new(&self.sheet.pixels(), self.laid.size, height as f32);
-        document.change_object(self.layer, Placed::clone(&self.object), render(&self.object, &image));
+        let ([width, height], pixels) = (self.laid.size, self.sheet.pixels());
+        let Some(changed) = difference(&self.shown, &pixels, width) else { return };
+        let image = Image::new(&pixels, self.laid.size, height as f32);
+        let rendered = render(&self.object, &image, changed, &document.layers()[self.layer]);
+        document.change_object(self.layer, Placed::clone(&self.object), rendered);
+        self.shown = pixels;
     }
 
     /// Whether the button was pressed and released without coming near the picture.
@@ -287,7 +312,7 @@ impl PartInHand {
         self.part.as_ref().is_some_and(|held| held.is_kept_back)
     }
 
-    /// Puts it elsewhere, and shows that. `render`: makes the pixels of the layer. It is not a step to undo before
+    /// Puts it elsewhere, and shows that. `render`: makes the pixels of the layer, and `again` as for [`PictureStroke::paint`]. It is not a step to undo before
     /// [`Self::apply`]. The selection follows when it `is_over`.
     pub fn put(
         &mut self,
@@ -295,6 +320,7 @@ impl PartInHand {
         to: Placement,
         is_over: bool,
         render: impl Fn(&Placed, &Image) -> Rendered,
+        again: impl Fn(&Placed, &Image, [Vec2; 2], &Layer) -> Rendered,
     ) {
         let Some(held) = &mut self.part else { return };
         if held.now != Some(to) {
@@ -304,7 +330,12 @@ impl PartInHand {
                 held.now = Some(to);
                 let image = Image::new(&moved.pixels, moved.size, moved.size[1] as f32);
                 let object = held.object_of(&moved, &image);
-                let rendered = render(&object, &image);
+                // while the picture keeps its size, it only changes where the part was and is
+                let last = held.moved.as_ref().filter(|last| (last.size, last.corner) == (moved.size, moved.corner));
+                let rendered = match last.map(|last| difference(&last.pixels, &moved.pixels, moved.size[0])) {
+                    Some(Some(changed)) => again(&object, &image, changed, &document.layers()[self.number]),
+                    _ => render(&object, &image),
+                };
                 document.change_object(self.number, object, rendered);
                 held.moved = Some(moved);
             }

@@ -36,10 +36,10 @@ impl Format {
     }
 }
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// The oldest version that can still be read. It had one layer, without a blend mode, that could not be hidden. Version 2
 /// had no effects, texts and pictures, before version 4 all slots were those of one class, and
-/// before version 5 each had the very texture that its origin names, where it is now that of the class's colour.
+/// before version 5 each had the very texture that its origin names, where it is now that of the class's colour. Before version 6 all pictures had their own proportions.
 const OLDEST_VERSION: u32 = 1;
 const DESCRIPTION: &str = "project.json";
 const TILE_BYTES: usize = TILE_PIXELS * size_of::<Pixel>();
@@ -358,7 +358,7 @@ mod tests {
     fn texts_pictures_and_effects_come_back_and_can_still_be_changed() {
         use crate::placed::tests::{SIZES, a_box, on_the_right, with_an_object};
         use crate::{OutlineEffect, ShadowEffect, Text};
-        let mut document = with_an_object(on_the_right());
+        let mut document = with_an_object(crate::Lie { stretch: 1.7, ..on_the_right() });
         document.change_layer(1, |layer| {
             layer.effects = Effects {
                 outline: Some(OutlineEffect { colour: [1, 2, 3], width: 0.0123 }),
@@ -389,6 +389,11 @@ mod tests {
             assert_eq!((&a.name, a.object(), a.effects), (&b.name, b.object(), b.effects));
         }
         assert!(!opened.has_unsaved_changes() && !opened.can_undo());
+
+        // before version 6 nothing said how it is stretched
+        let mut lie = serde_json::to_value(on_the_right()).unwrap();
+        lie.as_object_mut().unwrap().remove("stretch").unwrap();
+        assert_eq!(serde_json::from_value::<crate::Lie>(lie).unwrap(), on_the_right());
 
         // what an older program kept about its view
         let mut older = crate::Placed::clone(document.layers()[1].object().unwrap());

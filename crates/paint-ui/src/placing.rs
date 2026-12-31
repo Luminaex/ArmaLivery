@@ -1,21 +1,20 @@
 //! Texts and pictures on a layer of their own: the box around them, and from what they are to the pixels of the layer.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use glam::{Mat3, Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec2Swizzles, Vec3};
 use paint_core::{
-    Alignment, Content, Document, Image, Lie, Picture, PictureMask, Placed, Rendered, Selection, Surface, Text, render,
-    selected_on,
+    Alignment, Content, Document, Image, Layer, Lie, Picture, PictureMask, Placed, Rendered, Selection, Surface, Text,
+    render, render_again, selected_on,
 };
 
 use crate::canvas::{Kind, Place, Target};
 use crate::lettering::Fonts;
 use crate::model::Model;
-use crate::selecting::Sight;
 use crate::strokes::Scene;
-use crate::transforming::{Handles, Held};
+use crate::transforming::Held;
 
 /// Metres; the height of a capital letter or of a whole picture.
 pub const SIZES: std::ops::RangeInclusive<f32> = 0.005..=10.0;
@@ -109,7 +108,7 @@ enum Way {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacedBox {
     pub lie: Lie,
-    /// As in [`Placed`].
+    /// Width and height, in multiples of the size.
     extent: Vec2,
     /// The first place of one that leads others. It turns as little as paint does when it is moved from there.
     first: Option<Lie>,
@@ -117,7 +116,8 @@ pub struct PlacedBox {
 
 impl PlacedBox {
     pub fn of(object: &Placed) -> Self {
-        Self { lie: object.lie, extent: object.extent, first: None }
+        let extent = object.lie.sides_of(object.extent) / object.lie.size;
+        Self { lie: object.lie, extent, first: None }
     }
 
     /// The same on another target, as large as before. It still has to be moved there.
@@ -180,13 +180,6 @@ impl PlacedBox {
             (self.lie.centre, self.lie.turn, self.lie.facing) = (place, turn_on(&self.lie, facing), facing);
         }
         self
-    }
-
-    pub fn handles(&self, sight: &Sight<'_>) -> Option<Handles> {
-        let axes = self.lie.axes();
-        let half = self.extent * self.lie.size / 2.0;
-        let corner = |x: f32, y: f32| self.lie.centre + axes * Vec3::new(x * half.x, y * half.y, 0.0);
-        Handles::new(sight, [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)])
     }
 }
 
@@ -380,6 +373,27 @@ impl Held for PlacedBox {
         let size = if self.lie.slot.is_some() { size.max(1.0) } else { size.clamp(*SIZES.start(), *SIZES.end()) };
         Self { lie: Lie { size, ..self.lie }, ..*self }
     }
+
+    fn corners(&self) -> [Vec3; 4] {
+        let axes = self.lie.axes();
+        let half = self.extent * self.lie.size / 2.0;
+        let corner = |x: f32, y: f32| self.lie.centre + axes * Vec3::new(x * half.x, y * half.y, 0.0);
+        [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]
+    }
+
+    fn shifted(&self, way: Vec3) -> Self {
+        Self { lie: Lie { centre: self.lie.centre + way, ..self.lie }, ..*self }
+    }
+}
+
+/// How something lies that is stretched to fill an upright rectangle of its texture. What leans turns to the nearest quarter
+/// turn, as it could not fill it otherwise.
+pub fn filling(object: &Placed, [min, max]: [Vec2; 2]) -> Lie {
+    let quarters = (object.lie.turn / FRAC_PI_2).round();
+    let sides = if quarters as i32 % 2 == 0 { max - min } else { (max - min).yx() };
+    let size = sides.y / object.extent.y;
+    let stretch = sides.x / (object.extent.x * size);
+    Lie { centre: min.midpoint(max).extend(0.0), turn: quarters * FRAC_PI_2, size, stretch, ..object.lie }
 }
 
 /// What another text or picture, that is chosen together with one, becomes when that one changes from `old` to `new`. Its
@@ -467,9 +481,32 @@ pub fn laid(scene: &Scene<'_>, textures: &Surface, object: &Placed, image: &Imag
     if let Some(slot) = object.lie.slot {
         return render(textures, &object.lie, image, 1.0, |_, _| vec![2 * slot, 2 * slot + 1], |_, _, _, _| true);
     }
+    let (depth, extent) = (PlacedBox::of(object).depth(), PlacedBox::of(object).extent);
+    let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
+    render(scene.surface, &object.lie, image, depth, triangles, is_lit(scene, &object.lie, extent, depth))
+}
+
+/// The same for an image of which only the pixels from one corner to another are not those that `layer` shows.
+pub fn laid_again(
+    scene: &Scene<'_>,
+    textures: &Surface,
+    object: &Placed,
+    image: &Image,
+    changed: [Vec2; 2],
+    layer: &Layer,
+) -> Rendered {
+    let lie = &object.lie;
+    if let Some(slot) = lie.slot {
+        let triangles = |_: &Lie, _| vec![2 * slot, 2 * slot + 1];
+        return render_again(textures, lie, image, 1.0, triangles, |_, _, _, _| true, changed, layer);
+    }
     let depth = PlacedBox::of(object).depth();
     let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
-    render(scene.surface, &object.lie, image, depth, triangles, is_lit(scene, depth))
+    // these are too few to be sorted for them
+    let is_lit = |lie: &Lie, place, height, normal| {
+        scene.is_reached((place, normal), lie.facing, depth - height, depth + height)
+    };
+    render_again(scene.surface, lie, image, depth, triangles, is_lit, changed, layer)
 }
 
 /// What a selection selects of a picture. `size`: of that, in pixels.
@@ -488,14 +525,22 @@ pub fn mask_on(
         let triangles = |_: &Lie, _| vec![2 * slot, 2 * slot + 1];
         return selected_on(textures, lie, size, selection, 1.0, triangles, |_, _, _, _| true);
     }
-    let depth = PlacedBox::of(object).depth();
+    let (depth, extent) = (PlacedBox::of(object).depth(), PlacedBox::of(object).extent);
     let triangles = |lie: &Lie, radius| scene.triangles(lie.centre, radius);
-    selected_on(scene.surface, lie, size, selection, depth, triangles, is_lit(scene, depth))
+    selected_on(scene.surface, lie, size, selection, depth, triangles, is_lit(scene, lie, extent, depth))
 }
 
 /// Whether what is thrown from so far away gets to a place with this height over the middle.
-fn is_lit(scene: &Scene<'_>, depth: f32) -> impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync {
-    move |lie, place, height, normal| scene.is_reached((place, normal), lie.facing, depth - height, depth + height)
+fn is_lit(scene: &Scene<'_>, lie: &Lie, extent: Vec2, depth: f32) -> impl Fn(&Lie, Vec3, f32, Vec3) -> bool + Sync {
+    // with room for the sake of the digits, and for where the rays start
+    let radius = (extent * lie.size / 2.0).extend(depth).length() + 0.01;
+    let beams = |side: Lie| (side.facing, scene.model.beams(side.facing, side.centre, radius, scene.display));
+    let sides: Vec<_> = lie.sides().into_iter().map(beams).collect();
+    move |lie, place, height, normal| {
+        let (_, beams) = sides.iter().find(|(facing, _)| *facing == lie.facing).expect("one of its sides");
+        let towards = |origin| beams.pick(origin);
+        scene.is_reached_from((place, normal), lie.facing, depth - height, depth + height, towards)
+    }
 }
 
 /// The layer with the text or picture that a tool changes: the active one, or else the topmost that is chosen with it.

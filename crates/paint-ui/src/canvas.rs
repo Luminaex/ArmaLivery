@@ -7,8 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use paint_core::{
-    Combine, Content, Cutout, Document, Fill, Fit, Layer, Lie, Picture, Placed, Preview, Reach, Rendered, Selection,
-    Surface, Text, TipImage, Triangle, fill,
+    Combine, Content, Cutout, Document, Fill, Fit, Image, Layer, Lie, Picture, Placed, Preview, Reach, Rendered,
+    Selection, Surface, Text, TipImage, Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
@@ -17,6 +17,7 @@ use crate::model::{Display, Model};
 use crate::picturing::{Laid, PartInHand, PictureStroke, repainted, sheet_of};
 use crate::placing::{self, Arrangement, Follower, PlacedBox, Placer, PlacingSettings};
 use crate::selecting::{self, SelectSettings, Shape, Sight};
+use crate::snapping::{Guide, Snapping};
 use crate::strokes::{ActiveStroke, Cloning, Scene};
 use crate::transforming::{Grip, Handles, Held, Hold, NO_PAINT, Placement, Transforming, Under, to_the_pointer};
 
@@ -183,6 +184,14 @@ pub struct Place {
     pub triangle: Option<usize>,
 }
 
+/// What a picture is stretched to fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitTo {
+    /// The upright rectangle around the UV panel under its middle.
+    Panel,
+    Texture,
+}
+
 /// The document of an opened model and what it takes to paint it.
 pub struct Canvas {
     pub document: Document,
@@ -207,6 +216,8 @@ pub struct Canvas {
     arrangement: Arrangement,
     /// Where the last text or picture was put, if both sides use the same place on the texture there.
     shared: Option<Lie>,
+    /// Where what is dragged was caught, and by what.
+    guides: (Target, Vec<Guide>),
     /// The colour of the last stroke or fill, for the list of recent ones.
     pub painted_with: Option<[u8; 3]>,
 }
@@ -353,6 +364,7 @@ impl Canvas {
             is_kept_back: false,
             arrangement: Arrangement::default(),
             shared: None,
+            guides: (Target::Model, Vec::new()),
             painted_with: None,
         }
     }
@@ -388,6 +400,7 @@ impl Canvas {
         sight: &Sight<'_>,
         moves: &[Move],
     ) -> Result<()> {
+        let beside = if tool.kind.has_box() { self.beside(target) } else { Vec::new() };
         for &step in moves {
             match step {
                 Move::Begin { alt, shift, command } => {
@@ -400,6 +413,7 @@ impl Canvas {
                         self.settle();
                     }
                     self.is_kept_back = false;
+                    self.guides.1.clear();
                     self.action = self.begin(model, display, tool, target, alt, shift, command)?;
                 }
                 Move::To { at, place, pressure } => match &mut self.action {
@@ -493,20 +507,25 @@ impl Canvas {
                         _ => points.push(at),
                     },
                     Some(Action::Transform(grip)) => {
-                        let scene = scene!(self, model, display);
+                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
                         let Some(transforming) = &mut self.transforming else { continue };
-                        transforming.drag(&scene, grip, sight, at, place);
+                        self.guides = (target, transforming.drag(grip, &snapping, at, place));
                     }
                     Some(Action::Part { grip, moved }) => {
-                        let to = grip.drag(&scene!(self, model, display), sight, at, place);
-                        *moved = to.or(*moved);
+                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
+                        if let Some((to, guides)) = grip.drag(&snapping, at, place) {
+                            (*moved, self.guides) = (Some(to), (target, guides));
+                        }
                     }
                     Some(Action::Object { grip, moved, .. }) => {
-                        *moved = grip.drag(&scene!(self, model, display), sight, at, place);
+                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
+                        let (to, guides) = grip.drag(&snapping, at, place).unzip();
+                        (*moved, self.guides) = (to, (target, guides.unwrap_or_default()));
                     }
                     Some(Action::Stroke(_) | Action::PictureStroke(_)) | None => {}
                 },
                 Move::End => {
+                    self.guides.1.clear();
                     let placed = self.place(model, display, tool, true);
                     if let Some(Action::Outline { points, combine }) =
                         self.action.take_if(|a| matches!(a, Action::Outline { .. }))
@@ -764,9 +783,11 @@ impl Canvas {
         if let (Some(Action::Part { grip, moved }), Some(part)) = (&mut self.action, &mut self.part) {
             let to = moved.take().or(part.placement()).filter(|to| part.placement().is_some() || *to != grip.start());
             if let Some(to) = to {
-                part.put(&mut self.document, to, is_over, |object, image| {
-                    placing::laid(&scene, &self.textures, object, image)
-                });
+                let render = |object: &Placed, image: &Image| placing::laid(&scene, &self.textures, object, image);
+                let again = |object: &Placed, image: &Image, changed, layer: &Layer| {
+                    placing::laid_again(&scene, &self.textures, object, image, changed, layer)
+                };
+                part.put(&mut self.document, to, is_over, render, again);
             }
             return Ok(());
         }
@@ -775,8 +796,8 @@ impl Canvas {
                 active.paint(&mut self.document, &scene, &self.textures, &self.cloning);
             }
             (Some(Action::PictureStroke(stroke)), _) => {
-                stroke.paint(&mut self.document, &scene, |object, image| {
-                    placing::laid(&scene, &self.textures, object, image)
+                stroke.paint(&mut self.document, &scene, |object, image, changed, layer| {
+                    placing::laid_again(&scene, &self.textures, object, image, changed, layer)
                 });
             }
             (Some(Action::Transform(_)), Some(transforming)) => {
@@ -858,6 +879,15 @@ impl Canvas {
         (at, place): (Vec2, Option<Place>),
         hold: Hold,
     ) -> Result<bool> {
+        // Ctrl may be held from the start, so that nothing is caught
+        let is_held_there = || {
+            self.handles(tool, target, sight).is_some_and(|handles| match handles.under(at) {
+                Under::Knob | Under::Corner => true,
+                Under::Inside => target != Target::Model,
+                Under::Nothing => false,
+            })
+        };
+        let hold = if hold == Hold::Bring && is_held_there() { Hold::Box } else { hold };
         if self.has_in_hand(tool) {
             self.action = self.grip(model, display, tool, target, sight, (at, place), hold)?;
             if self.action.is_none() {
@@ -899,7 +929,7 @@ impl Canvas {
         let (content, size) = tool.placing.next(tool.kind)?;
         let both_sides = tool.placing.both_sides;
         let (centre, facing) = (place.at, place.normal);
-        let lie = Lie { slot: None, centre, facing, turn: 0.0, size, flips: [false; 2], both_sides };
+        let lie = Lie { slot: None, centre, facing, turn: 0.0, size, stretch: 1.0, flips: [false; 2], both_sides };
         let mut object = Placed { content, lie, extent: Vec2::ONE, view: view_for(display, &lie) };
         object.lie = PlacedBox::of(&object).on(model, target)?.lie;
         object.view = view_for(display, &object.lie);
@@ -1014,6 +1044,7 @@ impl Canvas {
         };
         if matches!(self.action, Some(Action::Object { .. })) && done.iter().any(is_gone) {
             self.is_kept_back = true;
+            self.guides.1.clear();
             return Ok(());
         }
         for (layer, object, rendered) in done {
@@ -1080,6 +1111,24 @@ impl Canvas {
             self.document.change_layer(active, |layer| layer.name = name);
         }
         Ok(())
+    }
+
+    /// Stretches the picture in hand, which lies flat on a texture, to fill the panel under its middle, or all of the texture.
+    /// As [`Self::change_object`].
+    pub fn fit_picture(&mut self, model: &Model, display: &Display, tool: &mut Tool, to: FitTo) -> Result<()> {
+        let Some(object) = self.edited(tool) else { return Ok(()) };
+        let slot = object.lie.slot.context("Only a picture that lies flat on a texture can be fitted")?;
+        let area = match to {
+            FitTo::Texture => [Vec2::ZERO, Vec2::from(model.slots[slot].size.map(|side| side as f32))],
+            FitTo::Panel => {
+                let scene = scene!(self, model, display);
+                let panel =
+                    self.surface.island_bounds(slot, object.lie.centre.truncate(), |number| scene.shows(number));
+                panel.context("There is no panel under the middle of the picture: move it onto one first")?
+            }
+        };
+        let lie = placing::filling(object, area);
+        self.change_object(model, display, tool, |object| object.lie = lie)
     }
 
     fn change_objects(
@@ -1186,6 +1235,20 @@ impl Canvas {
         self.transforming.as_ref()?.handles(target, sight)
     }
 
+    /// What is dragged on a target was caught by these.
+    pub fn guides(&self, target: Target) -> &[Guide] {
+        if self.guides.0 == target { &self.guides.1 } else { &[] }
+    }
+
+    /// The texts and pictures on a target that are not chosen: what is chosen moves together.
+    fn beside(&self, target: Target) -> Vec<PlacedBox> {
+        let chosen = self.document.chosen();
+        let layers = self.document.layers().iter().enumerate();
+        let layers = layers.filter(|(number, layer)| layer.is_shown() && !chosen.contains(number));
+        let boxes = layers.filter_map(|(_, layer)| layer.object()).map(|object| PlacedBox::of(object));
+        boxes.filter(|item| item.target() == target).collect()
+    }
+
     /// The boxes of the others that are chosen with the one that has the handles.
     pub fn others(&self, tool: &Tool, target: Target, sight: &Sight<'_>) -> Vec<Handles> {
         if !self.has_in_hand(tool) || tool.kind == Kind::Transform && self.has_part() {
@@ -1212,9 +1275,11 @@ impl Canvas {
             let Some(mut to) = part.held() else { return Ok(()) };
             change(&mut to);
             let scene = scene!(self, model, display);
-            part.put(&mut self.document, to, true, |object, image| {
-                placing::laid(&scene, &self.textures, object, image)
-            });
+            let render = |object: &Placed, image: &Image| placing::laid(&scene, &self.textures, object, image);
+            let again = |object: &Placed, image: &Image, changed, layer: &Layer| {
+                placing::laid_again(&scene, &self.textures, object, image, changed, layer)
+            };
+            part.put(&mut self.document, to, true, render, again);
             return Ok(());
         }
         self.ensure_drawable(tool)?;

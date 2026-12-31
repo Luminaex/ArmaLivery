@@ -27,6 +27,7 @@ pub mod placing;
 pub mod remembered;
 pub mod selecting;
 pub mod shortcuts;
+pub mod snapping;
 pub mod strokes;
 #[cfg(feature = "testing")]
 pub mod testing;

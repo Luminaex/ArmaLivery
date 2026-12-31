@@ -1,6 +1,6 @@
 //! A bounding volume hierarchy over a mesh's triangles, for picking and for finding what a brush reaches.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 const LEAF_SIZE: usize = 8;
 /// Some parts are two sheets back to back in the same place. Of two hits this close (as a share of the distance), the one
@@ -84,34 +84,109 @@ impl Bvh {
 
     /// The nearest triangle on the ray, from either side, among those that `accept` lets through.
     pub fn pick(&self, ray: Ray, accept: impl Fn(usize) -> bool) -> Option<Hit> {
+        self.pick_within(ray, f32::INFINITY, accept)
+    }
+
+    /// As [`Self::pick`], but of what is further away than `limit` it may miss some.
+    pub fn pick_within(&self, ray: Ray, limit: f32, accept: impl Fn(usize) -> bool) -> Option<Hit> {
+        let mut best = None;
+        let limit = limit * 1.001; // the handicap is less
+        self.follow(ray, limit, |rank, hit, nearest| {
+            if rank < nearest && accept(hit.triangle) {
+                best = Some(hit);
+                return rank;
+            }
+            nearest
+        });
+        best
+    }
+
+    /// Whether a triangle that `accept` lets through is on the ray, no further away than `limit`.
+    pub fn is_blocked(&self, ray: Ray, limit: f32, accept: impl Fn(usize) -> bool) -> bool {
+        const ENOUGH: f32 = -1.0;
+        let mut is_blocked = false;
+        self.follow(ray, limit, |_, hit, limit| {
+            is_blocked |= hit.distance <= limit && accept(hit.triangle);
+            if is_blocked { ENOUGH } else { limit }
+        });
+        is_blocked
+    }
+
+    /// Goes through the triangles on a ray up to `limit`, the nearer ones first by and large. `look`: gets what decides
+    /// between hits, the hit, and the limit, and says how far to go from then on.
+    fn follow(&self, ray: Ray, mut limit: f32, mut look: impl FnMut(f32, Hit, f32) -> f32) {
         // finite, as 0 times infinity is not a number: a ray along the side of a box would miss it
         let inverse = ray.direction.recip().clamp(Vec3::MIN, Vec3::MAX);
-        let mut best: Option<Hit> = None;
-        let mut nearest = f32::INFINITY;
-        let mut stack = vec![0];
-        while let Some(index) = stack.pop() {
-            let node = &self.nodes[index];
-            if !enters(node, ray.origin, inverse, nearest) {
+        // each split leaves one behind, and halves what is under it
+        let (mut stack, mut waiting) = ([0; 64], 1);
+        while waiting > 0 {
+            waiting -= 1;
+            let node = &self.nodes[stack[waiting]];
+            if enters(node, ray.origin, inverse, limit).is_none() {
                 continue;
             }
             match node.content {
-                Content::Split { left, right } => stack.extend([left, right]),
+                Content::Split { left, right } => {
+                    let entry = |index: usize| enters(&self.nodes[index], ray.origin, inverse, limit);
+                    let (left, right) = ((entry(left), left), (entry(right), right));
+                    let (far, near) = if left.0 > right.0 { (left, right) } else { (right, left) };
+                    for (_, index) in [far, near].into_iter().filter(|(entry, _)| entry.is_some()) {
+                        stack[waiting] = index;
+                        waiting += 1;
+                    }
+                }
                 Content::Leaf { start, end } => {
                     for &triangle in &self.order[start..end] {
                         let triangle = triangle as usize;
-                        let Some((distance, weights)) = intersect(ray, self.corners[triangle]) else { continue };
-                        let [a, b, c] = self.corners[triangle];
-                        let is_back = (b - a).cross(c - a).dot(ray.direction) > 0.0;
-                        let rank = if is_back { distance * BACK_FACE_HANDICAP } else { distance };
-                        if rank < nearest && accept(triangle) {
-                            nearest = rank;
-                            best = Some(Hit { triangle, distance, weights });
+                        if let Some((rank, hit)) = ranked(ray, triangle, self.corners[triangle]) {
+                            limit = look(rank, hit, limit);
                         }
                     }
                 }
             }
         }
-        best
+    }
+
+    /// For many rays that all go in this direction and start within `radius` of a point, among the triangles that `accept`
+    /// lets through.
+    pub fn beams(&self, direction: Vec3, centre: Vec3, radius: f32, accept: impl Fn(usize) -> bool) -> Beams<'_> {
+        /// Metres; for the sake of the digits.
+        const SLACK: f32 = 1e-4;
+        // what a ray meets at the same height as the farthest start
+        let near = self.within(centre, radius * std::f32::consts::SQRT_2, accept).into_iter();
+        let top = |triangle: usize| self.corners[triangle].map(|corner| (corner - centre).dot(direction));
+        let top = |triangle: usize| top(triangle).into_iter().fold(f32::NEG_INFINITY, f32::max) + SLACK;
+        let mut near: Vec<_> = near.map(|triangle| (top(triangle), triangle as u32)).collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let count = (2.0 * (near.len() as f32).sqrt()).clamp(16.0, 256.0) as usize;
+        let (right, down) = direction.any_orthonormal_pair();
+        let mut out =
+            Beams { bvh: self, direction, centre, across: [right, down], radius, count, starts: vec![], order: vec![] };
+        let cells_of = |triangle: u32| {
+            let corners = self.corners[triangle as usize].map(|corner| out.flat(corner));
+            let (min, max) = (corners[0].min(corners[1]).min(corners[2]), corners[0].max(corners[1]).max(corners[2]));
+            let is_near = max.cmpge(Vec2::splat(-radius)).all() && min.cmple(Vec2::splat(radius)).all();
+            let ([left, top], [right, bottom]) = (out.cell(min - SLACK), out.cell(max + SLACK));
+            let rows = if is_near { top..bottom + 1 } else { 0..0 };
+            rows.flat_map(move |row| (left..=right).map(move |column| row * count + column))
+        };
+        // how many each cell has, then where its own end, and as they are put in where they start
+        let mut starts = vec![0u32; count * count + 1];
+        near.iter().flat_map(|&(_, triangle)| cells_of(triangle)).for_each(|cell| starts[cell] += 1);
+        let mut sum = 0;
+        for start in &mut starts {
+            sum += *start;
+            *start = sum;
+        }
+        let mut order = vec![(0.0, 0); sum as usize];
+        for &(top, triangle) in &near {
+            for cell in cells_of(triangle) {
+                starts[cell] -= 1;
+                order[starts[cell] as usize] = (top, triangle);
+            }
+        }
+        (out.starts, out.order) = (starts, order);
+        out
     }
 
     /// The triangles that come within `radius` of a point, among those that `accept` lets through.
@@ -176,6 +251,47 @@ impl Bvh {
     }
 }
 
+/// The triangles in the way of rays that all go in one direction, sorted into the cells of a square across it. Each ray only
+/// looks at those of its own cell, which is many times as fast as [`Bvh::pick`] and finds the same.
+pub struct Beams<'a> {
+    bvh: &'a Bvh,
+    direction: Vec3,
+    centre: Vec3,
+    across: [Vec3; 2],
+    /// Half of the square's side.
+    radius: f32,
+    /// Cells along a side.
+    count: usize,
+    /// Per cell where its part of `order` begins; one more for the end.
+    starts: Vec<u32>,
+    /// Triangles, and how high they reach in the direction of the rays: the highest of each cell first.
+    order: Vec<(f32, u32)>,
+}
+
+impl Beams<'_> {
+    fn flat(&self, place: Vec3) -> Vec2 {
+        let way = place - self.centre;
+        Vec2::new(way.dot(self.across[0]), way.dot(self.across[1]))
+    }
+
+    fn cell(&self, at: Vec2) -> [usize; 2] {
+        let cells = (at / self.radius + 1.0) / 2.0 * self.count as f32;
+        [cells.x, cells.y].map(|cell| (cell.max(0.0) as usize).min(self.count - 1))
+    }
+
+    /// The nearest triangle in the way from a place, which is within the radius.
+    pub fn pick(&self, origin: Vec3) -> Option<Hit> {
+        let ray = Ray { origin, direction: self.direction };
+        let [column, row] = self.cell(self.flat(origin));
+        let cell = row * self.count + column;
+        let triangles = &self.order[self.starts[cell] as usize..self.starts[cell + 1] as usize];
+        let height = (origin - self.centre).dot(self.direction);
+        let hits = triangles.iter().take_while(|(top, _)| *top >= height).map(|&(_, triangle)| triangle as usize);
+        let hits = hits.filter_map(|triangle| ranked(ray, triangle, self.bvh.corners[triangle]));
+        hits.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, hit)| hit)
+    }
+}
+
 /// The point of a triangle that is nearest to `p`, and the corners' weights there. After Ericson, Real-Time Collision
 /// Detection, 5.1.5. Not a number for some triangles without an area.
 fn nearest_point(p: Vec3, [a, b, c]: [Vec3; 3]) -> (Vec3, [f32; 3]) {
@@ -218,12 +334,21 @@ fn distance_squared(point: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
     to_side(a, b).min(to_side(b, c)).min(to_side(c, a))
 }
 
-/// Whether the ray meets the node's box before `limit`.
-fn enters(node: &Node, origin: Vec3, inverse: Vec3, limit: f32) -> bool {
+/// Where the ray comes into the node's box, if that is before `limit`.
+fn enters(node: &Node, origin: Vec3, inverse: Vec3, limit: f32) -> Option<f32> {
     let (a, b) = ((node.min - origin) * inverse, (node.max - origin) * inverse);
     let near = a.min(b).max_element().max(0.0);
     let far = a.max(b).min_element().min(limit);
-    near <= far
+    (near <= far).then_some(near)
+}
+
+/// Where the ray meets a triangle, and the distance that decides between several.
+fn ranked(ray: Ray, triangle: usize, corners: [Vec3; 3]) -> Option<(f32, Hit)> {
+    let (distance, weights) = intersect(ray, corners)?;
+    let [a, b, c] = corners;
+    let is_back = (b - a).cross(c - a).dot(ray.direction) > 0.0;
+    let rank = if is_back { distance * BACK_FACE_HANDICAP } else { distance };
+    Some((rank, Hit { triangle, distance, weights }))
 }
 
 /// Möller-Trumbore: distance and corner weights.
@@ -253,6 +378,29 @@ mod tests {
         cells
             .flat_map(|(x, y)| [[p(x, y), p(x + 1, y), p(x, y + 1)], [p(x + 1, y), p(x + 1, y + 1), p(x, y + 1)]])
             .collect()
+    }
+
+    #[test]
+    fn beams_meet_what_single_rays_meet() {
+        let bvh = Bvh::new(sheet());
+        let (direction, centre) = (Vec3::new(0.3, -0.2, -1.0).normalize(), Vec3::new(20.0, 18.0, 3.0));
+        let is_wanted = |triangle: usize| triangle % 7 != 0;
+        let beams = bvh.beams(direction, centre, 9.0, is_wanted);
+        let mut met = 0;
+        for i in 0..2000 {
+            let part = |factor: f32| (i as f32 * factor).fract() * 10.0 - 5.0;
+            let origin = centre + Vec3::new(part(0.618), part(0.414), part(0.732));
+            let hit = beams.pick(origin);
+            // further than the radius nothing is certain
+            let near = |hit: &Hit| (origin + direction * hit.distance).distance(centre) < 9.0;
+            let single = bvh.pick(Ray { origin, direction }, is_wanted);
+            let is_blocked = |limit| bvh.is_blocked(Ray { origin, direction }, limit, is_wanted);
+            assert!(single.is_none_or(|hit| is_blocked(hit.distance) && !is_blocked(hit.distance * 0.99)));
+            assert_eq!(single.is_some(), is_blocked(f32::INFINITY));
+            assert_eq!(hit.filter(near), single.filter(near), "from {origin}");
+            met += usize::from(hit.is_some());
+        }
+        assert!((200..1900).contains(&met), "{met}");
     }
 
     #[test]

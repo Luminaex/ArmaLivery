@@ -47,6 +47,9 @@ does not open files that are encrypted.
 
 **It closed by itself.** Start it again: it offers the painting that was not saved, and to report what went wrong.
 
+**A project does not open in an older version.** Projects saved in 0.1.4 or newer do not open in 0.1.3 or older, whatever is in
+them. Projects from older versions open in newer ones.
+
 **Can I open several vehicles?** Yes, each in a [tab](Getting-started.md#several-things-at-once) of its own.
 
 **Can I open two windows?** Yes, but the settings, favourites and recent projects of the one that changes them last are kept.
