@@ -28,10 +28,24 @@ jobs:
           if ("v$($package.version)" -ne $env:GITHUB_REF_NAME) {
             throw "the tag is $env:GITHUB_REF_NAME, but Cargo.toml says $($package.version)"
           }
+      # what CI built on master; push the tag after CI has passed, or this starts from nothing
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          save-if: false
       - name: Test
         run: cargo test --locked
       - name: Install cargo-about
-        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+        run: |
+          $name = 'cargo-about-0.9.3-x86_64-pc-windows-msvc'
+          $archive = "$env:RUNNER_TEMP\$name.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02') {
+            throw 'cargo-about is not the file it was'
+          }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'cargo-about could not be unpacked' }
+          "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
       - name: Package
         run: tools\package\package.ps1
       - name: Draft release
