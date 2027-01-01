@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use crate::app::{App, OpenVehicle, Panels};
 use crate::brushes::{BrushSettings, TipName};
 use crate::camera::View;
-use crate::canvas::{Canvas, Hand, Kind};
+use crate::canvas::{Canvas, FillBy, Hand, Kind};
 use crate::catalogue::{Catalogue, Category, Subject};
 use crate::controls::Buttons;
 use crate::game_files::GameFiles;
@@ -772,7 +772,7 @@ fn builds_a_layered_livery() {
 
     // the flood in the UV view stays on what is similar
     window.key(Key::G, Modifiers::NONE);
-    window.panels().tool.fill_similar = true;
+    window.panels().tool.fill_by = FillBy::Similar;
     let before = look(&window);
     window.change(|document| document.add_layer());
     window.click(pos2(1223.0, 417.0));
@@ -5456,7 +5456,7 @@ fn a_picture_catches_the_borders_of_the_texture() {
         assert_eq!(corners(&window), start);
     }
 
-    // by each corner: the side that is nearest to its border gets there first
+    // by each corner, about the middle with Alt: the side that is nearest to its border gets there first
     let margins = [start[0].x, start[0].y, size - start[2].x, size - start[2].y];
     let nearest = margins.into_iter().fold(f32::INFINITY, f32::min);
     for corner in 0..4 {
@@ -5464,7 +5464,9 @@ fn a_picture_catches_the_borders_of_the_texture() {
             let (from, way) = (on_screen(start[corner]), start[corner] - middle);
             let half = if nearest == margins[0] || nearest == margins[2] { way.x.abs() } else { way.y.abs() };
             let to = from + vec2(way.x, way.y) / half * (nearest * points + past);
+            window.frame(vec![Event::ModifiersChanged(Modifiers::ALT)]);
             let guides = drag(&mut window, from, to);
+            window.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
             let now = corners(&window);
             let away = [now[0].x, now[0].y, size - now[2].x, size - now[2].y];
             let met = away.into_iter().map(f32::abs).fold(f32::INFINITY, f32::min);
@@ -5473,6 +5475,24 @@ fn a_picture_catches_the_borders_of_the_texture() {
             assert_eq!(corners(&window), start);
         }
     }
+
+    // without Alt the opposite corner stays, and a side makes it wider only
+    window.change_object(|object| object.lie.size /= 2.0);
+    let small = corners(&window);
+    let (from, middle) = (on_screen(small[2]), (small[0] + small[2]) / 2.0);
+    drag(&mut window, from, from + vec2(40.0, 40.0));
+    assert!(corners(&window)[0].distance(small[0]) < 0.1 && corners(&window)[2].x > small[2].x);
+    window.key(Key::Z, Modifiers::COMMAND);
+    let right = on_screen((small[1] + small[2]) / 2.0);
+    drag(&mut window, right, right + vec2(40.0, 0.0));
+    let now = corners(&window);
+    assert!(now[0].distance(small[0]) < 0.1 && now[3].distance(small[3]) < 0.1, "{now:?}");
+    assert!(now[1].x > small[1].x && (now[2].y - small[2].y).abs() < 0.1, "{now:?} {middle}");
+    window.key(Key::Z, Modifiers::COMMAND);
+    // arrows move it by a texel, and by ten with Shift
+    window.key(Key::ArrowRight, Modifiers::NONE);
+    window.key(Key::ArrowDown, Modifiers::SHIFT);
+    assert!(corners(&window)[0].distance(small[0] + glam::Vec3::new(1.0, 10.0, 0.0)) < 0.01);
 
     // paint
     window.change(|document| document.add_layer());
@@ -5491,10 +5511,10 @@ fn a_picture_catches_the_borders_of_the_texture() {
     assert!(held(&window)[0].x.abs() < 0.01 && !guides.is_empty(), "{:?}", held(&window));
 }
 
-/// A picture is stretched to fill a panel or the texture, and stays so whatever is done with it. Undo is the way back.
+/// A picture is made as large as fits a panel or the texture, and one that is stretched stays so whatever is done with it.
 #[test]
 #[ignore = "reads the installed game"]
-fn a_picture_is_stretched_to_fit() {
+fn a_picture_is_fitted_and_stays_stretched() {
     const COLOURS: [Pixel; 4] = [[200, 0, 0, 255], [0, 200, 0, 255], [0, 0, 200, 255], [200, 200, 0, 255]];
     let mut window = Window::open("B_Heli_Transport_01_F");
     let slot = window.opened().slot;
@@ -5520,12 +5540,16 @@ fn a_picture_is_stretched_to_fit() {
     window.panels().tool.placing.picture = Some(Picture { name: "quarters.png".into(), file: Arc::new(file) });
     window.key(Key::P, Modifiers::NONE);
 
-    // on the model there is nothing that it could fill
-    window.click(pos2(494.0, 540.0));
+    // one on the model comes to lie flat on the panel under its middle
+    window.click(pos2(481.0, 540.0));
     assert_eq!(object(&window).lie.slot, None);
-    let before = object(&window);
     window.click_label("Fit panel");
-    assert_eq!(object(&window), before);
+    assert_eq!(window.panels().error, None);
+    assert_eq!(object(&window).lie.slot, Some(window.opened().slot));
+    assert_eq!(object(&window).lie.stretch, 1.0);
+    window.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(object(&window).lie.slot, None);
+    window.panels().open.as_mut().unwrap().slot = slot;
 
     let there = pos2(1223.0, 322.0);
     let bring = |window: &mut Window, at: Pos2| {
@@ -5538,17 +5562,19 @@ fn a_picture_is_stretched_to_fit() {
     let points = 20.0 / (second.x - first.x);
     let on_screen = |x: f32, y: f32| there + vec2(x - first.x, y - first.y) * points;
 
-    // one that leans fills the texture on its side
+    // one that leans is fitted to the texture on its side, in its own shape
     window.change_object(|object| object.lie.turn = 1.7);
     let leaning = object(&window);
     window.click_label("Fit texture");
     assert_eq!(window.panels().error, None);
     let whole = size as f32;
-    assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), [[0.0; 2], [whole; 2]], 0.01));
+    let column = [[whole * 0.375, 0.0], [whole * 0.625, whole]];
+    assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), column, 0.01));
+    assert_eq!(object(&window).lie.stretch, 1.0);
     assert!((object(&window).lie.turn.to_degrees() - 90.0).abs() < 0.01);
     let at = |window: &mut Window, x: usize, y: usize| flat(window)[slot][y * size + x];
-    let last = size - 1;
-    let [a, b, c, d] = [[0, 0], [last, 0], [0, last], [last, last]].map(|[x, y]| at(&mut window, x, y));
+    let (left, right, last) = (size * 3 / 8, size * 5 / 8 - 1, size - 1);
+    let [a, b, c, d] = [[left, 0], [right, 0], [left, last], [right, last]].map(|[x, y]| at(&mut window, x, y));
     assert_eq!([a, b, c, d], [2, 0, 3, 1].map(|colour| COLOURS[colour]), "up to the edges");
     window.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(object(&window), leaning, "one step");
@@ -5558,6 +5584,10 @@ fn a_picture_is_stretched_to_fit() {
         (object.lie.turn, object.lie.centre) = (0.1, glam::Vec3::new(whole * 0.489, whole * 0.476, 0.0));
     });
     window.click_label("Fit panel");
+    let fits = [[35.0, 982.5], [2043.0, 1484.5]];
+    assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), fits, 0.01));
+    // stretched over all of it, as the side handles do
+    window.change_object(|object| (object.lie.size, object.lie.stretch) = (621.0, 2008.0 / 2484.0));
     let panel = [[35.0, 923.0], [2043.0, 1544.0]];
     assert!(is_near(bounds(PlacedBox::of(&object(&window)).corners()), panel, 0.01));
     assert_eq!([at(&mut window, 35, 923), at(&mut window, 2042, 1543)], [COLOURS[0], COLOURS[3]]);

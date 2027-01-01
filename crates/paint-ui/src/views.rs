@@ -188,6 +188,7 @@ impl ModelView {
             eye: Some(self.camera.eye()),
             worn: worn.map(|worn| &**worn),
             snap: ui.input(|input| input.modifiers.shift),
+            is_centred: ui.input(|input| input.modifiers.alt),
             is_free: ui.input(|input| input.modifiers.command),
         };
         work.prepare(ui, Target::Model, &sight);
@@ -329,6 +330,7 @@ impl UvView {
             eye: None,
             worn: None,
             snap: ui.input(|input| input.modifiers.shift),
+            is_centred: ui.input(|input| input.modifiers.alt),
             is_free: ui.input(|input| input.modifiers.command),
         };
         work.prepare(ui, Target::Texture(slot), &sight);
@@ -571,7 +573,7 @@ fn half_of(rect: Rect) -> Vec2 {
     Vec2::new(rect.width(), rect.height()) / 2.0
 }
 
-/// The box around the paint that is transformed: its corners scale it, the round handle turns it.
+/// The box around what is transformed: its corners and sides resize it, the round handle turns it.
 fn draw_handles(ui: &egui::Ui, rect: Rect, handles: &Handles, on_screen: impl Fn(Vec2) -> Pos2) {
     let painter = ui.painter_at(rect);
     let corners = handles.corners.map(&on_screen);
@@ -580,7 +582,7 @@ fn draw_handles(ui: &egui::Ui, rect: Rect, handles: &Handles, on_screen: impl Fn
         painter.line_segment([top, knob], line);
         painter.add(Shape::closed_line(corners.to_vec(), line));
     }
-    for corner in corners {
+    for corner in corners.into_iter().chain(handles.sides().map(|(_, middle)| on_screen(middle))) {
         let square = Rect::from_center_size(corner, egui::Vec2::splat(9.0));
         painter.rect(square, 0.0, Color32::WHITE, Stroke::new(1.5, Color32::BLACK), egui::StrokeKind::Outside);
     }

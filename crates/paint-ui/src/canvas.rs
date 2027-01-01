@@ -2,16 +2,18 @@
 //! moved paint.
 
 use std::collections::BTreeSet;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use glam::{Vec2, Vec3};
+use glam::{Mat2, Vec2, Vec3};
 use paint_core::{
     Combine, Content, Cutout, Document, Fill, Fit, Image, Layer, Lie, Picture, Placed, Preview, Reach, Rendered,
     Selection, Surface, Text, TipImage, Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
+use crate::bvh::Ray;
 use crate::gpu::Gpu;
 use crate::model::{Display, Model};
 use crate::picturing::{Laid, PartInHand, PictureStroke, repainted, sheet_of};
@@ -52,6 +54,15 @@ pub enum Hand {
     Another,
 }
 
+/// How much a click of the fill tool colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillBy {
+    Triangle,
+    Island,
+    /// As far as the colour stays much the same, within the island.
+    Similar,
+}
+
 /// Which tool is in hand, and the settings of all of them.
 pub struct Tool {
     pub kind: Kind,
@@ -66,8 +77,7 @@ pub struct Tool {
     /// Strokes are painted on the other side of the model too.
     pub mirror: bool,
     pub fill_opacity: f32,
-    /// A fill stops at other colours, not only at the end of the UV island.
-    pub fill_similar: bool,
+    pub fill_by: FillBy,
     /// How different a colour may be for that, 0 to 1.
     pub tolerance: f32,
     pub select: SelectSettings,
@@ -108,13 +118,21 @@ impl Tool {
         matches!(self.kind, Kind::Brush | Kind::Eraser | Kind::Clone)
     }
 
-    /// Whether it selects single triangles. The views show them all then.
+    /// Whether it selects or fills single triangles. The views show them all then.
     pub fn picks_triangles(&self) -> bool {
-        self.kind == Kind::Select && self.select.shape == Shape::Triangle
+        match self.kind {
+            Kind::Select => self.select.shape == Shape::Triangle,
+            Kind::Fill => self.fill_by == FillBy::Triangle,
+            _ => false,
+        }
     }
 
     fn fill(&self) -> Fill {
-        let reach = if self.fill_similar { Reach::Similar(self.tolerance) } else { Reach::Island };
+        let reach = match self.fill_by {
+            FillBy::Triangle => Reach::Triangle,
+            FillBy::Island => Reach::Island,
+            FillBy::Similar => Reach::Similar(self.tolerance),
+        };
         Fill { colour: self.colour, opacity: self.fill_opacity, reach }
     }
 }
@@ -130,7 +148,7 @@ impl Default for Tool {
             smoothing: 0.0,
             mirror: false,
             fill_opacity: 1.0,
-            fill_similar: false,
+            fill_by: FillBy::Island,
             tolerance: 0.1,
             select: SelectSettings::default(),
             transform_on_texture: false,
@@ -416,114 +434,128 @@ impl Canvas {
                     self.guides.1.clear();
                     self.action = self.begin(model, display, tool, target, alt, shift, command)?;
                 }
-                Move::To { at, place, pressure } => match &mut self.action {
-                    Some(Action::Stroke(active)) if active.target == target => {
-                        if place.is_some() && tool.kind == Kind::Brush {
-                            self.painted_with = Some(tool.colour);
-                        }
-                        let scene = scene!(self, model, display);
-                        active.move_to(&scene, &mut self.cloning, place, pressure);
-                    }
-                    Some(Action::PictureStroke(stroke)) if stroke.target == target => {
-                        if place.is_some() && tool.kind == Kind::Brush {
-                            self.painted_with = Some(tool.colour);
-                        }
-                        let scene = scene!(self, model, display);
-                        stroke.move_to(&scene, place, pressure, |slot, texel| on_model(&scene, slot, texel));
-                    }
-                    Some(Action::Pick) => {
-                        if let Some((slot, texel)) = place.and_then(|place| texel_at(model, target, &place)) {
-                            let [r, g, b, _] = self.document.colour_at(slot, texel);
-                            tool.colour = [r, g, b];
-                            if tool.kind == Kind::Text {
-                                tool.placing.text.colour = tool.colour;
-                                self.colour_texts(model, display, tool, tool.colour)?;
+                Move::To { at, place, pressure } => {
+                    let is_resizing = matches!(self.action, Some(Action::Pick))
+                        && tool.kind.has_box()
+                        && self
+                            .handles(tool, target, sight)
+                            .is_some_and(|handles| matches!(handles.under(at), Under::Corner | Under::Side(_)));
+                    match &mut self.action {
+                        Some(Action::Stroke(active)) if active.target == target => {
+                            if place.is_some() && tool.kind == Kind::Brush {
+                                self.painted_with = Some(tool.colour);
                             }
+                            let scene = scene!(self, model, display);
+                            active.move_to(&scene, &mut self.cloning, place, pressure);
                         }
-                    }
-                    Some(Action::CloneSource) => {
-                        if let Some(place) = place {
-                            self.choose_clone_source(model, display, target, &place)?;
+                        Some(Action::PictureStroke(stroke)) if stroke.target == target => {
+                            if place.is_some() && tool.kind == Kind::Brush {
+                                self.painted_with = Some(tool.colour);
+                            }
+                            let scene = scene!(self, model, display);
+                            stroke.move_to(&scene, place, pressure, |slot, texel| on_model(&scene, slot, texel));
                         }
-                    }
-                    Some(Action::Fill) => {
-                        self.action = None;
-                        if let Some(place) = place {
-                            self.fill(model, display, tool, target, &place)?;
-                        }
-                    }
-                    Some(Action::Select(combine)) => {
-                        let combine = *combine;
-                        self.action = None;
-                        if tool.select.shape == Shape::Island {
-                            self.toggle_island(model, display, tool, target, place)?;
-                            continue;
-                        }
-                        let new = match place {
-                            Some(place) => self.clicked(model, display, tool, target, &place)?,
-                            None => None, // beside the model there is nothing to select
-                        };
-                        self.select(model, display, new, combine);
-                    }
-                    Some(Action::Triangles { .. }) => {
-                        if let Some(place) = place {
-                            self.pass_triangles(model, display, target, &place)?;
-                        }
-                    }
-                    Some(Action::Choose) => {
-                        self.action = None;
-                        let handles = self.handles(tool, target, sight);
-                        if handles.is_some_and(|handles| matches!(handles.under(at), Under::Knob | Under::Corner)) {
-                            // Shift is for the steps of a turn there
+                        Some(Action::Pick) if is_resizing => {
+                            // Alt is for resizing about the middle there
                             self.action = Some(Action::Grasp(Hold::Box));
                             self.paint(model, display, tool, target, sight, &[step])?;
-                        } else if let Some(layer) =
-                            place.and_then(|place| self.object_at(model, target, &place, |_| true))
-                        {
-                            self.settle();
-                            // a single layer of paint is the one that was painted on, and not one of several
-                            let is_first = self.document.chosen().len() == 1
-                                && self.document.layers()[self.document.active()].object().is_none();
-                            if is_first || !tool.holds_chosen() {
-                                self.document.select_layer(layer);
-                            } else {
-                                self.document.choose_too(layer);
+                        }
+                        Some(Action::Pick) => {
+                            if let Some((slot, texel)) = place.and_then(|place| texel_at(model, target, &place)) {
+                                let [r, g, b, _] = self.document.colour_at(slot, texel);
+                                tool.colour = [r, g, b];
+                                if tool.kind == Kind::Text {
+                                    tool.placing.text.colour = tool.colour;
+                                    self.colour_texts(model, display, tool, tool.colour)?;
+                                }
                             }
-                            tool.hand = Hand::Chosen;
                         }
-                    }
-                    Some(Action::Grasp(hold)) => {
-                        let hold = *hold;
-                        self.action = None;
-                        if self.grasp(model, display, tool, target, sight, (at, place), hold)? {
-                            self.paint(model, display, tool, target, sight, &[step])?;
+                        Some(Action::CloneSource) => {
+                            if let Some(place) = place {
+                                self.choose_clone_source(model, display, target, &place)?;
+                            }
                         }
-                    }
-                    Some(Action::Outline { points, .. }) => match (tool.select.shape, points.as_slice()) {
-                        (Shape::Rectangle, &[first, ..]) => {
-                            *points = vec![first, Vec2::new(at.x, first.y), at, Vec2::new(first.x, at.y)];
+                        Some(Action::Fill) => {
+                            self.action = None;
+                            if let Some(place) = place {
+                                self.fill(model, display, tool, target, &place)?;
+                            }
                         }
-                        (_, &[.., last]) if last.distance(at) < 1.0 => {}
-                        _ => points.push(at),
-                    },
-                    Some(Action::Transform(grip)) => {
-                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
-                        let Some(transforming) = &mut self.transforming else { continue };
-                        self.guides = (target, transforming.drag(grip, &snapping, at, place));
-                    }
-                    Some(Action::Part { grip, moved }) => {
-                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
-                        if let Some((to, guides)) = grip.drag(&snapping, at, place) {
-                            (*moved, self.guides) = (Some(to), (target, guides));
+                        Some(Action::Select(combine)) => {
+                            let combine = *combine;
+                            self.action = None;
+                            if tool.select.shape == Shape::Island {
+                                self.toggle_island(model, display, tool, target, place)?;
+                                continue;
+                            }
+                            let new = match place {
+                                Some(place) => self.clicked(model, display, tool, target, &place)?,
+                                None => None, // beside the model there is nothing to select
+                            };
+                            self.select(model, display, new, combine);
                         }
+                        Some(Action::Triangles { .. }) => {
+                            if let Some(place) = place {
+                                self.pass_triangles(model, display, target, &place)?;
+                            }
+                        }
+                        Some(Action::Choose) => {
+                            self.action = None;
+                            let handles = self.handles(tool, target, sight);
+                            if handles.is_some_and(|handles| {
+                                matches!(handles.under(at), Under::Knob | Under::Corner | Under::Side(_))
+                            }) {
+                                // Shift is for the steps of a turn there
+                                self.action = Some(Action::Grasp(Hold::Box));
+                                self.paint(model, display, tool, target, sight, &[step])?;
+                            } else if let Some(layer) =
+                                place.and_then(|place| self.object_at(model, target, &place, |_| true))
+                            {
+                                self.settle();
+                                // a single layer of paint is the one that was painted on, and not one of several
+                                let is_first = self.document.chosen().len() == 1
+                                    && self.document.layers()[self.document.active()].object().is_none();
+                                if is_first || !tool.holds_chosen() {
+                                    self.document.select_layer(layer);
+                                } else {
+                                    self.document.choose_too(layer);
+                                }
+                                tool.hand = Hand::Chosen;
+                            }
+                        }
+                        Some(Action::Grasp(hold)) => {
+                            let hold = *hold;
+                            self.action = None;
+                            if self.grasp(model, display, tool, target, sight, (at, place), hold)? {
+                                self.paint(model, display, tool, target, sight, &[step])?;
+                            }
+                        }
+                        Some(Action::Outline { points, .. }) => match (tool.select.shape, points.as_slice()) {
+                            (Shape::Rectangle, &[first, ..]) => {
+                                *points = vec![first, Vec2::new(at.x, first.y), at, Vec2::new(first.x, at.y)];
+                            }
+                            (_, &[.., last]) if last.distance(at) < 1.0 => {}
+                            _ => points.push(at),
+                        },
+                        Some(Action::Transform(grip)) => {
+                            let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
+                            let Some(transforming) = &mut self.transforming else { continue };
+                            self.guides = (target, transforming.drag(grip, &snapping, at, place));
+                        }
+                        Some(Action::Part { grip, moved }) => {
+                            let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
+                            if let Some((to, guides)) = grip.drag(&snapping, at, place) {
+                                (*moved, self.guides) = (Some(to), (target, guides));
+                            }
+                        }
+                        Some(Action::Object { grip, moved, .. }) => {
+                            let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
+                            let (to, guides) = grip.drag(&snapping, at, place).unzip();
+                            (*moved, self.guides) = (to, (target, guides.unwrap_or_default()));
+                        }
+                        Some(Action::Stroke(_) | Action::PictureStroke(_)) | None => {}
                     }
-                    Some(Action::Object { grip, moved, .. }) => {
-                        let snapping = Snapping { scene: &scene!(self, model, display), sight, others: &beside };
-                        let (to, guides) = grip.drag(&snapping, at, place).unzip();
-                        (*moved, self.guides) = (to, (target, guides.unwrap_or_default()));
-                    }
-                    Some(Action::Stroke(_) | Action::PictureStroke(_)) | None => {}
-                },
+                }
                 Move::End => {
                     self.guides.1.clear();
                     let placed = self.place(model, display, tool, true);
@@ -882,7 +914,7 @@ impl Canvas {
         // Ctrl may be held from the start, so that nothing is caught
         let is_held_there = || {
             self.handles(tool, target, sight).is_some_and(|handles| match handles.under(at) {
-                Under::Knob | Under::Corner => true,
+                Under::Knob | Under::Corner | Under::Side(_) => true,
                 Under::Inside => target != Target::Model,
                 Under::Nothing => false,
             })
@@ -989,7 +1021,7 @@ impl Canvas {
         let handles = old.handles(sight).filter(|_| hold == Hold::Box && old.target() == target);
         let handles = handles.filter(|handles| match handles.under(at) {
             Under::Nothing => false,
-            Under::Knob | Under::Corner => true,
+            Under::Knob | Under::Corner | Under::Side(_) => true,
             // the box is seen from behind as well, through the model
             Under::Inside => place.is_none_or(|place| place.normal.dot(old.lie.facing) > 0.0),
         });
@@ -1018,11 +1050,14 @@ impl Canvas {
         let start = if others.is_empty() { start } else { self.arrangement.leading(active, start) };
         let place = place.map(|place| start.place_and_lean(&scene, &place));
         self.document.lead(active);
-        let grip = match (hold, handles) {
+        let mut grip = match (hold, handles) {
             (Hold::Bring, _) => to_the_pointer(start),
             (_, Some(handles)) => handles.grip(start, at, place).context("the box is not where it was")?,
             _ => Grip::Move { start, grabbed: place },
         };
+        if !others.is_empty() {
+            grip.keep_middle();
+        }
         Ok(Some(Action::Object { grip, others, moved: None }))
     }
 
@@ -1117,18 +1152,53 @@ impl Canvas {
     /// As [`Self::change_object`].
     pub fn fit_picture(&mut self, model: &Model, display: &Display, tool: &mut Tool, to: FitTo) -> Result<()> {
         let Some(object) = self.edited(tool) else { return Ok(()) };
-        let slot = object.lie.slot.context("Only a picture that lies flat on a texture can be fitted")?;
+        let flat = match object.lie.slot {
+            Some(_) => object.lie,
+            None if to == FitTo::Panel => self.laid_flat(model, display, &object.lie)?,
+            None => anyhow::bail!("Only a picture that lies flat on a texture can be fitted to all of it"),
+        };
+        let slot = flat.slot.context("the picture lies on no texture")?;
         let area = match to {
             FitTo::Texture => [Vec2::ZERO, Vec2::from(model.slots[slot].size.map(|side| side as f32))],
             FitTo::Panel => {
                 let scene = scene!(self, model, display);
-                let panel =
-                    self.surface.island_bounds(slot, object.lie.centre.truncate(), |number| scene.shows(number));
+                let panel = self.surface.island_bounds(slot, flat.centre.truncate(), |number| scene.shows(number));
                 panel.context("There is no panel under the middle of the picture: move it onto one first")?
             }
         };
-        let lie = placing::filling(object, area);
-        self.change_object(model, display, tool, |object| object.lie = lie)
+        let lie = placing::filling(&Placed { lie: flat, ..Placed::clone(object) }, area);
+        let view = view_for(display, &lie);
+        self.change_object(model, display, tool, |object| (object.lie, object.view) = (lie, view))
+    }
+
+    /// How what is on the model lies flat on the texture under its middle, the same way up.
+    fn laid_flat(&self, model: &Model, display: &Display, lie: &Lie) -> Result<Lie> {
+        /// Metres; the middle may be this far from the surface.
+        const REACH: f32 = 0.1;
+        ensure!(!lie.both_sides, "It is on both sides: turn Both sides off to fit it to one panel");
+        let ray = Ray { origin: lie.centre + lie.facing * REACH, direction: -lie.facing };
+        let nothing = "There is no panel under the middle of the picture: move it onto one first";
+        let hit = model.pick(ray, display).filter(|hit| hit.distance <= 2.0 * REACH).context(nothing)?;
+        let slot = model.mesh.group_of(hit.triangle).slot.context(nothing)?;
+        let uvs = model.mesh.uvs_in_square(hit.triangle);
+        let uv: Vec2 = uvs.iter().zip(hit.weights).map(|(&uv, weight)| uv * weight).sum();
+        let texel = uv.fract_gl() * Vec2::from(model.slots[slot].size.map(|side| side as f32));
+        let scene = scene!(self, model, display);
+        let lifted = self.surface.lift(slot, texel, 1.0, |number| scene.shows(number));
+        let away = |centre: Vec3| centre.distance_squared(lie.centre);
+        let lifted = lifted.into_iter().min_by(|a, b| away(a.centre).total_cmp(&away(b.centre))).context(nothing)?;
+        // the ways on the texture that are right and down on the model
+        let [across, down] = lifted.steps;
+        let (aa, dd, ad) = (across.length_squared(), down.length_squared(), across.dot(down));
+        let on_texture = Mat2::from_cols_array(&[aa, ad, ad, dd]).inverse();
+        let flat = |way: Vec3| on_texture * Vec2::new(way.dot(across), way.dot(down));
+        let [right, below] = [lie.axes().x_axis, lie.axes().y_axis].map(flat);
+        let turn = below.to_angle() - FRAC_PI_2;
+        let mut flips = lie.flips;
+        // where the texture is mirrored
+        flips[0] ^= Vec2::from_angle(turn).dot(right) < 0.0;
+        let turn = turn - (turn / TAU).round() * TAU;
+        Ok(Lie { slot: Some(slot), centre: texel.extend(0.0), facing: Vec3::Z, turn, flips, ..*lie })
     }
 
     fn change_objects(
@@ -1259,6 +1329,41 @@ impl Canvas {
         let others = others.filter_map(|layer| self.document.layers()[layer].object());
         let boxes = others.map(|object| PlacedBox::of(object)).filter(|other| other.target() == target);
         boxes.filter_map(|other| other.handles(sight)).collect()
+    }
+
+    /// Moves the box in hand by so many steps to the right and down. `true` when texts or pictures have changed.
+    pub fn nudge(
+        &mut self,
+        model: &Model,
+        display: &Display,
+        tool: &mut Tool,
+        shown_slot: usize,
+        way: Vec2,
+    ) -> Result<bool> {
+        /// Metres; a step on the model.
+        const STEP: f32 = 0.01;
+        if !tool.holds_chosen() {
+            return Ok(false);
+        }
+        if let Some(object) = self.edited(tool) {
+            let mut lie = object.lie;
+            let step = if lie.slot.is_some() { 1.0 } else { STEP };
+            lie.centre += lie.axes() * (way * step).extend(0.0);
+            if lie.slot.is_none() {
+                let scene = scene!(self, model, display);
+                let moved = PlacedBox::of(&Placed { lie, ..Placed::clone(object) });
+                lie = moved.settled(&scene).lie;
+            }
+            self.change_object(model, display, tool, |object| object.lie = lie)?;
+            return Ok(true);
+        }
+        if tool.kind == Kind::Transform && self.has_transformable_paint() {
+            self.change_transform(model, display, tool, shown_slot, |placement| {
+                let step = if placement.target == Target::Model { STEP } else { 1.0 };
+                placement.nudged(way * step);
+            })?;
+        }
+        Ok(false)
     }
 
     /// Changes the numbers of the paint in hand. `shown_slot`: the one in the UV view.

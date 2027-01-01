@@ -142,6 +142,66 @@ impl Bounds {
     }
 }
 
+/// A move to where two gaps between items in a row or a column are the same.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    way: f32,
+    /// The gap between two others that is repeated, or `None` when it lies in the middle between two.
+    beside: Option<[f32; 2]>,
+    /// The edges of the neighbours that face the item.
+    before: Option<f32>,
+    after: Option<f32>,
+}
+
+impl Gap {
+    /// The two gaps, once `item` has been moved there.
+    fn spans(&self, item: &Bounds, axis: usize) -> impl Iterator<Item = [f32; 2]> {
+        let before = self.before.map(|end| [end, item.min[axis]]);
+        let after = self.after.map(|start| [item.max[axis], start]);
+        [before, after, self.beside].into_iter().flatten()
+    }
+}
+
+/// The nearest move along `axis` that makes the gaps beside `item` as those of its neighbours: in the middle between two, or
+/// after two or before two with the gap that they have. Only what lies level with it counts.
+fn equal_gap(item: &Bounds, others: &[Bounds], axis: usize) -> Option<Gap> {
+    let across = 1 - axis;
+    let level = |a: &Bounds, b: &Bounds| a.min[across] < b.max[across] && b.min[across] < a.max[across];
+    let middle = |b: &Bounds| b.min[axis] + b.max[axis];
+    let before = |of: &Bounds| {
+        let found = others.iter().filter(|o| level(o, of) && middle(o) < middle(of) && o.max[axis] < of.max[axis]);
+        found.max_by(|a, b| a.max[axis].total_cmp(&b.max[axis]))
+    };
+    let after = |of: &Bounds| {
+        let found = others.iter().filter(|o| level(o, of) && middle(o) > middle(of) && o.min[axis] > of.min[axis]);
+        found.min_by(|a, b| a.min[axis].total_cmp(&b.min[axis]))
+    };
+    let (left, right, size) = (before(item), after(item), item.size(axis));
+    let mut found = Vec::new();
+    if let (Some(left), Some(right)) = (left, right)
+        && right.min[axis] - left.max[axis] > size
+    {
+        let min = (left.max[axis] + right.min[axis] - size) / 2.0;
+        let way = min - item.min[axis];
+        found.push(Gap { way, beside: None, before: Some(left.max[axis]), after: Some(right.min[axis]) });
+    }
+    if let Some((left, further)) = left.and_then(|left| Some((left, before(left)?))) {
+        let gap = [further.max[axis], left.min[axis]];
+        if gap[1] > gap[0] {
+            let way = left.max[axis] + (gap[1] - gap[0]) - item.min[axis];
+            found.push(Gap { way, beside: Some(gap), before: Some(left.max[axis]), after: None });
+        }
+    }
+    if let Some((right, further)) = right.and_then(|right| Some((right, after(right)?))) {
+        let gap = [right.max[axis], further.min[axis]];
+        if gap[1] > gap[0] {
+            let way = right.min[axis] - (gap[1] - gap[0]) - item.max[axis];
+            found.push(Gap { way, beside: Some(gap), before: None, after: Some(right.min[axis]) });
+        }
+    }
+    found.into_iter().min_by(|a, b| a.way.abs().total_cmp(&b.way.abs()))
+}
+
 /// Which way is straight on the vehicle: clockwise from the right on the texture or, on the model, from what is right there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Level {
@@ -227,19 +287,50 @@ impl Snapping<'_> {
         let mut item = Bounds::of(corners);
         let reach = REACH / scale;
         let (borders, mut marks) = (self.borders(slot), self.marks(self.panel(slot, &item, reach)));
-        let ways = item.way_first(&borders, &marks, reach);
+        let mut ways = item.way_first(&borders, &marks, reach);
+        // where an edge or a middle is as near, that counts
+        let others: Vec<_> = self.others.iter().map(|other| Bounds::of(other.corners())).collect();
+        let gaps = [0, 1].map(|axis| {
+            let gap = equal_gap(&item, &others, axis).filter(|gap| gap.way.abs() <= reach);
+            gap.filter(|gap| ways[axis].is_none_or(|way| gap.way.abs() < way.abs() - MET))
+        });
+        for axis in 0..2 {
+            ways[axis] = gaps[axis].map(|gap| gap.way).or(ways[axis]);
+        }
         let way = Vec2::from(ways.map(|way| way.unwrap_or(0.0)));
         (item.min, item.max) = (item.min + way, item.max + way);
         marks.extend(borders);
         marks.retain(|mark| ways[mark.axis].is_some());
-        (held.shifted(way.extend(0.0)), self.met(&item, &marks, scale))
+        let mut guides = self.met(&item, &marks, scale);
+        for (axis, gap) in gaps.into_iter().enumerate().filter_map(|(axis, gap)| Some((axis, gap?))) {
+            // across both gaps that are the same now, through the middle of the item
+            let across = (item.min[1 - axis] + item.max[1 - axis]) / 2.0;
+            for [from, to] in gap.spans(&item, axis) {
+                let line = [from, to].map(|at| {
+                    let mut place = Vec3::ZERO;
+                    (place[axis], place[1 - axis]) = (at, across);
+                    place
+                });
+                guides.push(Guide { line, label: None });
+            }
+        }
+        (held.shifted(way.extend(0.0)), guides)
     }
 
-    /// About its middle. It also catches where it is as wide or as high as the panel or as another item: then it only has to be
-    /// moved to fill the one or to match the other.
-    pub fn scaled<P: Held>(&self, start: &P, factor: f32) -> (P, Vec<Guide>) {
+    /// About `anchor`, which stays. It also catches where it is as wide or as high as the panel or as another item: then it
+    /// only has to be moved to fill the one or to match the other. `held`: which of width and height the handle changes.
+    /// `is_linked`: both change by the same.
+    pub fn scaled<P: Held>(
+        &self,
+        start: &P,
+        factor: Vec2,
+        anchor: Vec2,
+        held: [bool; 2],
+        is_linked: bool,
+    ) -> (P, Vec<Guide>) {
         let corners = start.corners();
-        let free = start.scaled(factor);
+        let settle = |held: P| if anchor == Vec2::ZERO { held } else { held.settled(self.scene) };
+        let free = settle(start.resized(factor, anchor));
         let Some(scale) = self.scale(corners).filter(|_| !self.sight.is_free) else { return (free, Vec::new()) };
         let (item, own) = (Bounds::of(corners), sides(corners));
         let slot = if let Target::Texture(slot) = start.target() { Some(slot) } else { None };
@@ -247,19 +338,46 @@ impl Snapping<'_> {
         let panel = slot.filter(|_| item.is_straight).and_then(|slot| self.panel(slot, &now, reach));
         let borders = slot.map_or_else(Vec::new, |slot| self.borders(slot));
         let mut marks = if slot.is_some() { self.marks(panel) } else { Vec::new() };
-        let middle = start.middle().0.truncate();
-        let mut found = item.factors(&marks, middle);
-        found.extend(panel.iter().flat_map(|panel| [0, 1].map(|axis| panel.size(axis) / item.size(axis))));
+        let across = corners[0].lerp(corners[1], (anchor.x + 1.0) / 2.0);
+        let down = corners[3].lerp(corners[2], (anchor.x + 1.0) / 2.0);
+        let pivot = across.lerp(down, (anchor.y + 1.0) / 2.0);
         let others: Vec<_> = self.others.iter().map(|other| sides(other.corners())).collect();
-        found.extend(others.iter().flat_map(|other| [0, 1].map(|side| length(other[side]) / length(own[side]))));
-        let corner = corners[0].distance(corners[2]) / 2.0;
-        let nearest = |found| caught_factor(found, factor, corner, reach);
-        let Some(factor) = nearest(item.factors(&borders, middle)).or_else(|| nearest(found)) else {
-            return (free, Vec::new());
-        };
 
-        let held = start.scaled(factor);
-        let (item, own) = (Bounds::of(held.corners()), sides(held.corners()));
+        // the factor that is caught, of a side of the box (0 wide, 1 high) or, when both change by the same, of all
+        let caught = |side: Option<usize>, factor: f32, away: f32| {
+            // the direction on the texture that the side goes in
+            let axis = side.map(|side| {
+                let way = own[side][1] - own[side][0];
+                usize::from(way.y.abs() > way.x.abs())
+            });
+            let on_axis =
+                |marks: &[Mark]| marks.iter().filter(|m| axis.is_none_or(|a| m.axis == a)).copied().collect::<Vec<_>>();
+            let mut found = item.factors(&on_axis(&marks), pivot.truncate());
+            let axes = axis.map_or(vec![0, 1], |axis| vec![axis]);
+            found.extend(panel.iter().flat_map(|panel| axes.iter().map(|&a| panel.size(a) / item.size(a))));
+            let numbers = side.map_or(vec![0, 1], |side| vec![side]);
+            found.extend(others.iter().flat_map(|other| numbers.iter().map(|&n| length(other[n]) / length(own[n]))));
+            let nearest = |found| caught_factor(found, factor, away, reach);
+            nearest(item.factors(&on_axis(&borders), pivot.truncate())).or_else(|| nearest(found))
+        };
+        let factor = if is_linked {
+            let away = corners.iter().map(|corner| corner.distance(pivot)).fold(0.0, f32::max);
+            caught(None, factor.x, away).map(Vec2::splat)
+        } else {
+            let mut to = factor;
+            let mut is_caught = false;
+            for side in (0..2).filter(|&side| held[side]) {
+                let away = length(own[side]) * if anchor[side] == 0.0 { 0.5 } else { 1.0 };
+                if let Some(found) = caught(Some(side), factor[side], away) {
+                    (to[side], is_caught) = (found, true);
+                }
+            }
+            is_caught.then_some(to)
+        };
+        let Some(factor) = factor else { return (free, Vec::new()) };
+
+        let resized = settle(start.resized(factor, anchor));
+        let (item, own) = (Bounds::of(resized.corners()), sides(resized.corners()));
         marks.extend(borders);
         let mut guides = self.met(&item, &marks, scale);
         if let Some(panel) = panel {
@@ -274,7 +392,7 @@ impl Snapping<'_> {
                 guides.extend([own[side], other[side]].map(|line| Guide { line, label: None }));
             }
         }
-        (held, guides)
+        (resized, guides)
     }
 
     /// `radius`: how far the pointer is from the middle, in points.
@@ -377,6 +495,15 @@ mod tests {
         // of a turned one only the middle counts
         let turned = Bounds { is_straight: false, ..bounds([101.0, 121.0], [181.0, 181.0]) };
         assert_eq!(way(turned), [None, Some(-1.0)]);
+    }
+
+    #[test]
+    fn what_is_moved_keeps_the_gaps_of_its_neighbours() {
+        let others = [bounds([0.0, 0.0], [10.0, 10.0]), bounds([30.0, 0.0], [40.0, 10.0])];
+        let way = |item: Bounds| equal_gap(&item, &others, 0).map(|gap| gap.way);
+        assert_eq!(way(bounds([61.0, 2.0], [71.0, 12.0])), Some(-1.0), "as far after the two as they are apart");
+        assert_eq!(way(bounds([16.0, 2.0], [26.0, 12.0])), Some(-1.0), "in the middle between them");
+        assert_eq!(way(bounds([61.0, 50.0], [71.0, 60.0])), None, "not level with them");
     }
 
     #[test]

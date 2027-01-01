@@ -365,6 +365,7 @@ impl Panels {
                 if let Some(open) = &mut self.open {
                     if is_another {
                         self.display.parts = vehicle.rig.start();
+                        self.display.extra_starts = vehicle.rig.extra_starts();
                         self.display.model = vehicle.model.clone();
                         if vehicle.category.subject() == Subject::Backpack {
                             self.backpack.choose(&vehicle.class);

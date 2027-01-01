@@ -99,6 +99,7 @@ impl Panels {
         self.new_tab();
         self.display.switched_off_slots.clear();
         self.display.parts = open.vehicle.rig.start();
+        self.display.extra_starts = open.vehicle.rig.extra_starts();
         self.display.model = open.vehicle.model.clone();
         self.open = Some(open);
     }

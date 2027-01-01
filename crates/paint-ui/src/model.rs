@@ -100,6 +100,8 @@ pub struct Display {
     pub switched_off_slots: HashSet<usize>,
     /// How each of the open vehicle's moving parts is shown.
     pub parts: Vec<PartState>,
+    /// How the last of the parts, those that are there or not, are at first.
+    pub extra_starts: Vec<PartState>,
     /// The open vehicle's model.
     pub model: String,
 }
@@ -116,6 +118,10 @@ pub enum Glass {
 struct Shown {
     model: String,
     parts: Vec<PartState>,
+    /// The extras that are not as they are at first, by their place among the extras. Kept apart from `parts`, so that
+    /// what was placed before there were extras still counts as shown the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extras: Vec<(usize, PartState)>,
     hidden_parts: bool,
     glass: bool,
     switched_off_slots: BTreeSet<usize>,
@@ -132,6 +138,7 @@ impl Default for Display {
             shared: false,
             switched_off_slots: HashSet::new(),
             parts: Vec::new(),
+            extra_starts: Vec::new(),
             model: String::new(),
         }
     }
@@ -139,9 +146,12 @@ impl Default for Display {
 
 impl Display {
     pub fn shown(&self) -> Value {
+        let (moving, extras) = self.parts.split_at(self.parts.len() - self.extra_starts.len());
+        let changed = extras.iter().zip(&self.extra_starts).enumerate().filter(|(_, (now, start))| now != start);
         let shown = Shown {
             model: self.model.clone(),
-            parts: self.parts.clone(),
+            parts: moving.to_vec(),
+            extras: changed.map(|(number, (&now, _))| (number, now)).collect(),
             hidden_parts: self.hidden_parts,
             glass: self.glass != Glass::Hidden,
             switched_off_slots: self.switched_off_slots.iter().copied().collect(),
@@ -153,8 +163,12 @@ impl Display {
     pub fn show_again(&mut self, shown: &Value) -> Result<()> {
         let shown = Shown::deserialize(shown).context("what was shown then is not known any more")?;
         ensure!(shown.model == self.model, "that was on another model");
-        ensure!(shown.parts.len() == self.parts.len(), "the model has other moving parts now");
-        (self.parts, self.hidden_parts) = (shown.parts, shown.hidden_parts);
+        let mut extras = self.extra_starts.clone();
+        ensure!(shown.parts.len() + extras.len() == self.parts.len(), "the model has other moving parts now");
+        for (number, state) in shown.extras {
+            *extras.get_mut(number).context("the model has other extras now")? = state;
+        }
+        (self.parts, self.hidden_parts) = ([shown.parts, extras].concat(), shown.hidden_parts);
         self.switched_off_slots = shown.switched_off_slots.into_iter().collect();
         self.glass = match self.glass {
             _ if !shown.glass => Glass::Hidden,

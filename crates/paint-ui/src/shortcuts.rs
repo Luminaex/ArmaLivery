@@ -5,6 +5,7 @@ use std::fmt::{self, Display};
 
 use anyhow::{Context, Result, bail};
 use eframe::egui::{Event, Key, Modifiers};
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::View;
@@ -60,6 +61,14 @@ pub enum Action {
     NextTab,
     PreviousTab,
     Settings,
+    NudgeLeft,
+    NudgeRight,
+    NudgeUp,
+    NudgeDown,
+    NudgeLeftFar,
+    NudgeRightFar,
+    NudgeUpFar,
+    NudgeDownFar,
 }
 
 const NONE: Modifiers = Modifiers::NONE;
@@ -97,6 +106,14 @@ pub const GROUPS: [(&str, &[Row]); 6] = [
             (Action::PastePaint, "Paste it on a new layer", CTRL, Key::V),
             (Action::Apply, "Put down what is moved", NONE, Key::Enter),
             (Action::Cancel, "Cancel the move", NONE, Key::Escape),
+            (Action::NudgeLeft, "Move left by a step", NONE, Key::ArrowLeft),
+            (Action::NudgeRight, "Move right by a step", NONE, Key::ArrowRight),
+            (Action::NudgeUp, "Move up by a step", NONE, Key::ArrowUp),
+            (Action::NudgeDown, "Move down by a step", NONE, Key::ArrowDown),
+            (Action::NudgeLeftFar, "Move left by ten steps", SHIFT, Key::ArrowLeft),
+            (Action::NudgeRightFar, "Move right by ten steps", SHIFT, Key::ArrowRight),
+            (Action::NudgeUpFar, "Move up by ten steps", SHIFT, Key::ArrowUp),
+            (Action::NudgeDownFar, "Move down by ten steps", SHIFT, Key::ArrowDown),
         ],
     ),
     (
@@ -149,6 +166,22 @@ fn all() -> impl Iterator<Item = &'static Row> {
 }
 
 impl Action {
+    /// How many steps to the right and down it moves what is in hand.
+    pub fn nudge(self) -> Option<Vec2> {
+        let (way, steps) = match self {
+            Self::NudgeLeft => (Vec2::NEG_X, 1.0),
+            Self::NudgeRight => (Vec2::X, 1.0),
+            Self::NudgeUp => (Vec2::NEG_Y, 1.0),
+            Self::NudgeDown => (Vec2::Y, 1.0),
+            Self::NudgeLeftFar => (Vec2::NEG_X, 10.0),
+            Self::NudgeRightFar => (Vec2::X, 10.0),
+            Self::NudgeUpFar => (Vec2::NEG_Y, 10.0),
+            Self::NudgeDownFar => (Vec2::Y, 10.0),
+            _ => return None,
+        };
+        Some(way * steps)
+    }
+
     pub fn of_tool(kind: Kind) -> Self {
         match kind {
             Kind::Brush => Self::Brush,

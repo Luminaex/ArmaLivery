@@ -10,7 +10,7 @@ The left button paints: in the 3D view across every texture slot under the brush
 | **B** | Brush. **[** and **]** change its size, and so does **Alt** with a drag of the right button to the side; there are also hardness, opacity, smoothing and **Mirror** (**H**) |
 | **E** | Eraser, on the chosen layer |
 | **S** | Clone: **Alt**+click where to copy from, then paint |
-| **G** | Fill: a whole UV island, or the part of it with a similar colour |
+| **G** | Fill: a single triangle, a whole UV island, or the part of it with a similar colour |
 | **I** | Eyedropper (or **Alt**+click with any tool but Clone) |
 | **M** | Select by rectangle, lasso, UV island, triangle or colour. With **Island**, click parts one by one to add them, and click one again to take it out. **Triangle** does the same with [single triangles](#single-triangles). With the others **Shift** adds and **Alt** subtracts; **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layers |
 | **T** | Transform: move, scale, turn or flip. **Enter** puts it down, **Esc** cancels |
@@ -49,10 +49,14 @@ layer to change, move, turn, scale or flip it. **Another** puts the next one dow
 it into ordinary paint.
 A click in the UV view lays it flat on that texture.
 
-Drag it, or its corners and knob. A click anywhere else, on the model or beside it, only lets go of it: nothing moves, and
+Drag it, or its corners, sides and knob. A click anywhere else, on the model or beside it, only lets go of it: nothing moves, and
 nothing new is placed by that click. After that a click on a text or picture takes hold of it, and with Text or Picture a click
 on a free place puts the next one there. **Ctrl**+click brings what you have in hand to the pointer, also from one view to the
 other. Transform treats paint in the same way: a click beside the box leaves the paint where it is now.
+
+**Resizing.** A corner keeps the shape and the opposite corner stays where it is; with **Shift** it stretches freely. A side
+stretches one way. With **Alt** the middle stays instead, as it always does when several texts and pictures are chosen. The
+**arrow keys** move what is in hand by one texel in the UV view or a centimetre on the model, and by ten with **Shift**.
 
 **Snapping.** What you drag catches where it is straight, and a pink line shows by what. Hold **Ctrl** while dragging to move
 freely.
@@ -66,14 +70,16 @@ freely.
   catches at other middles.
 - Scaling also catches at the width or height of the panel in the UV view, and at the size of another text or picture in both
   views.
+- Moving also catches where the gaps between texts and pictures in a row or a column become the same, and shows both gaps.
 - Turning catches every 15° and where it is level with the vehicle, also on panels that lie turned on the texture. On a roof there
   is no level, and it catches along and across the vehicle. In the UV view this needs a fairly flat part: on a strong curve only
   the 15° steps are left. With **Shift** it turns only in steps of 15°.
 
-**Fit panel** and **Fit texture** stretch a picture to fill the upright rectangle around the UV panel under its middle, or the whole
-texture. They do not keep its proportions, and turn a picture that leans to the nearest quarter turn. They work on one picture that
-lies flat in the UV view; **Ctrl**+click there brings one from the 3D view. It stays stretched whatever you do with it: to go back,
-undo it or choose the picture's file again. A panel that runs over the border of the texture is only filled up to there. Projects
+**Fit panel** and **Fit texture** make a picture as large as fits into the upright rectangle around the UV panel under its middle,
+or into the whole texture. It keeps its own proportions; drag a side to stretch it. They turn a picture that leans to the nearest quarter turn. They work on one picture.
+**Fit panel** also takes one from the 3D view and lays it flat on the texture under its middle, so it no longer runs on to
+other panels; **Fit texture** needs it flat already, which **Ctrl**+click in the UV view does. A stretched picture stays stretched
+whatever you do with it: to go back, undo it, press a fit button or choose the picture's file again. Projects
 saved in ArmaLivery 0.1.4 do not open in 0.1.3 or older.
 
 Dragged over a seam or an edge, paint follows the surface. Where less than half of it would find a place it stays at the last one
@@ -208,6 +214,10 @@ again, with its paint; undo does not bring that back. Vehicles without plates do
 **Parts** opens or hides doors, hatches, ramps and the like, where the model can move them. A hidden part gets no paint. The
 export does not depend on it, and it is not saved. On uniforms, **Backpack** puts on the backpack you opened last, to show
 what it covers.
+
+Under **Extras** in the same menu are the things a vehicle can be fitted with or without, as in the virtual garage:
+light bars, bumpers, doors, benches and the like, where the vehicle has them. Untick one to take it off; **Reset** puts
+everything back as the vehicle was opened. This changes only what you see and paint, not the vehicle in the game.
 
 ## Share what you made
 

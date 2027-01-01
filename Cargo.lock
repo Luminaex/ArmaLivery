@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a3-formats"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rust-lzo1x",
  "texpresso",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "armalivery"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "a3-formats",
  "anyhow",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "paint-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "glam",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "paint-ui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "bytemuck",

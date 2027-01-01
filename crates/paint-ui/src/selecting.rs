@@ -60,6 +60,8 @@ pub struct Sight<'a> {
     pub worn: Option<&'a Worn>,
     /// Turns only go in steps.
     pub snap: bool,
+    /// Alt: what is resized keeps its middle.
+    pub is_centred: bool,
     /// Nothing catches where it is straight.
     pub is_free: bool,
 }

@@ -16,8 +16,8 @@ ArmaLivery is a Windows program that opens anything in your own copy of Arma 3 t
 straight onto the model. A stroke runs over every panel and texture under the brush, with the flat texture beside it.
 
 There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. They snap to
-panel edges, to each other and to straight angles while you drag them, and a picture can be stretched to fill a panel or the
-whole texture. Paint on a placed picture, or cut parts such as its background out of it. Choose several layers, texts or pictures
+panel edges, to each other and to straight angles while you drag them, and a picture can be fitted to a panel or the whole
+texture. Paint on a placed picture, or cut parts such as its background out of it. Choose several layers, texts or pictures
 and change them together, and keep several vehicles open in tabs. **Send to game** shows everything that is open in the running
 game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 

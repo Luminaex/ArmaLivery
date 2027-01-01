@@ -17,6 +17,10 @@ The generator for jitter in crates/paint-core/src/random.rs and the chalk, spong
 crates/paint-core/src/tip.rs are adapted from PhotoCraft (crates/paint/src/rng.rs and procedural.rs), under the same
 copyright and licences.
 
+Resizing from the opposite corner, and catching where gaps are equal, in crates/paint-ui/src/transforming.rs and
+snapping.rs follow PhotoCraft's craft-libs (crates/behavior/src/geometry), Copyright (c) 2026 ArtCraft Team and the
+craft-libs contributors, licensed under MIT OR Apache-2.0.
+
 The icons are Phosphor (github.com/phosphor-icons/core), Copyright (c) 2023 Phosphor Icons, MIT licensed, as packaged by
 the egui-phosphor crate.
 

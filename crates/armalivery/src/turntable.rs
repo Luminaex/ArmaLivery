@@ -15,9 +15,9 @@ use crate::vehicle::Vehicle;
 use crate::whole_file;
 
 pub const SIZE: [u32; 2] = [800, 500];
-pub const FRAMES: usize = 90;
+pub const FRAMES: usize = 135;
 /// Hundredths of a second for each frame. Many programs slow down anything below 2.
-pub const DELAY: u16 = 5;
+pub const DELAY: u16 = 3;
 /// How far apart, from darkest to lightest, neighbouring pixels are pushed to hide the steps between the few colours.
 const DITHER: f32 = 10.0;
 

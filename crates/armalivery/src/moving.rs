@@ -35,6 +35,8 @@ pub enum PartKind {
     Drawer,
     Lid,
     Side,
+    /// A part that is there or not, such as a light bar. It holds the state in which it is there.
+    Extra(PartState),
 }
 
 /// How a model's bones move with its parts.
@@ -110,6 +112,7 @@ impl PartKind {
             Self::Drawer => "drawer",
             Self::Lid => "lid",
             Self::Side => "side",
+            Self::Extra(_) => "extra",
         }
     }
 
@@ -127,17 +130,21 @@ impl PartKind {
 
 impl Rig {
     /// `centre`: where the origin of the animations' axes lies. `start`: the value of a source or animation on a freshly
-    /// spawned vehicle.
+    /// spawned vehicle. `extras`: the names of the sources of parts that are there or not, by source in lower case.
     pub fn new(
         animations: &[Animation],
         parents: Vec<Option<usize>>,
         centre: Vec3,
         is_aircraft: bool,
         start: impl Fn(&Animation) -> f32,
+        extras: &BTreeMap<String, String>,
     ) -> Self {
         let mut found: Vec<(String, PartKind, Vec<&Animation>)> = Vec::new();
         for animation in animations {
             let Some(kind) = PartKind::of(animation, is_aircraft) else { continue };
+            if extra_of(animation, extras).is_some() {
+                continue;
+            }
             let source = animation.source.to_lowercase();
             match found.iter_mut().find(|(other, ..)| *other == source) {
                 Some((_, _, all)) => all.push(animation),
@@ -156,6 +163,21 @@ impl Rig {
             is_new
         });
 
+        // after the moving parts, by their names
+        let mut others: BTreeMap<(&str, String), Vec<&Animation>> = BTreeMap::new();
+        for animation in animations {
+            if let Some((source, name)) = extra_of(animation, extras) {
+                others.entry((name, source)).or_default().push(animation);
+            }
+        }
+        // which of the two states it is there in is found out below
+        let extra = PartKind::Extra(PartState::Open);
+        let mut names: Vec<&str> = vec![""; found.len()];
+        for ((name, source), all) in others {
+            names.push(name);
+            found.push((source, extra, all));
+        }
+
         let count = parents.len();
         let mut moves: Vec<Vec<BoneMove>> = (0..count).map(|_| Vec::new()).collect();
         let mut own_uses: Vec<Vec<PartUse>> = vec![Vec::new(); count];
@@ -164,7 +186,12 @@ impl Rig {
             let limits = all.iter().flat_map(|animation| [animation.min_value, animation.max_value]);
             let far = limits.fold(0.0, f32::max);
             let is_reversed = source.contains(CABIN);
-            let values = if is_reversed { [far, 0.0] } else { [0.0, far] };
+            let values = match kind {
+                // the two phases that a script gives such a source
+                PartKind::Extra(_) => [0.0, 1.0],
+                _ if is_reversed => [far, 0.0],
+                _ => [0.0, far],
+            };
             for animation in all {
                 let uses = &mut own_uses[animation.bone];
                 let hidden = values.map(|value| hides(animation, value));
@@ -178,11 +205,20 @@ impl Rig {
                     moves[animation.bone].push(BoneMove { part, to });
                 }
             }
+            let is_extra = matches!(kind, PartKind::Extra(_));
+            let far = if is_extra { 1.0 } else { far };
             let is_open = !is_reversed && all.iter().any(|animation| start(animation) >= 0.5 * far);
             let start = if is_open { PartState::Open } else { PartState::Closed };
-            let role = ROLES.iter().find(|role| source.contains(*role));
-            let name = role.map(|role| format!("{role}'s {}", kind.label())).unwrap_or_default();
-            parts.push(MovingPart { name, kind: *kind, start });
+            let (name, kind) = if is_extra {
+                let hides_at = |state: usize| all.iter().any(|animation| hides(animation, values[state]));
+                // where one thing takes the place of another, it is as a script's phase 1
+                let is_there = if hides_at(1) && !hides_at(0) { PartState::Closed } else { PartState::Open };
+                (thing(names[part]), PartKind::Extra(is_there))
+            } else {
+                let role = ROLES.iter().find(|role| source.contains(*role));
+                (role.map(|role| format!("{role}'s {}", kind.label())).unwrap_or_default(), *kind)
+            };
+            parts.push(MovingPart { name, kind, start });
         }
         let uses = (0..count).map(|bone| {
             let mut out: Vec<PartUse> = Vec::new();
@@ -204,8 +240,14 @@ impl Rig {
     }
 
     /// Whether the animation is one of a part's, which then sees to it.
-    pub fn has(animation: &Animation, is_aircraft: bool) -> bool {
-        PartKind::of(animation, is_aircraft).is_some()
+    pub fn has(animation: &Animation, is_aircraft: bool, extras: &BTreeMap<String, String>) -> bool {
+        PartKind::of(animation, is_aircraft).is_some() || extra_of(animation, extras).is_some()
+    }
+
+    /// How each of the extras is at first; they are the last of the parts.
+    pub fn extra_starts(&self) -> Vec<PartState> {
+        let extras = self.parts.iter().filter(|part| matches!(part.kind, PartKind::Extra(_)));
+        extras.map(|part| part.start).collect()
     }
 
     pub fn start(&self) -> Vec<PartState> {
@@ -272,6 +314,21 @@ impl Rig {
         let places: Vec<(Vec3, Vec3)> = places.into_values().collect();
         name(&mut rig.parts, &places, middle, size);
     }
+}
+
+/// The extra that an animation shows or hides, and its name. The config names it by the animation or by the source, as
+/// for the value it starts at.
+fn extra_of<'a>(animation: &Animation, extras: &'a BTreeMap<String, String>) -> Option<(String, &'a str)> {
+    let Effect::Hide { .. } = animation.effect else { return None };
+    let found = |key: &str| extras.get_key_value(&key.to_lowercase());
+    found(&animation.name).or(found(&animation.source)).map(|(key, name)| (key.clone(), name.as_str()))
+}
+
+/// The game words many of its extras as what to do to be rid of them; a tickbox says what is there.
+fn thing(name: &str) -> String {
+    let thing = name.strip_prefix("Hide ").unwrap_or(name);
+    let mut letters = thing.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 /// `places`: the box around each part. `middle` and `size`: those of the model.
@@ -383,9 +440,38 @@ mod tests {
             animation("lever", "gear", 0, turn(1.0)),
             animation("damaged", "damage", 1, turn(1.0)),
         ];
-        Rig::new(&animations, vec![None, Some(0), Some(1), Some(0)], Vec3::ZERO, false, |a| {
-            if a.name == "hatch" { 1.0 } else { 0.0 }
-        })
+        Rig::new(
+            &animations,
+            vec![None, Some(0), Some(1), Some(0)],
+            Vec3::ZERO,
+            false,
+            |a| {
+                if a.name == "hatch" { 1.0 } else { 0.0 }
+            },
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn an_extra_is_a_part_that_is_there_or_not() {
+        let hide = |bone, source: &str| Animation {
+            name: source.into(),
+            source: "proxy".into(),
+            bone,
+            min_value: 0.0,
+            max_value: 1.0,
+            effect: Effect::Hide { hide_value: 0.5, unhide_value: 0.0 },
+        };
+        let animations = [hide(0, "LightBar"), hide(1, "unnamed")];
+        let extras = BTreeMap::from([("lightbar".to_owned(), "Hide light bar".to_owned())]);
+        let rig = Rig::new(&animations, vec![None; 2], Vec3::ZERO, false, |_| 0.0, &extras);
+        assert_eq!(rig.parts.len(), 1);
+        let part = &rig.parts[0];
+        // its phase 1 hides it, so it is there at first, which counts as closed
+        assert_eq!((part.name.as_str(), part.start), ("Light bar", PartState::Closed));
+        assert_eq!(part.kind, PartKind::Extra(PartState::Closed));
+        assert_eq!(rig.uses(0), [PartUse { part: 0, hidden: [false, true] }]);
+        assert!(rig.uses(1).is_empty());
     }
 
     #[test]

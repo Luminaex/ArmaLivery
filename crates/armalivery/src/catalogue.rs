@@ -237,7 +237,7 @@ impl Catalogue {
     }
 
     /// What a config calls something, in English.
-    fn text(&self, value: &str) -> String {
+    pub(crate) fn text(&self, value: &str) -> String {
         match value.strip_prefix('$') {
             Some(key) => self.texts.get(&key.to_lowercase()).map_or(key, String::as_str).to_owned(),
             None => value.to_owned(),
@@ -415,6 +415,28 @@ impl<'a> ClassConfig<'a> {
         let ancestors: HashSet<&str> = self.chain.iter().map(|(name, _)| name.as_str()).collect();
         let found = BASE_CLASSES.iter().find(|(base, _)| ancestors.contains(base));
         found.map_or(Category::Object, |&(_, category)| category)
+    }
+
+    /// The parts that the class can be fitted with or without, as in the virtual garage, such as light bars and bumpers: the
+    /// name of the animation or its source in lower case and its name as the config has it. They are the sources with a name to show and those
+    /// of `animationList`.
+    pub fn extras(&self) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        let list = self.value("animationlist").and_then(Value::as_array).unwrap_or_default();
+        for pair in list.as_chunks::<2>().0 {
+            if let [Value::Text(name), _] = pair {
+                found.insert(name.to_lowercase(), name.to_string());
+            }
+        }
+        for (_, class) in self.chain.iter().rev() {
+            for (name, source) in class.class("animationsources").into_iter().flat_map(Class::classes) {
+                let shown = source.value("displayname").and_then(Value::as_text).filter(|shown| !shown.is_empty());
+                if let Some(shown) = shown {
+                    found.insert(name.to_lowercase(), shown.to_owned());
+                }
+            }
+        }
+        found
     }
 
     /// The value that drives an animation on a freshly spawned vehicle of this class.

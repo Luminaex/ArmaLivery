@@ -376,7 +376,7 @@ impl HeldPart {
         let [min, max] = self.part.bounds();
         let middle = (min + max) / 2.0;
         let to_middle = there(middle);
-        if to.turn == 0.0 && to.scale == 1.0 {
+        if to.turn == 0.0 && to.scale == 1.0 && to.is_unstretched() {
             // by whole pixels, which keeps every colour
             let flip = Vec2::from(to.flips.map(|is_flipped| if is_flipped { -1.0 } else { 1.0 }));
             return Affine2::from_mat2_translation(Mat2::from_diagonal(flip), (to_middle - flip * middle).round());

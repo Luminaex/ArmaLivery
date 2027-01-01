@@ -3,7 +3,7 @@
 //! Axes: the model file has +x left, +y up, +z rear (left-handed). Views use +x right, +y up, +z rear (right-handed), so
 //! only x changes sign and nothing is mirrored on screen. UVs run from the top left of the texture.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
 use a3_formats::odol::{self, Lod};
@@ -72,21 +72,23 @@ impl Mesh {
         let parents: Vec<_> = model.bones.iter().map(|b| bone_index.get(&b.parent.to_lowercase()).copied()).collect();
         let is_aircraft = matches!(object.category, Category::Helicopter | Category::Plane);
         let start = config.start_value();
-        // the moving parts see to their own
-        let others = model.animations.iter().filter(|animation| !Rig::has(animation, is_aircraft));
+        let subject = object.category.subject();
+        let mut extras = if subject == Subject::Vehicle { config.extras() } else { BTreeMap::new() };
+        extras.values_mut().for_each(|name| *name = catalogue.text(name));
+        // the parts see to their own
+        let others = model.animations.iter().filter(|animation| !Rig::has(animation, is_aircraft, &extras));
         let hidden_bones = hidden_bones(others, &parents, &start);
         let hidden_vertices: Vec<bool> =
             lod.main_bones.iter().map(|bone| bone.is_some_and(|bone| hidden_bones.contains(&bone))).collect();
 
         let (mut selections, mut textures) = (config.hidden_selections(), config.hidden_selection_textures());
-        let subject = object.category.subject();
         let has_logo_plates = subject == Subject::Vehicle && has_logo_plates(&lod, &selections);
         if has_logo_plates && with_logo {
             textures.truncate(selections.len()); // some classes have more textures than slots
             selections.push(SQUAD_LOGO.into());
         }
         let rig = match subject {
-            Subject::Vehicle => Rig::new(&model.animations, parents, model.centre.into(), is_aircraft, &start),
+            Subject::Vehicle => Rig::new(&model.animations, parents, model.centre.into(), is_aircraft, &start, &extras),
             Subject::Uniform | Subject::Backpack => Rig::default(),
         };
         let mut mesh =

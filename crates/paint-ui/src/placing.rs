@@ -160,9 +160,8 @@ impl PlacedBox {
     /// Where it goes when paint takes it along. `linear`: how ways change there. `about`: the middle of the paint.
     pub fn carried(&self, scene: &Scene<'_>, slot: Option<usize>, centre: Vec3, linear: Mat3, about: Vec3) -> Self {
         let determinant = linear.determinant();
-        let scale = determinant.abs().cbrt();
         let axes = linear * self.lie.axes();
-        let mut out = self.scaled(scale);
+        let mut out = self.resized(Vec2::new(axes.x_axis.length(), axes.y_axis.length()), Vec2::ZERO);
         out.lie = Lie { slot, centre, facing: axes.z_axis.normalize(), ..out.lie };
         // flipped paint is turned the other way round, which left and right show
         out.lie.flips[0] ^= determinant < 0.0;
@@ -368,10 +367,19 @@ impl Held for PlacedBox {
         Self { lie: Lie { turn, ..self.lie }, ..*self }
     }
 
-    fn scaled(&self, factor: f32) -> Self {
-        let size = self.lie.size * factor;
+    fn resized(&self, factor: Vec2, anchor: Vec2) -> Self {
+        let size = self.lie.size * factor.y;
         let size = if self.lie.slot.is_some() { size.max(1.0) } else { size.clamp(*SIZES.start(), *SIZES.end()) };
-        Self { lie: Lie { size, ..self.lie }, ..*self }
+        // the width changes by as much as was asked, whatever the height may be
+        let stretch = (self.lie.stretch * factor.x * self.lie.size / size).clamp(0.02, 50.0);
+        let extent = self.extent * Vec2::new(stretch / self.lie.stretch, 1.0);
+        let shift = anchor * (self.extent * self.lie.size - extent * size) / 2.0;
+        let centre = self.lie.centre + self.lie.axes() * shift.extend(0.0);
+        Self { lie: Lie { size, stretch, centre, ..self.lie }, extent, ..*self }
+    }
+
+    fn settled(self, scene: &Scene<'_>) -> Self {
+        self.dropped(scene, self.lie.centre)
     }
 
     fn corners(&self) -> [Vec3; 4] {
@@ -386,14 +394,13 @@ impl Held for PlacedBox {
     }
 }
 
-/// How something lies that is stretched to fill an upright rectangle of its texture. What leans turns to the nearest quarter
-/// turn, as it could not fill it otherwise.
+/// How something lies that is as large as fits into an upright rectangle of its texture, in its own proportions. What leans
+/// turns to the nearest quarter turn.
 pub fn filling(object: &Placed, [min, max]: [Vec2; 2]) -> Lie {
     let quarters = (object.lie.turn / FRAC_PI_2).round();
     let sides = if quarters as i32 % 2 == 0 { max - min } else { (max - min).yx() };
-    let size = sides.y / object.extent.y;
-    let stretch = sides.x / (object.extent.x * size);
-    Lie { centre: min.midpoint(max).extend(0.0), turn: quarters * FRAC_PI_2, size, stretch, ..object.lie }
+    let size = (sides / object.extent).min_element();
+    Lie { centre: min.midpoint(max).extend(0.0), turn: quarters * FRAC_PI_2, size, stretch: 1.0, ..object.lie }
 }
 
 /// What another text or picture, that is chosen together with one, becomes when that one changes from `old` to `new`. Its

@@ -71,7 +71,10 @@ pub struct Placement {
     lie: Mat3,
     /// Clockwise, in radians.
     pub turn: f32,
+    /// Of the height of the box.
     pub scale: f32,
+    /// Of its width, in multiples of that.
+    stretch: f32,
     /// Left and right, and top and bottom.
     pub flips: [bool; 2],
     /// It stays in the plane that it lies in, as a part of a picture does.
@@ -92,6 +95,8 @@ pub struct Handles {
 pub enum Under {
     Knob,
     Corner,
+    /// The middle of a side: 0 top, 1 right, 2 bottom, 3 left.
+    Side(u8),
     Inside,
     Nothing,
 }
@@ -109,7 +114,17 @@ pub trait Held: Copy {
     fn moved(&self, scene: &Scene<'_>, grabbed: (Vec3, Vec3), to: (Vec3, Vec3)) -> Self;
     fn turn(&self) -> f32;
     fn turned(&self, turn: f32) -> Self;
-    fn scaled(&self, factor: f32) -> Self;
+    /// Its width and height times `factor`, while the place `anchor` of the box stays where it is: (0, 0) is its middle,
+    /// (-1, -1) its top left corner and (1, 1) its bottom right one.
+    fn resized(&self, factor: Vec2, anchor: Vec2) -> Self;
+    /// As large again, about its middle.
+    fn scaled(&self, factor: f32) -> Self {
+        self.resized(Vec2::splat(factor), Vec2::ZERO)
+    }
+    /// Down on the surface again, after its middle was moved in its plane.
+    fn settled(self, _: &Scene<'_>) -> Self {
+        self
+    }
     /// The box, clockwise from the top left corner.
     fn corners(&self) -> [Vec3; 4];
     /// Moved within the plane of its target.
@@ -159,8 +174,13 @@ pub enum Grip<P> {
     },
     Scale {
         start: P,
-        middle: Vec2,
+        /// The box on the view when it was taken hold of.
+        corners: [Vec2; 4],
+        /// The handle that is held, as `anchor` of [`Held::resized`].
+        handle: Vec2,
         pressed: Vec2,
+        /// About its middle whatever is held: others go along with it.
+        is_centred: bool,
     },
 }
 
@@ -202,8 +222,8 @@ impl Placement {
     fn new(target: Target, source: Option<usize>, frame: Frame) -> Self {
         let (from, to) = (frame.centre, frame.centre);
         let touches = from;
-        let (lie, turn, scale, flips) = (Mat3::IDENTITY, 0.0, 1.0, [false; 2]);
-        Self { target, source, frame, from, to, touches, lie, turn, scale, flips, is_flat: false }
+        let (lie, turn, scale, stretch, flips) = (Mat3::IDENTITY, 0.0, 1.0, 1.0, [false; 2]);
+        Self { target, source, frame, from, to, touches, lie, turn, scale, stretch, flips, is_flat: false }
     }
 
     /// Of a part of a picture that lies there. `centre`, `half`: the part's middle and half of its sides.
@@ -220,7 +240,22 @@ impl Placement {
         let turn = Mat3::from_cols(Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0), Vec3::Z);
         let [right, down] = self.flips.map(|is_flipped| if is_flipped { -1.0 } else { 1.0 });
         let flip = Mat3::from_diagonal(Vec3::new(right, down, 1.0));
-        self.lie * self.frame.axes * turn * flip * self.frame.axes.transpose() * self.scale
+        let size = Mat3::from_diagonal(Vec3::new(self.stretch, 1.0, self.stretch.sqrt()) * self.scale);
+        self.lie * self.frame.axes * turn * flip * size * self.frame.axes.transpose()
+    }
+
+    pub fn is_unstretched(&self) -> bool {
+        self.stretch == 1.0
+    }
+
+    /// The larger of how many times as wide and as high it is.
+    fn largest(&self) -> f32 {
+        self.scale * self.stretch.max(1.0)
+    }
+
+    /// Moved by so much along the right and down directions of its box: texels on a texture, metres on the model.
+    pub fn nudged(&mut self, way: Vec2) {
+        self.to += self.frame.axes * way.extend(0.0);
     }
 
     pub fn there(&self, place: Vec3) -> Vec3 {
@@ -247,7 +282,8 @@ impl Placement {
     /// Per slot the side of the squares of texels that are looked up at once. If it need not be `exact`, large paint on the
     /// model is looked up more roughly, to keep up with the pointer: as much so as each slot's own texture needs.
     fn sides(&self, scene: &Scene<'_>, exact: bool) -> Vec<usize> {
-        let area = (self.frame.max - self.frame.min).truncate().element_product() * self.scale * self.scale;
+        let size = (self.frame.max - self.frame.min).truncate().element_product();
+        let area = size * self.scale * self.scale * self.stretch;
         let side = |slot: &crate::model::SlotLayout| {
             let texels = area * slot.density.unwrap_or(0.0).powi(2);
             match texels / QUICK_TEXELS {
@@ -276,7 +312,7 @@ impl Placement {
         match (self.target, self.source) {
             (Target::Texture(shown), Some(slot)) => {
                 let (min, max) = (min - 1.0, max + 1.0); // smooth edges
-                let radius = min.length().max(max.length()) * self.scale;
+                let radius = min.length().max(max.length()) * self.largest();
                 let densities = vec![1.0 / self.scale; scene.model.slots.len()];
                 let triangles = [2 * shown, 2 * shown + 1];
                 spots(textures, &triangles, self.there(centre), radius, &densities, sides, |place, _, _| {
@@ -303,7 +339,7 @@ impl Placement {
                 let deepest = deepest.map(|corner| bent(corner.extend(0.0))).into_iter().fold(0.0, f32::max);
                 let min = min.with_z(min.z - deepest);
                 let middle = self.there(centre + axes * ((min + max) / 2.0));
-                let radius = min.distance(max) / 2.0 * self.scale;
+                let radius = min.distance(max) / 2.0 * self.largest();
                 let density = |slot: &crate::model::SlotLayout| slot.density.unwrap_or(0.0) / self.scale;
                 let densities: Vec<_> = scene.model.slots.iter().map(density).collect();
                 let triangles = scene.triangles(middle, radius);
@@ -345,7 +381,7 @@ impl Held for Placement {
     }
 
     fn breadth(&self) -> f32 {
-        (self.frame.max - self.frame.min).truncate().min_element() * self.scale
+        ((self.frame.max - self.frame.min).truncate() * Vec2::new(self.stretch, 1.0)).min_element() * self.scale
     }
 
     fn about_middle(&self) -> Self {
@@ -372,8 +408,18 @@ impl Held for Placement {
         Self { turn, ..*self }
     }
 
-    fn scaled(&self, factor: f32) -> Self {
-        Self { scale: (self.scale * factor).clamp(*SCALES.start(), *SCALES.end()), ..*self }
+    fn resized(&self, factor: Vec2, anchor: Vec2) -> Self {
+        let within = |size: f32| size.clamp(*SCALES.start(), *SCALES.end());
+        let (width, height) = (within(self.scale * self.stretch * factor.x), within(self.scale * factor.y));
+        let mut out = Self { scale: height, stretch: width / height, ..*self };
+        if anchor != Vec2::ZERO {
+            // what lies at the anchor stays there
+            let Frame { centre, axes, min, max } = self.frame;
+            let place = (min + max).truncate() / 2.0 + anchor * (max - min).truncate() / 2.0;
+            out.from = centre + axes * place.extend(0.0);
+            out.to = self.there(out.from);
+        }
+        out
     }
 
     fn corners(&self) -> [Vec3; 4] {
@@ -384,9 +430,21 @@ impl Held for Placement {
 
     fn shifted(&self, way: Vec3) -> Self {
         // by whole texels, which keeps every colour, unless that is lost anyway
-        let way = if self.scale == 1.0 { way.round() } else { way };
+        let way = if self.scale == 1.0 && self.stretch == 1.0 { way.round() } else { way };
         Self { to: self.to + way, ..*self }
     }
+}
+
+/// The corners and the middles of the sides, as places of the box for [`Held::resized`].
+const CORNERS: [Vec2; 4] = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)];
+const SIDES: [Vec2; 4] = [Vec2::new(0.0, -1.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0)];
+
+/// Where a point of the view is in a box, as the anchor of [`Held::resized`] says places.
+fn within(corners: [Vec2; 4], at: Vec2) -> Vec2 {
+    let (across, down) = ((corners[1] - corners[0]) / 2.0, (corners[3] - corners[0]) / 2.0);
+    let middle = (corners[0] + corners[2]) / 2.0;
+    let found = glam::Mat2::from_cols(across, down).inverse() * (at - middle);
+    if found.is_finite() { found } else { Vec2::ZERO }
 }
 
 impl Handles {
@@ -398,6 +456,14 @@ impl Handles {
         let top = (corners[0] + corners[1]) / 2.0;
         let knob = top + (top - middle).try_normalize().unwrap_or(Vec2::NEG_Y) * KNOB;
         Some(Self { corners, knob, middle })
+    }
+
+    /// The middles of the sides that are long enough to have a handle, with their numbers.
+    pub fn sides(&self) -> impl Iterator<Item = (u8, Vec2)> {
+        (0..4_u8).filter_map(|side| {
+            let [a, b] = [side, side + 1].map(|corner| self.corners[usize::from(corner % 4)]);
+            (a.distance(b) >= 4.0 * CATCH).then_some((side, a.midpoint(b)))
+        })
     }
 
     fn holds(&self, at: Vec2) -> bool {
@@ -415,6 +481,8 @@ impl Handles {
             Under::Knob
         } else if self.corners.iter().any(|corner| corner.distance(at) <= catch) {
             Under::Corner
+        } else if let Some((side, _)) = self.sides().find(|(_, middle)| middle.distance(at) <= catch) {
+            Under::Side(side)
         } else if self.holds(at) {
             Under::Inside
         } else {
@@ -425,9 +493,18 @@ impl Handles {
     /// What the pointer takes hold of; `None` beside the box. `place`: as for [`Grip::Move`].
     pub fn grip<P: Held>(&self, start: P, at: Vec2, place: Option<(Vec3, Vec3)>) -> Option<Grip<P>> {
         let middle = self.middle;
+        let scale = |handle| {
+            let (start, corners) = (start.about_middle(), self.corners);
+            Some(Grip::Scale { start, corners, handle, pressed: at, is_centred: false })
+        };
         match self.under(at) {
             Under::Knob => Some(Grip::Turn { start: start.about_middle(), middle, pressed: at }),
-            Under::Corner => Some(Grip::Scale { start: start.about_middle(), middle, pressed: at }),
+            Under::Corner => {
+                let nearest =
+                    (0..4).min_by(|&a, &b| self.corners[a].distance(at).total_cmp(&self.corners[b].distance(at)));
+                scale(CORNERS[nearest.unwrap_or(0)])
+            }
+            Under::Side(side) => scale(SIDES[usize::from(side)]),
             Under::Inside => Some(Grip::Move { start, grabbed: place }),
             Under::Nothing => None,
         }
@@ -446,6 +523,13 @@ impl<P: Held> Grip<P> {
         *start
     }
 
+    /// Others go along with it, so it is resized about its middle.
+    pub fn keep_middle(&mut self) {
+        if let Self::Scale { is_centred, .. } = self {
+            *is_centred = true;
+        }
+    }
+
     /// Follows the pointer, and catches where it is straight. `None` while there is nothing to follow it with.
     pub fn drag(&mut self, snapping: &Snapping<'_>, at: Vec2, place: Option<Place>) -> Option<(P, Vec<Guide>)> {
         let scene = snapping.scene;
@@ -458,8 +542,30 @@ impl<P: Held> Grip<P> {
                 let turn = start.turn() + (at - *middle).to_angle() - (*pressed - *middle).to_angle();
                 Some(snapping.turned(start, turn - (turn / TAU).round() * TAU, at.distance(*middle)))
             }
-            Self::Scale { start, middle, pressed } => {
-                Some(snapping.scaled(start, at.distance(*middle) / pressed.distance(*middle).max(1.0)))
+            Self::Scale { start, corners, handle, pressed, is_centred } => {
+                let sight = snapping.sight;
+                // the opposite corner or side stays, or the middle
+                let anchor = if sight.is_centred || *is_centred { Vec2::ZERO } else { -*handle };
+                let held = [handle.x != 0.0, handle.y != 0.0];
+                // a corner keeps the shape, unless Shift is held
+                let is_linked = held == [true; 2] && !sight.snap;
+                let (now, before) = (within(*corners, at), within(*corners, *pressed));
+                let factor = if is_linked {
+                    let [a, b, c, d] = *corners;
+                    let on_view = |place: Vec2| {
+                        a.lerp(b, (place.x + 1.0) / 2.0).lerp(d.lerp(c, (place.x + 1.0) / 2.0), (place.y + 1.0) / 2.0)
+                    };
+                    let pivot = on_view(anchor);
+                    Vec2::splat(at.distance(pivot) / pressed.distance(pivot).max(1.0))
+                } else {
+                    let along = |axis: usize| {
+                        let (now, before) = (now[axis] - anchor[axis], before[axis] - anchor[axis]);
+                        // it does not turn inside out
+                        if held[axis] && before.abs() > 1e-3 { (now / before).max(0.01) } else { 1.0 }
+                    };
+                    Vec2::new(along(0), along(1))
+                };
+                Some(snapping.scaled(start, factor, anchor, held, is_linked))
             }
         }
     }
@@ -599,6 +705,7 @@ impl Transforming {
         };
         if let Some(old) = self.placement {
             (placement.turn, placement.scale, placement.flips) = (old.turn, old.scale, old.flips);
+            placement.stretch = old.stretch;
         }
         Ok(placement)
     }
@@ -860,7 +967,15 @@ mod tests {
     fn sight() -> Sight<'static> {
         let projection = Mat4::from_translation(Vec3::new(-1.0, 1.0, 0.0))
             * Mat4::from_scale(Vec3::new(2.0 / 400.0, -2.0 / 200.0, 1.0));
-        Sight { projection, half: Vec2::new(200.0, 100.0), eye: None, worn: None, snap: false, is_free: false }
+        Sight {
+            projection,
+            half: Vec2::new(200.0, 100.0),
+            eye: None,
+            worn: None,
+            snap: false,
+            is_centred: false,
+            is_free: false,
+        }
     }
 
     #[test]

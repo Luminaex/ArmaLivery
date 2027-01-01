@@ -29,6 +29,7 @@ use crate::local_data::Places;
 use crate::log::{Log, Seen};
 use crate::mesh::{PartState, SQUAD_LOGO, Slot};
 use crate::model::{Display, Worn};
+use crate::moving::PartKind;
 use crate::open::Open;
 use crate::palettes::Palettes;
 use crate::report::Report;
@@ -696,7 +697,7 @@ impl Panels {
             if !open.vehicle.rig.parts.is_empty() {
                 let parts = &mut self.display.parts;
                 let (button, _) = staying_open("Parts").ui(ui, |ui| parts_menu(ui, &open.vehicle, parts));
-                button.on_hover_text("Open or hide doors, hatches and the like, to reach what they cover");
+                button.on_hover_text("Open doors and hatches, or take off light bars, bumpers and the like");
             }
             let is_uniform = open.vehicle.category.subject() == Subject::Uniform;
             self.editor().shared_button(ui, "both sleeves");
@@ -1246,9 +1247,10 @@ fn describe_parts(open: &OpenVehicle, hover: &Hover, slot: Option<usize>, displa
 /// A row for each moving part. What is painted stays the same however they are shown.
 fn parts_menu(ui: &mut egui::Ui, vehicle: &Vehicle, states: &mut [PartState]) {
     const ALL: [PartState; 3] = [PartState::Closed, PartState::Open, PartState::Hidden];
-    egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
         egui::Grid::new("moving parts").num_columns(4).show(ui, |ui| {
-            for (part, state) in vehicle.rig.parts.iter().zip(&mut *states) {
+            let moving = vehicle.rig.parts.iter().zip(&mut *states);
+            for (part, state) in moving.filter(|(part, _)| !matches!(part.kind, PartKind::Extra(_))) {
                 ui.label(&part.name);
                 let [closed, open] = part.kind.states();
                 for (value, label) in ALL.into_iter().zip([closed, open, "Hidden"]) {
@@ -1257,6 +1259,19 @@ fn parts_menu(ui: &mut egui::Ui, vehicle: &Vehicle, states: &mut [PartState]) {
                 ui.end_row();
             }
         });
+        let mut is_first = true;
+        for (part, state) in vehicle.rig.parts.iter().zip(&mut *states) {
+            let PartKind::Extra(there) = part.kind else { continue };
+            if std::mem::take(&mut is_first) {
+                ui.separator();
+                ui.strong("Extras").on_hover_text("Light bars, bumpers and the like. Untick one to take it off");
+            }
+            let mut is_there = *state == there;
+            if ui.checkbox(&mut is_there, &part.name).changed() {
+                let other = if there == PartState::Open { PartState::Closed } else { PartState::Open };
+                *state = if is_there { there } else { other };
+            }
+        }
     });
     ui.separator();
     if ui.button("Reset").on_hover_text("As they were when the vehicle was opened").clicked() {

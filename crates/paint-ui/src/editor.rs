@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use egui_phosphor::regular as icon;
+use glam::Vec2;
 use paint_core::{Document, Picture};
 
 use crate::brushes::Brushes;
@@ -112,6 +113,18 @@ impl<V: Opened> Editor<'_, V> {
             | Action::NextTab
             | Action::PreviousTab
             | Action::Settings => {}
+            Action::NudgeLeft
+            | Action::NudgeRight
+            | Action::NudgeUp
+            | Action::NudgeDown
+            | Action::NudgeLeftFar
+            | Action::NudgeRightFar
+            | Action::NudgeUpFar
+            | Action::NudgeDownFar => {
+                if let Some(way) = action.nudge() {
+                    self.nudge(ctx, way);
+                }
+            }
         }
     }
 
@@ -153,6 +166,19 @@ impl<V: Opened> Editor<'_, V> {
     pub fn end_transform(&mut self, end: impl FnOnce(&mut Canvas)) {
         if let Some(open) = self.open.as_deref_mut().filter(|open| open.canvas.is_transforming()) {
             end(&mut open.canvas);
+        }
+    }
+
+    /// Moves the box in hand by steps of a texel on a texture, or of a centimetre on the model.
+    fn nudge(&mut self, ctx: &egui::Context, way: Vec2) {
+        let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) else { return };
+        let (slot, canvas) = (open.slot, &mut open.canvas);
+        let result = canvas.nudge(&open.vehicle, self.display, self.tool, slot, way);
+        match result {
+            // a text or a picture has changed, which is a step to undo after a pause
+            Ok(true) => *self.unfinished = Some(ctx.input(|input| input.time)),
+            Ok(false) => {}
+            Err(error) => *self.error = Some(format!("{error:#}")),
         }
     }
 

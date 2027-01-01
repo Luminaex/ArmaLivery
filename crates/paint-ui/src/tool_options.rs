@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text};
 
-use crate::canvas::{Canvas, FitTo, Hand, Kind, Tool};
+use crate::canvas::{Canvas, FillBy, FitTo, Hand, Kind, Tool};
 use crate::controls::BRUSH_DRAG;
 use crate::editor::{Editor, Wish};
 use crate::lettering::{Fonts, read_png};
@@ -76,12 +76,14 @@ impl<V: Opened> Editor<'_, V> {
                     let opacity = "How much the fill covers what is under it";
                     percent_slider(ui, "Opacity", &mut tool.fill_opacity, 1.0, opacity);
                     ui.separator();
-                    ui.selectable_value(&mut tool.fill_similar, false, "Whole island")
+                    ui.selectable_value(&mut tool.fill_by, FillBy::Triangle, "Triangle")
+                        .on_hover_text("Only the triangle you click. The views show them all");
+                    ui.selectable_value(&mut tool.fill_by, FillBy::Island, "Whole island")
                         .on_hover_text("Everything that hangs together on the texture with the place you click");
-                    ui.selectable_value(&mut tool.fill_similar, true, "Similar colour").on_hover_text(
+                    ui.selectable_value(&mut tool.fill_by, FillBy::Similar, "Similar colour").on_hover_text(
                         "From where you click as far as the colour stays much the same, within the island",
                     );
-                    ui.add_enabled_ui(tool.fill_similar, |ui| {
+                    ui.add_enabled_ui(tool.fill_by == FillBy::Similar, |ui| {
                         let hint = "How different a colour may be from the one you click; all layers count";
                         percent_slider(ui, "Tolerance", &mut tool.tolerance, 0.0, hint);
                     });
@@ -219,7 +221,7 @@ impl<V: Opened> Editor<'_, V> {
         let mut percent = scale * 100.0;
         let range = SCALES.start() * 100.0..=SCALES.end() * 100.0;
         let field = egui::DragValue::new(&mut percent).range(range).max_decimals(1).suffix("%");
-        if ui.add(field).on_hover_text("The corners of the box scale it too").changed() {
+        if ui.add(field).on_hover_text("The corners and sides of the box resize it too").changed() {
             (scale, is_changed) = (percent / 100.0, true);
         }
         is_changed |= flip_buttons(ui, &mut flips);
@@ -322,7 +324,8 @@ impl<V: Opened> Editor<'_, V> {
         }
         ui.separator();
         ui.label(if is_text { "Letters" } else { "Height" });
-        let hint = "The height of a capital letter, or of the whole picture. The corners of the box scale it too";
+        let hint =
+            "The height of a capital letter, or of the whole picture. The corners and sides of the box resize it too";
         match &mut lie {
             Some(Lie { slot: Some(_), size, .. }) => {
                 let field = egui::DragValue::new(size).range(1.0..=8192.0).max_decimals(1).suffix(" px");
@@ -380,7 +383,13 @@ impl<V: Opened> Editor<'_, V> {
         }
         if let Some(to) = fit {
             self.change_canvas(ui.ctx(), |canvas, model, display, tool| canvas.fit_picture(model, display, tool, to));
-            self.step(Document::commit); // undoing it is the way back to the picture's proportions
+            self.step(Document::commit);
+            // so that the UV view shows where it is now
+            if let Some(open) = self.open.as_deref_mut() {
+                let document = &open.canvas.document;
+                let object = document.layers()[document.active()].object();
+                open.slot = object.and_then(|object| object.lie.slot).unwrap_or(open.slot);
+            }
         }
         if let Some(colour) = new_colour {
             self.change_canvas(ui.ctx(), |canvas, model, display, tool| {
@@ -499,17 +508,16 @@ fn flip_buttons(ui: &mut egui::Ui, flips: &mut [bool; 2]) -> bool {
 
 /// `count`: of the layers that are chosen.
 fn fit_buttons(ui: &mut egui::Ui, is_flat: bool, count: usize) -> Option<FitTo> {
-    let why_not = if is_flat {
-        "Choose only this picture to fit it"
-    } else {
-        "Only for a picture that lies flat on a texture: Ctrl+click in the UV view brings this one there"
-    };
-    let panel = "Stretches the picture to fill the upright rectangle around the UV panel under its middle";
-    let texture = "Stretches the picture to fill the whole texture";
+    let flat_only = "Only for a picture that lies flat on a texture: Ctrl+click in the UV view brings this one there";
+    let panel = "Makes the picture as large as fits into the upright rectangle around the UV panel under its middle. One on the \
+                 model comes to lie flat on that texture";
+    let texture = "Makes the picture as large as fits into the whole texture";
     let mut clicked = None;
     for (to, label, hint) in [(FitTo::Panel, "Fit panel", panel), (FitTo::Texture, "Fit texture", texture)] {
-        let hint = format!("{hint}. It does not keep its proportions, and if it leans it is turned straight");
-        let button = ui.add_enabled(is_flat && count < 2, egui::Button::new(label));
+        let hint = format!("{hint}. It keeps its own proportions, and if it leans it is turned straight");
+        let is_possible = is_flat || to == FitTo::Panel;
+        let why_not = if is_possible { "Choose only this picture to fit it" } else { flat_only };
+        let button = ui.add_enabled(is_possible && count < 2, egui::Button::new(label));
         if button.on_hover_text(hint).on_disabled_hover_text(why_not).clicked() {
             clicked = Some(to);
         }

@@ -1,4 +1,5 @@
-//! The fill tool: colours a whole UV island, or the part of it that has much the same colour as where one clicked.
+//! The fill tool: colours a triangle, a whole UV island, or the part of it that has much the same colour as where one
+//! clicked.
 
 use rayon::prelude::*;
 
@@ -18,6 +19,8 @@ pub struct Fill {
 /// How far a fill goes from where it starts. It never leaves the UV island.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reach {
+    /// The clicked triangles and nothing beside them.
+    Triangle,
     Island,
     /// As far as the colours one sees, all layers together, hang together and are no further than this from the first
     /// one: the share (0 to 1) of the whole scale that the most different channel may be off.
@@ -97,10 +100,13 @@ pub(crate) fn region(
     let slot = surface.triangles[*triangles.first()?].slot;
     let size = surface.sizes[slot];
     let islands: Vec<usize> = triangles.iter().map(|&triangle| surface.triangles[triangle].island).collect();
-    let on_islands = |number: usize| islands.contains(&surface.triangles[number].island) && shown(number);
+    let on_islands = |number: usize| match reach {
+        Reach::Triangle => triangles.contains(&number),
+        _ => islands.contains(&surface.triangles[number].island) && shown(number),
+    };
     let mut map = texel_map(surface, slot, on_islands);
     match reach {
-        Reach::Island => {
+        Reach::Triangle | Reach::Island => {
             map.iter_mut().filter(|texel| **texel != Texel::Outside).for_each(|texel| *texel = Texel::Filled);
         }
         Reach::Similar(tolerance) => {
@@ -273,6 +279,14 @@ mod tests {
             }
         }
         runs
+    }
+
+    #[test]
+    fn a_triangle_is_filled_without_the_one_beside_it() {
+        let mut document = document(200, [0, 0, 0, 255]);
+        assert!(fill(&mut document, &surface(), &[2], [280, 40], |_| true, red(Reach::Triangle)));
+        // above the diagonal of the square, and into the gutter on the right
+        assert_eq!(red_columns(&document), [(138, 303)]);
     }
 
     #[test]
