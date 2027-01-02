@@ -1,7 +1,7 @@
 //! PAA textures: DXT1 and DXT5, with plain or LZO-compressed mips.
 //!
 //! What [`write`] makes has the structure of ImageToPAA's files: the tags AVGC, MAXC, FLAG (with alpha only) and OFFS, no
-//! palette, mips down to 4 pixels on the shorter side, LZO for those above 128 pixels.
+//! palette, mips down to 4 pixels on the shorter side, LZO for those above 128 pixels. The maps of a material have SWIZ as well.
 
 use std::ops::Range;
 
@@ -19,6 +19,23 @@ const QUALITY: Params =
     Params { algorithm: Algorithm::IterativeClusterFit, weights: COLOUR_WEIGHTS_UNIFORM, weigh_colour_by_alpha: true };
 /// Places in the list of mip offsets.
 const OFFSETS: usize = 16;
+
+/// What is different in the textures that are no colours. `channels` is what the game's own say of alpha, red, green and blue: 0 to 3 is
+/// one of those as it is stored, 4 to 7 the same the other way round, and 8 is one whatever is stored.
+#[derive(Clone, Copy)]
+struct Kind {
+    /// `None`: as the alpha of the image needs it.
+    dxt: Option<Dxt>,
+    flag: Option<u32>,
+    channels: Option<[u8; 4]>,
+}
+
+const COLOURS: Kind = Kind { dxt: None, flag: None, channels: None };
+const SMDI: Kind = Kind { dxt: Some(Dxt::Bc1), flag: None, channels: Some([8, 8, 2, 3]) };
+/// Red goes where there is most room for it, into the alpha.
+const NOHQ: Kind = Kind { dxt: Some(Dxt::Bc3), flag: None, channels: Some([5, 4, 2, 3]) };
+const DETAIL: Kind = Kind { dxt: Some(Dxt::Bc1), flag: Some(2), channels: Some([8, 0, 0, 0]) };
+const HEAT: Kind = Kind { dxt: Some(Dxt::Bc3), flag: Some(1), channels: None };
 /// A mip's length has three bytes.
 const LONGEST_MIP: usize = 0xFF_FFFF;
 
@@ -109,7 +126,52 @@ impl<'a> Paa<'a> {
 /// A texture file. `mips`: the image and its smaller versions, each half the size of the one before, down to a single
 /// pixel, which is the average colour. DXT1 when every pixel of the image is opaque, otherwise DXT5.
 pub fn write(mips: &[Image]) -> Result<Vec<u8>> {
-    let (Some(image), Some(average)) = (mips.first(), mips.last()) else {
+    write_with(mips, mips.last(), COLOURS)
+}
+
+/// As [`write`], for a map of how a material shines: green is the strength and blue the sharpness. All of it must be opaque.
+pub fn write_smdi(mips: &[Image]) -> Result<Vec<u8>> {
+    write_with(mips, mips.last(), SMDI)
+}
+
+/// As [`write`], for a map of the way that a surface faces (`_nohq`): red is along the texture to the right, green down and blue
+/// out of it, with one half for none. All of it must be opaque.
+pub fn write_nohq(mips: &[Image]) -> Result<Vec<u8>> {
+    if !mips.iter().all(is_opaque) {
+        return Err(Error::new("a map of the way a surface faces has no alpha"));
+    }
+    let stored = |mip: &Image| {
+        let stored = mip.rgba.as_chunks::<4>().0.iter().flat_map(|&[x, y, z, _]| [0, y, z, 255 - x]).collect();
+        Image { rgba: stored, ..*mip }
+    };
+    write_with(&mips.iter().map(stored).collect::<Vec<_>>(), mips.last(), NOHQ)
+}
+
+/// As [`write`], for a pattern that is repeated all over a surface (`_dt`): grey, where one half changes nothing. Only red is used.
+pub fn write_detail(mips: &[Image]) -> Result<Vec<u8>> {
+    let stored = |mip: &Image| {
+        let stored = mip.rgba.as_chunks::<4>().0.iter().flat_map(|&[grey, ..]| [grey, grey, grey, 255]).collect();
+        Image { rgba: stored, ..*mip }
+    };
+    let average = mips.last().map(|mip| {
+        let grey = mip.rgba.first().copied().unwrap_or_default();
+        Image { rgba: vec![grey; mip.rgba.len()], ..*mip }
+    });
+    write_with(&mips.iter().map(stored).collect::<Vec<_>>(), average.as_ref(), DETAIL)
+}
+
+/// As [`write`], for a map of how warm a surface is (`_ti_ca`), whose four channels are four different things.
+pub fn write_heat(mips: &[Image]) -> Result<Vec<u8>> {
+    write_with(mips, mips.last(), HEAT)
+}
+
+fn is_opaque(image: &Image) -> bool {
+    image.rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)
+}
+
+/// `mips`: as they are stored. `average`: what the texture says of itself as a whole.
+fn write_with(mips: &[Image], average: Option<&Image>, kind: Kind) -> Result<Vec<u8>> {
+    let (Some(image), Some(average)) = (mips.first(), average) else {
         return Err(Error::new("there is no image to write"));
     };
     for (level, mip) in mips.iter().enumerate() {
@@ -123,9 +185,13 @@ pub fn write(mips: &[Image]) -> Result<Vec<u8>> {
         return Err(Error::new(format!("{} x {} is not a size for a texture", image.width, image.height)));
     }
 
-    let has_alpha = image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255);
-    let dxt = if has_alpha { Dxt::Bc3 } else { Dxt::Bc1 };
-    let mut out = if has_alpha { 0xFF05u16 } else { 0xFF01 }.to_le_bytes().to_vec();
+    let is_opaque = is_opaque(image);
+    let dxt = kind.dxt.unwrap_or(if is_opaque { Dxt::Bc1 } else { Dxt::Bc3 });
+    if dxt == Dxt::Bc1 && !is_opaque {
+        return Err(Error::new("such a map has no alpha"));
+    }
+    let quality = Params { weigh_colour_by_alpha: kind.dxt.is_none(), ..QUALITY };
+    let mut out = if dxt == Dxt::Bc3 { 0xFF05u16 } else { 0xFF01 }.to_le_bytes().to_vec();
     let mut tag = |name: &[u8; 4], content: &[u8]| {
         out.extend(b"GGAT");
         out.extend(name.iter().rev());
@@ -135,8 +201,11 @@ pub fn write(mips: &[Image]) -> Result<Vec<u8>> {
     let [r, g, b, a] = [0, 1, 2, 3].map(|channel| average.rgba[channel]);
     tag(b"AVGC", &[b, g, r, a]);
     tag(b"MAXC", &[255; 4]); // ImageToPAA writes white whatever the image holds
-    if has_alpha {
-        tag(b"FLAG", &1u32.to_le_bytes());
+    if let Some(flag) = kind.flag.or((!is_opaque && kind.dxt.is_none()).then_some(1)) {
+        tag(b"FLAG", &flag.to_le_bytes());
+    }
+    if let Some(channels) = kind.channels {
+        tag(b"SWIZ", &channels);
     }
     tag(b"OFFS", &[0; OFFSETS * 4]);
     let offsets = out.len() - OFFSETS * 4;
@@ -145,7 +214,7 @@ pub fn write(mips: &[Image]) -> Result<Vec<u8>> {
     for (level, mip) in mips.iter().take_while(|mip| mip.width.min(mip.height) >= SMALLEST_SIDE).enumerate() {
         let (width, height) = (mip.width as usize, mip.height as usize);
         let mut stored = vec![0; dxt.compressed_size(width, height)];
-        dxt.compress(&without_level_blocks(mip), width, height, QUALITY, &mut stored);
+        dxt.compress(&without_level_blocks(mip), width, height, quality, &mut stored);
         let mut stored_width = mip.width as u16;
         if mip.width.max(mip.height) > LARGEST_PLAIN {
             let packed = lzo1x::compress(&stored);
@@ -309,6 +378,54 @@ mod tests {
         assert_eq!(plain[34..46], *b"GGATSFFO\x40\0\0\0");
         let clear = write(&mips(8, 8, |_, _| [135, 0, 16, 100])).unwrap();
         assert_eq!(clear[34..50], *b"GGATGALF\x04\0\0\0\x01\0\0\0");
+    }
+
+    #[test]
+    fn a_map_of_the_shine_says_what_its_channels_are() {
+        let images = mips(256, 256, |x, _| [255, if x < 128 { 20 } else { 250 }, 60, 255]);
+        let data = write_smdi(&images).unwrap();
+        // as the game's own begin
+        assert_eq!(data[..2], [0x01, 0xFF]);
+        assert_eq!(
+            data[18..62],
+            *b"GGATCXAM\x04\0\0\0\xFF\xFF\xFF\xFFGGATZIWS\x04\0\0\0\x08\x08\x02\x03GGATSFFO\x40\0\0\0"
+        );
+        let paa = Paa::parse(&data).unwrap();
+        assert_eq!(u32_at(&data, 62) + 7, paa.mips[0].bytes.start);
+        let difference = largest_difference(&paa.decode(0).unwrap(), &images[0]);
+        assert!(difference <= 4, "{difference}");
+        assert!(write_smdi(&mips(8, 8, |_, _| [255, 0, 0, 9])).is_err());
+    }
+
+    #[test]
+    fn the_other_maps_are_written_as_the_games_are() {
+        let begins = |data: &[u8], tag: u8, average: [u8; 4], rest: &[u8]| {
+            assert_eq!(data[..14], [&[tag, 0xFF], &b"GGATCGVA\x04\0\0\0"[..]].concat());
+            assert_eq!(data[14..18], average);
+            assert_eq!(data[18..34], *b"GGATCXAM\x04\0\0\0\xFF\xFF\xFF\xFF");
+            assert_eq!(data[34..][..rest.len()], *rest);
+            assert_eq!(data[34 + rest.len()..][..12], *b"GGATSFFO\x40\0\0\0");
+        };
+        let image = |data: &[u8]| Paa::parse(data).unwrap().decode(0).unwrap().rgba;
+
+        let normals = write_nohq(&mips(64, 64, |x, _| [if x < 32 { 128 } else { 200 }, 110, 250, 255])).unwrap();
+        begins(&normals, 5, [250, 110, 128, 255], b"GGATZIWS\x04\0\0\0\x05\x04\x02\x03");
+        let stored = image(&normals);
+        for (pixel, x) in [(0, 127), (63, 55)] {
+            let [r, g, b, a] = stored[pixel * 4..][..4].try_into().unwrap();
+            assert!(r == 0 && g.abs_diff(110) < 3 && b.abs_diff(250) < 5 && a == x, "{r} {g} {b} {a}");
+        }
+
+        let detail = write_detail(&mips(64, 64, |_, y| [if y < 32 { 120 } else { 140 }, 1, 2, 255])).unwrap();
+        begins(&detail, 1, [120; 4], b"GGATGALF\x04\0\0\0\x02\0\0\0GGATZIWS\x04\0\0\0\x08\0\0\0");
+        assert!(image(&detail)[..3].iter().all(|channel| channel.abs_diff(120) < 5));
+
+        // where the last channel is 0 the others still count
+        let heat = write_heat(&mips(64, 64, |x, _| [255, if x < 32 { 40 } else { 200 }, 0, 0])).unwrap();
+        begins(&heat, 5, [0, 40, 255, 0], b"GGATGALF\x04\0\0\0\x01\0\0\0");
+        let stored = image(&heat);
+        assert!(stored[1].abs_diff(40) < 4 && stored[63 * 4 + 1].abs_diff(200) < 4 && stored[3] == 0);
+        assert!(write_nohq(&mips(8, 8, |_, _| [128, 128, 255, 9])).is_err());
     }
 
     #[test]

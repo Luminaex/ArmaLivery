@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat2, Vec2, Vec3};
 use paint_core::{
-    Combine, Content, Cutout, Document, Fill, Fit, Image, Layer, Lie, Picture, Placed, Preview, Reach, Rendered,
-    Selection, Surface, Text, TipImage, Triangle, fill,
+    Combine, Content, Cutout, Document, Fill, Fit, Image, Layer, Layered, Lie, Picture, Placed, Preview, Reach,
+    Rendered, Selection, Surface, Text, TipImage, Triangle, fill,
 };
 
 use crate::brushes::BrushSettings;
@@ -157,6 +157,9 @@ impl Default for Tool {
         }
     }
 }
+
+/// Said of a click with the fill tool on a place of the texture that nothing shows.
+pub const UNUSED: &str = "No shown part of the model uses this place on the texture";
 
 /// What is painted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1512,10 +1515,32 @@ impl Canvas {
     fn fill(&mut self, model: &Model, display: &Display, tool: &Tool, target: Target, place: &Place) -> Result<()> {
         let Some((slot, texel)) = texel_at(model, target, place) else { return Ok(()) };
         let clicked = self.triangles_at(model, display, slot, place);
-        ensure!(!clicked.is_empty(), "No shown part of the model uses this place on the texture");
+        ensure!(!clicked.is_empty(), UNUSED);
         let shown = |number: usize| display.shows(model.mesh.group_of(self.mesh_numbers[number]));
         let filled = fill(&mut self.document, &self.surface, &clicked, texel, shown, tool.fill());
         ensure!(filled, "This part is smaller than a pixel of its texture; fill its whole island instead");
+        self.painted_with = Some(tool.colour);
+        Ok(())
+    }
+
+    /// Fills everything of a slot that is shown, on the active layer and within the selection, as one step to undo.
+    pub fn fill_slot(&mut self, model: &Model, display: &Display, tool: &Tool, slot: usize) -> Result<()> {
+        self.settle();
+        ensure_paintable(model, Target::Texture(slot))?;
+        let layer = &self.document.layers()[self.document.active()];
+        ensure_shown(layer)?;
+        ensure_paint(layer, false)?;
+        let shown = |number: usize| display.shows(model.mesh.group_of(self.mesh_numbers[number]));
+        let is_on_slot = |number: usize| model.mesh.group_of(self.mesh_numbers[number]).slot == Some(slot);
+        let first = (0..self.mesh_numbers.len()).find(|&number| is_on_slot(number) && shown(number));
+        let first = first.context("No part of the model that uses this slot is shown")?;
+        let (before, fill_all) = (self.document.version(), Fill { reach: Reach::Slot, ..tool.fill() });
+        fill(&mut self.document, &self.surface, &[first], [0, 0], shown, fill_all);
+        let is_changed = self.document.version() != before;
+        ensure!(
+            is_changed || self.document.selection().is_none(),
+            "Nothing was filled: only what is selected can be, and this slot has none of it or has the colour already"
+        );
         self.painted_with = Some(tool.colour);
         Ok(())
     }
@@ -1554,8 +1579,14 @@ impl Canvas {
             if model.mesh.slots[patch.slot].number.is_none() {
                 return; // only another variant shows it
             }
-            let (texture, rgba) = (&model.slots[patch.slot].texture, patch.pixels.as_flattened());
-            gpu.write_texture(texture, patch.level, [patch.x, patch.y], patch.size, rgba);
+            let (layout, rgba) = (&model.slots[patch.slot], patch.pixels.as_flattened());
+            match (patch.what, &model.shine) {
+                (Layered::Colours, _) => {
+                    gpu.write_texture(&layout.texture, patch.level, [patch.x, patch.y], patch.size, rgba);
+                }
+                (Layered::Finishes | Layered::Details, Some(shine)) => shine.write(gpu, layout, &patch),
+                (Layered::Finishes | Layered::Details, None) => return,
+            }
             waiting += rgba.len();
             if waiting > FLUSH_BYTES {
                 gpu.flush();

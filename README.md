@@ -18,7 +18,8 @@ straight onto the model. A stroke runs over every panel and texture under the br
 There are layers, brushes, a clone tool, selections, and texts and pictures that stay movable. They snap to
 panel edges, to each other and to straight angles while you drag them, and a picture can be fitted to a panel or the whole
 texture. Paint on a placed picture, or cut parts such as its background out of it. Choose several layers, texts or pictures
-and change them together, and keep several vehicles open in tabs. **Send to game** shows everything that is open in the running
+and change them together, and keep several vehicles open in tabs. Vehicles can be given materials and finishes, such as
+gloss, chrome, metallic paint and raised detail, which you try in the game. **Send to game** shows everything that is open in the running
 game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 
 Mod makers can also [open their own model](https://github.com/Luminaex/ArmaLivery/wiki/Getting-started#open-your-own-model), a `.p3d` from their disk, and paint
@@ -46,6 +47,8 @@ Press **New**, pick something and paint. [Getting started](https://github.com/Lu
 
 ### 📸 See it work
 
+<img src="docs/media/finishes.gif" alt="A helicopter whose paint goes from matte to gloss, polished and chrome while the light moves" width="98%">
+<img src="docs/media/materials.png" alt="The Material tab, and a helicopter with a chrome stripe, a gloss line and a matte belly on metallic paint" width="98%">
 <img src="docs/media/decal.gif" alt="Moving a picture over the side of a van" width="49%"> <img src="docs/media/painting.png" alt="A van in the 3D view and its texture in the UV view" width="49%">
 <img src="docs/media/helicopter.png" alt="A helicopter with a text and a star" width="49%"> <img src="docs/media/uniform.png" alt="A uniform with a dyed shirt" width="49%">
 

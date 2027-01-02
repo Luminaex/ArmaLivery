@@ -1,7 +1,7 @@
 //! The window: starting up, the toolbar and the panels.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use paint_ui::remembered::Remembered;
 
 use crate::autosave::About;
 use crate::brushes::Brushes;
-use crate::canvas::{Canvas, Kind, Tool};
+use crate::canvas::{Canvas, Kind, Tool, UNUSED};
 use crate::catalogue::{Catalogue, Category, Object, Subject};
 use crate::decals::Decals;
 use crate::editor::{Editor, Scenery, Wish, staying_open};
@@ -24,16 +24,17 @@ use crate::game_files::GameFiles;
 use crate::gpu::Gpu;
 use crate::job::Job;
 use crate::kept::Kept;
-use crate::live;
+use crate::live::{self, World};
 use crate::local_data::Places;
 use crate::log::{Log, Seen};
+use crate::materials;
 use crate::mesh::{PartState, SQUAD_LOGO, Slot};
 use crate::model::{Display, Worn};
 use crate::moving::PartKind;
 use crate::open::Open;
 use crate::palettes::Palettes;
 use crate::report::Report;
-use crate::settings::{Settings, SettingsWindow};
+use crate::settings::{SendTo, Settings, SettingsWindow};
 use crate::shortcuts::{Action, Shortcut};
 use crate::steam;
 use crate::tabs::{self, Behind};
@@ -83,6 +84,7 @@ pub enum Tab {
     Uv,
     Layers,
     Slots,
+    Material,
 }
 
 pub struct Panels {
@@ -102,6 +104,8 @@ pub struct Panels {
     pub display: Display,
     /// The other tabs, from the left, without the one in front, whose place among them is `place`.
     pub behind: Vec<Behind>,
+    /// Where Send to game goes.
+    pub world: World,
     pub place: usize,
     pub backpack: Backpack,
     pub tool: Tool,
@@ -215,8 +219,16 @@ impl App {
                         Some(Err(error)) => problems.push(error),
                         None => {}
                     }
-                    if let Some(class) = self.open_first.take() {
-                        panels.request(ui.ctx(), Next::OpenClass(class));
+                    // a file, as when one is dropped on the program or opened with it, or else a class
+                    if let Some(first) = self.open_first.take() {
+                        match Next::of_file(Path::new(&first)) {
+                            // what is kept of it must not depend on where the program was started from
+                            Some(_) => match std::path::absolute(&first) {
+                                Ok(path) => panels.request(ui.ctx(), Next::of_file(&path).expect("the same ending")),
+                                Err(error) => panels.error = Some(format!("{first}: {error}")),
+                            },
+                            None => panels.request(ui.ctx(), Next::OpenClass(first)),
+                        }
                     }
                     if panels.settings.now.updates.check {
                         panels.check_for_updates(ui.ctx(), false);
@@ -355,7 +367,7 @@ fn default_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Model]);
     let tree = dock.main_surface_mut();
     let [_, right] = tree.split_right(NodeIndex::root(), 0.62, vec![Tab::Uv]);
-    tree.split_below(right, 0.62, vec![Tab::Layers, Tab::Slots]);
+    tree.split_below(right, 0.62, vec![Tab::Layers, Tab::Slots, Tab::Material]);
     dock
 }
 
@@ -363,6 +375,9 @@ fn default_layout() -> DockState<Tab> {
 const TOOLS: f32 = 72.0;
 /// The size of the list of models as a menu.
 const LIST: egui::Vec2 = egui::vec2(380.0, 560.0);
+/// Said of a click with the fill tool beside everything on a texture.
+const UNUSED_SPACE: &str =
+    "Unused space: nothing that is shown has this place. Click a part of the texture, or press Fill whole slot.";
 const OWN_MODEL: &str = "For mod makers: paint a .p3d that you made or have permission to use";
 /// Letters of the model's name in the bar.
 const LONGEST_NAME: usize = 26;
@@ -426,6 +441,7 @@ impl Workspace {
             }
             // before egui draws this frame, so that paint is seen at once
             open.canvas.upload(&panels.gpu, &open.vehicle);
+            open.vehicle.show_materials(&panels.gpu, &open.canvas.document);
         }
         panels.finish_frame(ui.ctx());
         std::mem::take(&mut panels.pick_arma_folder)
@@ -450,6 +466,7 @@ impl TabViewer for Panels {
             Tab::Uv => "UV",
             Tab::Layers => "Layers",
             Tab::Slots => "Slots",
+            Tab::Material => "Material",
         }
         .into()
     }
@@ -460,6 +477,7 @@ impl TabViewer for Panels {
             Tab::Uv => self.uv(ui),
             Tab::Layers => self.layers(ui),
             Tab::Slots => self.slots(ui),
+            Tab::Material => self.material(ui),
         }
     }
 
@@ -475,6 +493,7 @@ impl TabViewer for Panels {
 impl Panels {
     fn new(gpu: Arc<Gpu>, start: Start, places: Places, brushes: Brushes, palettes: Palettes, log: Rc<Log>) -> Self {
         let Start { catalogue, remembered, recent_projects } = start;
+        let settings = Kept::<Settings>::load(places.settings());
         Self {
             gpu,
             catalogue: Arc::new(catalogue),
@@ -485,6 +504,7 @@ impl Panels {
             choosing: false,
             open: None,
             display: Display::default(),
+            world: settings.now.send_to.world,
             behind: Vec::new(),
             place: 0,
             backpack: Backpack::default(),
@@ -494,7 +514,7 @@ impl Panels {
             decals: Decals::new(places.decals()),
             error: None,
             notice: None,
-            settings: Kept::load(places.settings()),
+            settings,
             remembered,
             recent_projects,
             log,
@@ -678,7 +698,7 @@ impl Panels {
 
     /// The row with the settings of the tool in hand.
     fn tool_options(&mut self, ui: &mut egui::Ui) {
-        self.editor().tool_options(ui);
+        self.editor().tool_options_with(ui, |editor, ui| editor.fill_slot_button(ui));
         self.grant_wish(ui.ctx());
     }
 
@@ -693,6 +713,7 @@ impl Panels {
             self.editor().view_buttons(ui);
             let hidden = "Parts the game hides on a freshly spawned vehicle, such as weapons and optional equipment";
             self.editor().show_button(ui, Some(hidden));
+            self.editor().materials_button(ui, "Send to game shows the real look.");
             let Some(open) = &self.open else { return };
             if !open.vehicle.rig.parts.is_empty() {
                 let parts = &mut self.display.parts;
@@ -719,6 +740,10 @@ impl Panels {
         let Some(open) = &self.open else { return };
         let title = slot_title(&open.vehicle, open.slot);
         self.with_scenery(|editor, scenery| editor.uv(ui, &title, scenery));
+        // nothing went wrong: most textures have places that the model does not use
+        if self.error.take_if(|error| error == UNUSED).is_some() {
+            self.notice = Some(UNUSED_SPACE.into());
+        }
     }
 
     fn with_scenery(&mut self, show: impl FnOnce(&mut Editor<'_, Vehicle>, &Scenery<'_>)) {
@@ -773,9 +798,34 @@ impl Panels {
                 if button.on_hover_text(self.hint(hint, Action::SendToGame)).clicked() {
                     self.send_to_game(ui.ctx());
                 }
+                self.map_button(ui);
                 self.update_button(ui);
             });
         });
+    }
+
+    /// The menu with the maps to send to.
+    fn map_button(&mut self, ui: &mut egui::Ui) {
+        if !self.can_send() {
+            return;
+        }
+        let mut remember = self.settings.now.send_to.remember;
+        let label = format!("{} {}", self.world.name(), icon::CARET_DOWN);
+        let (button, _) = staying_open(&label).ui(ui, |ui| {
+            for world in World::ALL {
+                ui.radio_value(&mut self.world, world, world.in_editor()).on_hover_text(world.hint());
+            }
+            ui.separator();
+            ui.checkbox(&mut remember, "Remember the last one").on_hover_text(
+                "ArmaLivery starts with the map that was used last. Otherwise it starts with Virtual Reality",
+            );
+        });
+        button.on_hover_text("The map that Send to game uses. Each has a test mission of its own");
+        let send_to = SendTo { remember, world: if remember { self.world } else { World::default() } };
+        if send_to != self.settings.now.send_to {
+            self.settings.now.send_to = send_to;
+            self.error = self.settings.save().err().map(|error| format!("{error:#}"));
+        }
     }
 
     /// What is done with the whole project, and what is rarely wanted.
@@ -1122,7 +1172,7 @@ impl Panels {
             }
             ui.separator();
             for (index, slot) in vehicle.mesh.slots.iter().enumerate().filter(|(_, slot)| slot.number.is_some()) {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let off = &mut self.display.switched_off_slots;
                     let mut shown = !off.contains(&index);
                     if ui.checkbox(&mut shown, "").on_hover_text("Show this slot on the model").changed() {
@@ -1150,7 +1200,8 @@ impl Panels {
                 let plain = if vehicle.slots[index].has_image || slot.selection == SQUAD_LOGO { "" } else { ", no image" };
                 let painted = if open.canvas.document.is_painted(index) { "painted, " } else { "" };
                 let note = if slot.empty_in_game { ", hidden in game (empty texture)" } else { "" };
-                ui.small(format!("{painted}{width} x {height}{plain}, {} triangles{note}", slot.triangles))
+                let material = materials::chosen(&open.canvas.document, &slot.origin.key).words();
+                ui.small(format!("{painted}{width} x {height}{plain}, {} triangles{note}{material}", slot.triangles))
                     .on_hover_text(&slot.texture);
             }
             if vehicle.has_logo_plates && vehicle.mesh.slots.iter().all(|slot| slot.selection != SQUAD_LOGO) {
@@ -1295,7 +1346,7 @@ pub fn first_used(vehicle: &Vehicle) -> usize {
     slots.iter().position(is_used).or(slots.iter().position(|slot| slot.number.is_some())).unwrap_or(0)
 }
 
-fn slot_title(vehicle: &Vehicle, slot: usize) -> String {
+pub fn slot_title(vehicle: &Vehicle, slot: usize) -> String {
     let Some(info) = vehicle.mesh.slots.get(slot) else { return String::new() };
     if info.selection == SQUAD_LOGO {
         return "Squad logo".into();

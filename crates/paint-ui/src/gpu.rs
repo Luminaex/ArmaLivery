@@ -10,12 +10,17 @@ use eframe::egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use eframe::wgpu::{self, util::DeviceExt};
 use glam::{Mat4, Vec2, Vec3};
 
+use crate::shine::Surface;
+use paint_core::NO_DETAIL;
+
 /// What eframe has to set up for the pipelines here to fit its render pass.
 pub const SAMPLES: u32 = 4;
 pub const DEPTH_BITS: u8 = 32;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const PAIR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+const NUMBERS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 pub struct Gpu {
     device: wgpu::Device,
@@ -24,11 +29,22 @@ pub struct Gpu {
     target: wgpu::TextureFormat,
     surface: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
+    shiny: wgpu::RenderPipeline,
     masks: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     view_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
+    shiny_layout: wgpu::BindGroupLayout,
     white: Texture,
+    /// For a slot that has no finish, or lacks one of the maps.
+    no_finish: [Texture; 2],
+    no_maps: NoMaps,
+}
+
+struct NoMaps {
+    strength: Texture,
+    bumps: Texture,
+    shadow: Texture,
 }
 
 #[repr(C)]
@@ -63,6 +79,30 @@ pub struct ViewBinding {
 }
 
 pub struct Material(wgpu::BindGroup);
+
+/// What a surface that shines is drawn with.
+#[derive(Clone)]
+pub struct Shiny(wgpu::BindGroup);
+
+/// What the surface is made of, which can be changed.
+pub struct Values(wgpu::Buffer);
+
+/// The textures of a surface that shines, laid out like its paint.
+#[derive(Default)]
+pub struct Maps {
+    /// How strong (red) and how sharp (green) its lights are, from [`Gpu::pairs`].
+    pub strength: Option<Texture>,
+    /// Which way it faces: along the texture to the right (red) and down (green), from [`Gpu::pairs`]. One half is level.
+    pub bumps: Option<Texture>,
+    /// How much light from all around gets there, from [`Gpu::mask`].
+    pub shadow: Option<Texture>,
+}
+
+/// What [`Pass::solid`] draws something with.
+pub enum Solid<'m> {
+    Plain(&'m Material),
+    Shiny(Shiny),
+}
 
 /// A texture and its smaller versions.
 pub struct Texture {
@@ -120,29 +160,33 @@ impl Gpu {
             },
             count: None,
         };
-        let fragment_entry =
-            |ty| wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
-        let layout = |label, entries: [wgpu::BindGroupLayoutEntry; 2]| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+        let fragment_entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
         let view_layout = layout(
             "view",
-            [
+            &[
                 uniform(wgpu::ShaderStages::VERTEX_FRAGMENT),
-                fragment_entry(wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                fragment_entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         );
-        let material_layout = layout(
-            "material",
-            [
-                uniform(wgpu::ShaderStages::FRAGMENT),
-                fragment_entry(wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                }),
-            ],
-        );
+        let texture = |binding| {
+            let ty = wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            };
+            fragment_entry(binding, ty)
+        };
+        let values = uniform(wgpu::ShaderStages::FRAGMENT);
+        let material_layout = layout("material", &[values, texture(1)]);
+        let shiny_layout = layout("shiny", &[vec![values], (1..=7).map(texture).collect()].concat());
 
         // `label` is also the name of the fragment stage
         let pipeline = |label: &str, layouts: &[Option<&wgpu::BindGroupLayout>], is_solid: bool| {
@@ -201,11 +245,37 @@ impl Gpu {
         let surface_layouts = [Some(&view_layout), Some(&material_layout)];
         let surface = pipeline("surface", &surface_layouts, true);
         let blended = pipeline("surface", &surface_layouts, false);
+        let shiny = pipeline("shiny", &[Some(&view_layout), Some(&shiny_layout)], true);
         let masks = pipeline("mask", &surface_layouts, false);
         let lines = pipeline("line", &surface_layouts[..1], false);
-        let white = create_texture(&device, [1, 1], 1, TEXTURE_FORMAT);
-        white.write(&queue, 0, [0, 0], [1, 1], &[255; 4]);
-        Ok(Self { device, queue, target, surface, blended, masks, lines, view_layout, material_layout, white })
+        let single = |format, texel: &[u8]| {
+            let texture = create_texture(&device, [1, 1], 1, format);
+            texture.write(&queue, 0, [0, 0], [1, 1], texel);
+            texture
+        };
+        let white = single(TEXTURE_FORMAT, &[255; 4]);
+        let no_finish = [[0; 4], NO_DETAIL].map(|texel| single(NUMBERS_FORMAT, &texel));
+        let no_maps = NoMaps {
+            strength: single(PAIR_FORMAT, &[255; 2]),
+            bumps: single(PAIR_FORMAT, &[128; 2]),
+            shadow: single(MASK_FORMAT, &[255]),
+        };
+        Ok(Self {
+            device,
+            queue,
+            target,
+            surface,
+            blended,
+            shiny,
+            masks,
+            lines,
+            view_layout,
+            material_layout,
+            shiny_layout,
+            white,
+            no_finish,
+            no_maps,
+        })
     }
 
     pub fn view_binding(&self, filter: Filter) -> ViewBinding {
@@ -251,9 +321,18 @@ impl Gpu {
         texture
     }
 
-    /// A texture with one number per texel, for [`Pass::masks`]. `levels`: it and its smaller versions.
+    /// A texture with one number per texel, for [`Pass::masks`] and [`Maps`]. `levels`: it and its smaller versions.
     pub fn mask(&self, levels: &[(Vec<u8>, [u32; 2])]) -> Texture {
-        let texture = create_texture(&self.device, levels[0].1, levels.len() as u32, MASK_FORMAT);
+        self.numbers(levels, MASK_FORMAT)
+    }
+
+    /// As [`Self::mask`] with two numbers per texel, for [`Maps`].
+    pub fn pairs(&self, levels: &[(Vec<u8>, [u32; 2])]) -> Texture {
+        self.numbers(levels, PAIR_FORMAT)
+    }
+
+    fn numbers(&self, levels: &[(Vec<u8>, [u32; 2])], format: wgpu::TextureFormat) -> Texture {
+        let texture = create_texture(&self.device, levels[0].1, levels.len() as u32, format);
         for (level, (mask, size)) in levels.iter().enumerate() {
             texture.write(&self.queue, level as u32, [0, 0], *size, mask);
         }
@@ -263,6 +342,17 @@ impl Gpu {
     /// A texture without content yet, with all its smaller versions down to a single pixel.
     pub fn empty_texture(&self, size: [u32; 2]) -> Texture {
         create_texture(&self.device, size, size[0].max(size[1]).ilog2() + 1, TEXTURE_FORMAT)
+    }
+
+    /// As [`Self::empty_texture`], for four numbers per texel that are no colour. All texels are the same at first.
+    pub fn even_numbers(&self, size: [u32; 2], texel: [u8; 4]) -> Texture {
+        let levels = size[0].max(size[1]).ilog2() + 1;
+        let texture = create_texture(&self.device, size, levels, NUMBERS_FORMAT);
+        for level in 0..levels {
+            let size = size.map(|side| (side >> level).max(1));
+            texture.write(&self.queue, level, [0, 0], size, &texel.repeat(size[0] as usize * size[1] as usize));
+        }
+        texture
     }
 
     /// Replaces a part of a texture. `level`: 0 is the full size, 1 half of it and so on.
@@ -288,6 +378,53 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: texture },
             ],
+        }))
+    }
+
+    /// Nothing is in them yet.
+    pub fn values(&self) -> Values {
+        Values(self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shiny"),
+            size: size_of::<Surface>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    }
+
+    pub fn write_values(&self, values: &Values, surface: &Surface) {
+        self.queue.write_buffer(&values.0, 0, bytemuck::bytes_of(surface));
+    }
+
+    /// `finishes`: as [`paint_core::Layered::Finishes`] and [`paint_core::Layered::Details`] say. `patterns`: a pair of them, which
+    /// [`Surface`] chooses from.
+    pub fn shiny(
+        &self,
+        values: &Values,
+        colours: &Texture,
+        maps: &Maps,
+        finishes: Option<&[Texture; 2]>,
+        patterns: &Texture,
+    ) -> Shiny {
+        let none = &self.no_maps;
+        let [finishes, details] = finishes.unwrap_or(&self.no_finish);
+        let textures = [
+            colours,
+            finishes,
+            maps.strength.as_ref().unwrap_or(&none.strength),
+            maps.bumps.as_ref().unwrap_or(&none.bumps),
+            maps.shadow.as_ref().unwrap_or(&none.shadow),
+            details,
+            patterns,
+        ];
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: values.0.as_entire_binding() }];
+        entries.extend((1..).zip(textures).map(|(binding, texture)| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(&texture.view),
+        }));
+        Shiny(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shiny"),
+            layout: &self.shiny_layout,
+            entries: &entries,
         }))
     }
 
@@ -464,10 +601,20 @@ impl<D: Fn(&mut Pass<'_>) + Send + Sync> CallbackTrait for Picture<D> {
 }
 
 impl Pass<'_> {
-    /// Surfaces that hide what is behind them.
-    pub fn solid<'m>(&mut self, surfaces: &Surfaces, parts: impl IntoIterator<Item = (Range<usize>, &'m Material)>) {
-        self.pass.set_pipeline(&self.gpu.surface);
-        self.triangles(surfaces, parts);
+    /// Surfaces that hide what is behind them. Of two in the same place the later one is seen.
+    pub fn solid<'m>(&mut self, surfaces: &Surfaces, parts: impl IntoIterator<Item = (Range<usize>, Solid<'m>)>) {
+        for (triangles, solid) in parts {
+            match solid {
+                Solid::Plain(material) => {
+                    self.pass.set_pipeline(&self.gpu.surface);
+                    self.triangles(surfaces, [(triangles, material)]);
+                }
+                Solid::Shiny(shiny) => {
+                    self.pass.set_pipeline(&self.gpu.shiny);
+                    self.triangles_with(surfaces, [(triangles, &shiny.0)]);
+                }
+            }
+        }
     }
 
     /// See-through surfaces. Draw these last.
@@ -484,10 +631,18 @@ impl Pass<'_> {
     }
 
     fn triangles<'m>(&mut self, surfaces: &Surfaces, parts: impl IntoIterator<Item = (Range<usize>, &'m Material)>) {
+        self.triangles_with(surfaces, parts.into_iter().map(|(triangles, material)| (triangles, &material.0)));
+    }
+
+    fn triangles_with<'m>(
+        &mut self,
+        surfaces: &Surfaces,
+        parts: impl IntoIterator<Item = (Range<usize>, &'m wgpu::BindGroup)>,
+    ) {
         self.pass.set_vertex_buffer(0, surfaces.vertices.slice(..));
         self.pass.set_index_buffer(surfaces.indices.slice(..), wgpu::IndexFormat::Uint32);
         for (triangles, material) in parts {
-            self.pass.set_bind_group(1, &material.0, &[]);
+            self.pass.set_bind_group(1, material, &[]);
             self.pass.draw_indexed(triangles.start as u32 * 3..triangles.end as u32 * 3, 0, 0..1);
         }
     }

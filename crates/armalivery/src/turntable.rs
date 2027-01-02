@@ -75,7 +75,7 @@ impl Turntable {
                 view_projection: camera.view_projection(aspect),
                 eye: camera.eye(),
                 line_offset: 0.0,
-                light: camera.light_direction(),
+                light: self.vehicle.light(&self.display, &camera),
                 lit: if self.display.lit { 1.0 } else { 0.0 },
             };
             let picture = self.gpu.draw_off_screen(&screen, &view, &globals, self.background, |pass| {

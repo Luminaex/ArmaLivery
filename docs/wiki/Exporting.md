@@ -4,11 +4,15 @@
 
 1. Press **Send to game**. With several Arma 3 profiles, ArmaLivery asks once which one you play with;
    [Settings](Settings.md) can change it.
-2. In Arma 3, open the editor on the map **Virtual Reality**, open the scenario `ArmaLivery_live_test` and play it in
-   singleplayer. What is open stands in a row in front of you, each tab with its own painting. The action menu (the mouse wheel)
+   The button beside it chooses the map: **Virtual Reality**, which loads fast, or **Altis**, on the main runway.
+2. In Arma 3, open the editor on that map, open the scenario `ArmaLivery_live_test` and play it in singleplayer. Each map has
+   a scenario of its own, which shows only what was sent to it. What is open stands in a row in front of you, each tab with its own painting. The action menu (the mouse wheel)
    takes you to each: **Go to ...**.
 3. Paint on, press **Send to game** again and switch back to the game: it changes after about a second. What you opened in the
    meantime comes along, and what you closed goes.
+
+The action menu also sets the time of day, and warms or cools the engines of the vehicles. You carry a laser designator, whose
+thermal view (the key for night vision, pressed twice) shows layers that are marked as **Thermal**.
 
 It needs no mod, but Arma 3 2.20 or newer. If nothing changes, look whether the scenario is really playing and whether it is
 in the profile that you play with. A profile that the game was told to keep elsewhere (`-profiles`) is not found. It has been

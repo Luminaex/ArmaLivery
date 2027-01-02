@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -61,6 +62,53 @@ pub struct Text {
     pub bold: bool,
     pub italic: bool,
     pub colour: [u8; 3],
+    /// Since version 7 of the projects.
+    #[serde(default)]
+    pub typesetting: Typesetting,
+}
+
+/// How the letters of a text stand to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Typesetting {
+    /// Added between letters, in heights of a capital letter.
+    pub letter_spacing: f32,
+    /// This many times the usual way from one line to the next.
+    pub line_spacing: f32,
+    /// How far the letters lean to the right, in degrees. Italic letters lean this much further.
+    pub slant: f32,
+    pub align: TextAlign,
+}
+
+/// Where lines go that are shorter than the longest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextAlign {
+    Left,
+    Centre,
+    Right,
+}
+
+impl Default for Typesetting {
+    fn default() -> Self {
+        Self { letter_spacing: 0.0, line_spacing: 1.0, slant: 0.0, align: TextAlign::Centre }
+    }
+}
+
+impl Typesetting {
+    pub const LETTER_SPACINGS: RangeInclusive<f32> = -0.5..=3.0;
+    pub const LINE_SPACINGS: RangeInclusive<f32> = 0.4..=4.0;
+    pub const SLANTS: RangeInclusive<f32> = -45.0..=45.0;
+
+    pub(crate) fn check(&self) -> Result<()> {
+        for (name, value, range) in [
+            ("letter spacing", self.letter_spacing, Self::LETTER_SPACINGS),
+            ("line spacing", self.line_spacing, Self::LINE_SPACINGS),
+            ("slant", self.slant, Self::SLANTS),
+        ] {
+            ensure!(range.contains(&value), "it has a {name} of {value}");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

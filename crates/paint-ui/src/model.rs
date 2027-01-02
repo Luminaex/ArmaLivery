@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bvh::{Beams, Bvh, Hit, Nearest, Ray};
+use crate::camera::Camera;
 use crate::canvas::Canvas;
-use crate::gpu::{self, Gpu, LineVertex, Lines, Material, Pass, SurfaceVertex, Surfaces};
+use crate::gpu::{self, Gpu, LineVertex, Lines, Material, Pass, Solid, SurfaceVertex, Surfaces};
 use crate::mesh::{Group, Hidden, Kind, Mesh, PartState};
 use crate::selecting::SelectionMarks;
+use crate::shine::Shine;
 
 const GLASS: [f32; 3] = [0.18, 0.23, 0.27];
 const WIRE: [u8; 4] = [90, 210, 255, 110];
@@ -30,6 +32,8 @@ pub struct Model {
     pub slots: Vec<SlotLayout>,
     /// Parts of other variants that have slots which this one does not have.
     pub elsewhere: Vec<Triangle>,
+    /// What the slots are made of, if the program knows; otherwise they are shown plain.
+    pub shine: Option<Shine>,
     bvh: Bvh,
     surfaces: Surfaces,
     /// One per group of the mesh.
@@ -91,6 +95,10 @@ pub struct SlotLayout {
 #[derive(Clone)]
 pub struct Display {
     pub lit: bool,
+    /// Whether the slots shine as what they are made of, if that is known. Only when `lit`.
+    pub materials: bool,
+    /// Where the light comes from when they do.
+    pub sun: Sun,
     pub wireframe: bool,
     pub grid: bool,
     pub hidden_parts: bool,
@@ -104,6 +112,23 @@ pub struct Display {
     pub extra_starts: Vec<PartState>,
     /// The open vehicle's model.
     pub model: String,
+}
+
+/// In degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sun {
+    /// About the up axis: 0 is the rear of the model, and 90 its right.
+    pub turn: f32,
+    /// Over the horizon.
+    pub height: f32,
+}
+
+impl Sun {
+    /// Towards it.
+    fn direction(self) -> Vec3 {
+        let (turn, height) = (self.turn.to_radians(), self.height.to_radians());
+        Vec3::new(turn.sin() * height.cos(), height.sin(), turn.cos() * height.cos())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +156,8 @@ impl Default for Display {
     fn default() -> Self {
         Self {
             lit: true,
+            materials: true,
+            sun: Sun { turn: 110.0, height: 40.0 },
             wireframe: false,
             grid: true,
             hidden_parts: false,
@@ -213,6 +240,7 @@ impl Model {
             looks,
             slots,
             elsewhere,
+            shine: None,
             glass_tinted: glass(0.45),
             glass_dark: glass(1.0),
             wire: gpu.lines(&wire),
@@ -229,6 +257,16 @@ impl Model {
         self.bvh = bvh(&self.mesh);
         self.surfaces = gpu.surfaces(&surface_vertices(&self.mesh), &self.mesh.triangles);
         self.wire = gpu.lines(&wireframe(&self.mesh).0);
+    }
+
+    /// Whether the slots shine as what they are made of.
+    pub fn shows_materials(&self, display: &Display) -> bool {
+        display.lit && display.materials && self.shine.is_some()
+    }
+
+    /// Towards the light. The plain look has it over the viewer's shoulder, while the sun stays where it is.
+    pub fn light(&self, display: &Display, camera: &Camera) -> Vec3 {
+        if self.shows_materials(display) { display.sun.direction() } else { camera.light_direction() }
     }
 
     /// The corners of everything that is shown.
@@ -298,25 +336,30 @@ impl Model {
         selected: Option<(&SelectionMarks, bool)>,
     ) {
         let shown = || (0..self.mesh.groups.len()).filter(|&g| display.shows(&self.mesh.groups[g]));
-        let parts = |see_through: bool| {
-            shown().filter_map(move |g| {
-                let group = &self.mesh.groups[g];
-                let (material, is_see_through) = match (group.kind, display.glass) {
-                    (Kind::Textured, _) => (&self.looks[g].material, self.looks[g].see_through),
-                    (Kind::Glass, Glass::Dark) => (&self.glass_dark, false),
-                    (Kind::Glass, _) => (&self.glass_tinted, true),
-                };
-                (is_see_through == see_through).then(|| (group.triangles.clone(), material))
-            })
+        // its material and whether it is see-through
+        let look = |g: usize| match (self.mesh.groups[g].kind, display.glass) {
+            (Kind::Textured, _) => (&self.looks[g].material, self.looks[g].see_through),
+            (Kind::Glass, Glass::Dark) => (&self.glass_dark, false),
+            (Kind::Glass, _) => (&self.glass_tinted, true),
         };
-        pass.solid(&self.surfaces, parts(false));
+        let shine = self.shine.as_ref().filter(|_| self.shows_materials(display));
+        let solid = shown().filter_map(|g| {
+            let group = &self.mesh.groups[g];
+            let (material, is_see_through) = look(g);
+            let shiny = || shine?.of(group.slot.filter(|_| group.kind == Kind::Textured)?);
+            let solid = || shiny().map_or(Solid::Plain(material), Solid::Shiny);
+            (!is_see_through).then(|| (group.triangles.clone(), solid()))
+        });
+        pass.solid(&self.surfaces, solid);
         if display.grid {
             pass.lines(&self.grid, self.grid_part.clone());
         }
         if display.wireframe {
             shown().for_each(|g| pass.lines(&self.wire, self.wire_parts[g].clone()));
         }
-        pass.blended(&self.surfaces, parts(true));
+        let see_through = shown().map(|g| (g, look(g))).filter(|(_, (_, is_see_through))| *is_see_through);
+        let see_through = see_through.map(|(g, (material, _))| (self.mesh.groups[g].triangles.clone(), material));
+        pass.blended(&self.surfaces, see_through);
         if let Some(shared) = shared {
             let marked = shown().filter_map(|g| {
                 let group = &self.mesh.groups[g];
@@ -390,7 +433,7 @@ impl Worn {
     }
 
     pub fn draw(&self, pass: &mut Pass<'_>) {
-        pass.solid(&self.surfaces, [(0..self.triangles, &self.material)]);
+        pass.solid(&self.surfaces, [(0..self.triangles, Solid::Plain(&self.material))]);
     }
 
     /// The corners of its triangles.

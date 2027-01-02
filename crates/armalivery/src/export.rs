@@ -29,6 +29,8 @@ pub struct Export {
     colour: Option<String>,
     /// How many painted slots are not in it, because only other colours have them.
     left_out: usize,
+    /// Whether any layer that is shown has a finish, which is not in it.
+    pub has_finishes: bool,
     /// Starts the name of the file with the code.
     name: String,
 }
@@ -112,7 +114,8 @@ impl Export {
         let is_left_out = |slot: &usize| document.is_painted(*slot) && textures.iter().all(|other| other.slot != *slot);
         let left_out = (0..slots.len()).filter(is_left_out).count();
         let first = slots.first().and_then(|slot| find(&slot.origin.class)).unwrap_or(&variants[0]);
-        Self { folder, category, textures, codes, chosen: 0, colour, left_out, name: first.class.to_lowercase() }
+        let (name, has_finishes) = (first.class.to_lowercase(), has_finishes(document));
+        Self { folder, category, textures, codes, chosen: 0, colour, left_out, has_finishes, name }
     }
 
     /// The painted slots of a model of the user's own, without code: how the game gets to them is up to the user's addon.
@@ -126,7 +129,8 @@ impl Export {
             }
         }
         let (codes, name) = Default::default();
-        Self { folder, category: Category::Own, textures, codes, chosen: 0, colour: None, left_out, name }
+        let (category, has_finishes) = (Category::Own, has_finishes(document));
+        Self { folder, category, textures, codes, chosen: 0, colour: None, left_out, has_finishes, name }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -196,6 +200,11 @@ impl Export {
                 "The squad logo is set by its name, \"clan\". When a player whose own squad has a logo gets in, the game may \
                  put that one in its place. This has not been tried yet."
                     .into(),
+            );
+        }
+        if self.has_finishes {
+            notes.push(
+                "The finishes of your layers are not in this export: in the game, only Send to game shows them.".into(),
             );
         }
         notes
@@ -275,6 +284,10 @@ impl Export {
     }
 }
 
+fn has_finishes(document: &Document) -> bool {
+    (0..document.slots().len()).any(|slot| !document.finishes(slot).is_empty())
+}
+
 /// The class and the number there that the file for a texture gets its name from: those that had it first, or else the first
 /// that have it, so that the name stays the same whichever variant is open.
 fn named_after<'a>(slot: usize, info: &'a Slot, base: &str, variants: &'a [Variant]) -> (&'a str, usize) {
@@ -310,10 +323,14 @@ pub fn logo_selector() -> String {
 
 /// The `.paa` file with these mips, the largest first.
 pub fn paa(chain: Vec<(Vec<Pixel>, [u32; 2])>) -> Result<Vec<u8>> {
+    Ok(paa::write(&images(chain))?)
+}
+
+/// The mips for one of the other kinds of `.paa` file.
+pub fn images(chain: Vec<(Vec<Pixel>, [u32; 2])>) -> Vec<Image> {
     let image =
         |(pixels, [width, height]): (Vec<Pixel>, [u32; 2])| Image { width, height, rgba: pixels.into_flattened() };
-    let images: Vec<_> = chain.into_iter().map(image).collect();
-    Ok(paa::write(&images)?)
+    chain.into_iter().map(image).collect()
 }
 
 fn write_png(to: impl Write, pixels: &[Pixel], [width, height]: [u32; 2]) -> Result<()> {

@@ -13,10 +13,13 @@ mod layouts;
 mod live;
 mod local_data;
 mod log;
+mod material_panel;
+mod materials;
 mod mesh;
 mod moving;
 mod own_model;
 mod parts;
+mod patterns;
 mod remembered;
 mod report;
 mod settings;
@@ -34,7 +37,7 @@ use anyhow::{Result, anyhow};
 use eframe::egui;
 use paint_ui::{
     autosave, brushes, camera, canvas, community, controls, decals, editor, gpu, job, kept, local_files, model, open,
-    palettes, shortcuts, theme, views, whole_file, widgets,
+    palettes, shine, shortcuts, theme, views, whole_file, widgets,
 };
 
 /// `armalivery [class]`: opens that vehicle at start.

@@ -10,23 +10,22 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use paint_core::{Document, mips};
+use serde::{Deserialize, Serialize};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 use crate::app::OpenVehicle;
 use crate::catalogue::{Category, Subject};
 use crate::export;
+use crate::materials::{Material, ToSend};
 use crate::mesh::SQUAD_LOGO;
 use crate::tabs;
 use crate::whole_file;
 
 /// What the editor calls the mission.
 pub const NAME: &str = "ArmaLivery_live_test";
-/// The map that the mission is on: "Virtual Reality" in the editor.
 /// Why a model of the user's own does not go there.
 pub const NOT_OWN: &str = "Only what is in the game can be sent to it. Export the textures and use them in your addon";
-const WORLD: &str = "VR";
-const MISSION: &str = include_str!("live/mission.sqm");
 const SCRIPT: &str = include_str!("live/init.sqf");
 /// Says that the folder is ours.
 const MARK: &str = "made_by_ArmaLivery.txt";
@@ -34,6 +33,51 @@ const MARK_TEXT: &str = "ArmaLivery made this mission to show in the game what y
                          deletes the older textures there. You can delete the whole folder; it is made again when needed.\n";
 /// The folder in the mission for what is sent.
 const LIVE: &str = "live";
+
+/// The maps that the mission can be on. Each has a mission of its own, and what was sent to one is not in the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum World {
+    #[default]
+    #[serde(rename = "VR")]
+    Vr,
+    Altis,
+}
+
+impl World {
+    pub const ALL: [Self; 2] = [Self::Vr, Self::Altis];
+
+    /// The game's name for it, which the mission's folder ends with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vr => "VR",
+            Self::Altis => "Altis",
+        }
+    }
+
+    /// What the game's editor calls it.
+    pub fn in_editor(self) -> &'static str {
+        match self {
+            Self::Vr => "Virtual Reality",
+            Self::Altis => "Altis",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Vr => "An empty plain, which is there in a moment",
+            Self::Altis => {
+                "On the runway of the main airport, in daylight among real surroundings. It takes longer to load"
+            }
+        }
+    }
+
+    fn mission(self) -> &'static str {
+        match self {
+            Self::Vr => include_str!("live/mission.sqm"),
+            Self::Altis => include_str!("live/mission_altis.sqm"),
+        }
+    }
+}
 
 /// The user's documents folder, wherever it was moved to.
 pub fn documents() -> Result<PathBuf> {
@@ -91,6 +135,7 @@ pub struct Item {
     /// Whether the model has plates for a squad's logo, which the document may have no slot for.
     pub has_logo_plates: bool,
     pub document: Document,
+    pub materials: ToSend,
 }
 
 impl Item {
@@ -101,18 +146,22 @@ impl Item {
             category: open.vehicle.category,
             has_logo_plates: open.vehicle.has_logo_plates,
             document: open.canvas.document.clone(),
+            materials: open.vehicle.materials.to_send(&open.vehicle.mesh.slots, &open.canvas.document),
         }
     }
 }
 
-/// Writes everything that is painted on the items for the mission in `profile`, and the mission itself if it is not there yet.
-/// What was sent before and is not among them goes away there.
-pub fn send(profile: &Path, items: &[Item]) -> Result<()> {
-    let live = prepare(profile)?;
+/// Writes everything that is painted on the items for the mission on that map in `profile`, and the mission itself if it is not there yet.
+/// What was sent before and is not among them goes away there. Returns whether the mission's script was an older one, which a
+/// preview that is running goes on with.
+pub fn send(profile: &Path, world: World, items: &[Item]) -> Result<bool> {
+    let (live, was_older) = prepare(profile, world)?;
     let number = newest(&live)? + 1;
     let mut entries = Vec::new();
     for (place, item) in items.iter().enumerate() {
-        let textures = write_textures(&live, &format!("{number}_{place}"), item)?;
+        let start = format!("{number}_{place}");
+        let textures = write_textures(&live, &start, item)?.join(",");
+        let materials = write_materials(&live, &start, item)?.join(",");
         let kind = match item.category.subject() {
             Subject::Vehicle => "vehicle",
             Subject::Uniform if item.category == Category::Person => "person",
@@ -123,11 +172,12 @@ pub fn send(profile: &Path, items: &[Item]) -> Result<()> {
         let class = &item.class;
         let earlier = items[..place].iter().filter(|other| other.class == *class).count();
         let name = in_menu(&item.name);
-        entries.push(format!("[\"{class} {earlier}\",\"{kind}\",\"{class}\",\"{name}\",[{}]]", textures.join(",")));
+        entries.push(format!("[\"{class} {earlier}\",\"{kind}\",\"{class}\",\"{name}\",[{textures}],[{materials}]]"));
     }
     let manifest = format!("[{}]", entries.join(","));
     whole_file::write(&live.join(format!("manifest_{number}.txt")), |file| Ok(file.write_all(manifest.as_bytes())?))?;
-    clean_up(&live, number)
+    clean_up(&live, number)?;
+    Ok(was_older)
 }
 
 /// A name for the game's action menu, which reads it as XML.
@@ -159,10 +209,27 @@ fn write_textures(live: &Path, start: &str, item: &Item) -> Result<Vec<String>> 
     Ok(textures)
 }
 
-/// Makes the mission where it is missing. Returns its folder for what is sent.
-fn prepare(profile: &Path) -> Result<PathBuf> {
+/// As [`write_textures`], for the materials and the textures they need.
+fn write_materials(live: &Path, start: &str, item: &Item) -> Result<Vec<String>> {
+    let write = |(number, slot, material): &(usize, usize, Option<Material>)| {
+        let Some(material) = material else { return Ok(format!("[{number},\"#reset\"]")) };
+        let path = |ending: &str| live.join(format!("{start}_{number}_{ending}.paa"));
+        let files = material.files(&item.document, *slot, path)?;
+        for (path, texture) in &files.textures {
+            whole_file::write(path, |file| Ok(file.write_all(texture)?))?;
+        }
+        let text = files.text;
+        let name = format!("{start}_{number}.rvmat");
+        whole_file::write(&live.join(&name), |file| Ok(file.write_all(text.as_bytes())?))?;
+        Ok(format!("[{number},\"{LIVE}\\{name}\"]"))
+    };
+    item.materials.materials.iter().map(write).collect()
+}
+
+/// Makes the mission where it is missing. Returns its folder for what is sent, and whether it had an older script.
+fn prepare(profile: &Path, world: World) -> Result<(PathBuf, bool)> {
     let missions = profile.join("missions");
-    let mission = missions.join(format!("{NAME}.{WORLD}"));
+    let mission = missions.join(format!("{NAME}.{}", world.name()));
     let mark = mission.join(MARK);
     if !mission.exists() {
         let create = || fs::create_dir_all(&missions).and_then(|()| fs::create_dir(&mission));
@@ -179,16 +246,17 @@ fn prepare(profile: &Path) -> Result<PathBuf> {
     // the user may have changed the mission in the editor
     let sqm = mission.join("mission.sqm");
     if !sqm.exists() {
-        whole_file::write(&sqm, |file| Ok(file.write_all(MISSION.as_bytes())?))?;
+        whole_file::write(&sqm, |file| Ok(file.write_all(world.mission().as_bytes())?))?;
     }
     // the script belongs to this version of the program; a running game may hold it open, so only when it differs
     let script = mission.join("init.sqf");
-    if !script.exists()
-        || fs::read(&script).with_context(|| format!("could not read {}", script.display()))? != SCRIPT.as_bytes()
-    {
+    let is_there = script.exists();
+    let is_same = is_there
+        && fs::read(&script).with_context(|| format!("could not read {}", script.display()))? == SCRIPT.as_bytes();
+    if !is_same {
         whole_file::write(&script, |file| Ok(file.write_all(SCRIPT.as_bytes())?))?;
     }
-    Ok(live)
+    Ok((live, is_there && !is_same))
 }
 
 fn files(live: &Path) -> Result<Vec<String>> {
@@ -204,10 +272,10 @@ fn newest(live: &Path) -> Result<u32> {
     Ok(files(live)?.iter().filter_map(number).max().unwrap_or(0))
 }
 
-/// Deletes the textures of all but the last two times: a paused game still shows the ones before. The manifests stay, as
-/// the script counts up from the first one; they are tiny.
+/// Deletes the textures and materials of all but the last two times: a paused game still shows the ones before. The
+/// manifests stay, as the script counts up from the first one; they are tiny.
 fn clean_up(live: &Path, number: u32) -> Result<()> {
-    for file in files(live)?.iter().filter(|file| file.ends_with(".paa")) {
+    for file in files(live)?.iter().filter(|file| file.ends_with(".paa") || file.ends_with(".rvmat")) {
         let its = file.split_once('_').and_then(|(number, _)| number.parse::<u32>().ok());
         if its.is_some_and(|its| its != number && its + 1 != number) {
             // the game may hold it open: then it goes another time
@@ -221,9 +289,10 @@ fn clean_up(live: &Path, number: u32) -> Result<()> {
 mod tests {
     use a3_formats::paa::Paa;
     use glam::Vec3;
-    use paint_core::{Brush, Dab, Ink, Slot, Stroke, Surface, Tip};
+    use paint_core::{Brush, Dab, Finish, Ink, Slot, Stroke, Surface, Tip};
 
     use super::*;
+    use crate::materials::tests::{of_a_spot, with_a_spot};
 
     /// A documents folder of the test's own, in the temporary folder.
     fn scratch(test: &str) -> PathBuf {
@@ -262,7 +331,7 @@ mod tests {
 
     fn item(class: &str, category: Category, document: Document) -> Item {
         let (name, class) = (format!("My {class}"), class.to_owned());
-        Item { name, class, category, has_logo_plates: false, document }
+        Item { name, class, category, has_logo_plates: false, document, materials: ToSend::default() }
     }
 
     fn sorted(live: &Path) -> Vec<String> {
@@ -278,13 +347,14 @@ mod tests {
         let live = mission.join("live");
         let manifest = |number| fs::read_to_string(live.join(format!("manifest_{number}.txt"))).unwrap();
 
-        send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[0, 2]))]).unwrap();
-        assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), MISSION);
+        let was_older = send(&profile, World::Vr, &[item("B_Heli_F", Category::Helicopter, painted(&[0, 2]))]).unwrap();
+        assert!(!was_older);
+        assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), World::Vr.mission());
         assert_eq!(fs::read_to_string(mission.join("init.sqf")).unwrap(), SCRIPT);
         assert_eq!(sorted(&live), ["1_0_0_camo1_co.paa", "1_0_2_clan_sign_ca.paa", "manifest_1.txt"]);
         assert_eq!(
             manifest(1),
-            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"live\1_0_2_clan_sign_ca.paa"]]]]"##
+            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"live\1_0_2_clan_sign_ca.paa"]],[]]]"##
         );
         let texture = fs::read(live.join("1_0_0_camo1_co.paa")).unwrap();
         let texture = Paa::parse(&texture).unwrap().decode(0).unwrap();
@@ -294,13 +364,14 @@ mod tests {
         fs::write(mission.join("mission.sqm"), "at night").unwrap();
         fs::write(mission.join("init.sqf"), "old").unwrap();
         fs::write(live.join("mine.paa"), "not ours").unwrap();
-        send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[1]))]).unwrap();
+        let was_older = send(&profile, World::Vr, &[item("B_Heli_F", Category::Helicopter, painted(&[1]))]).unwrap();
+        assert!(was_older, "a preview that is running must be started again");
         assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), "at night");
         assert_eq!(fs::read_to_string(mission.join("init.sqf")).unwrap(), SCRIPT);
-        assert!(manifest(2).ends_with(r##",[[0,"#reset"],[1,"live\2_0_1_camo2_co.paa"],[2,"#reset"]]]]"##));
+        assert!(manifest(2).ends_with(r##",[[0,"#reset"],[1,"live\2_0_1_camo2_co.paa"],[2,"#reset"]],[]]]"##));
         assert!(live.join("1_0_0_camo1_co.paa").exists(), "a paused game may still show it");
 
-        send(&profile, &[item("U_F", Category::Military, painted(&[0]))]).unwrap();
+        send(&profile, World::Vr, &[item("U_F", Category::Military, painted(&[0]))]).unwrap();
         assert!(manifest(3).starts_with(r#"[["U_F 0","uniform","U_F","My U_F",[[0,"live\3_"#));
         assert_eq!(
             sorted(&live),
@@ -314,7 +385,7 @@ mod tests {
             ]
         );
         for (category, kind) in [(Category::Person, "person"), (Category::Bag, "backpack")] {
-            send(&profile, &[item("Class_F", category, painted(&[0]))]).unwrap();
+            send(&profile, World::Vr, &[item("Class_F", category, painted(&[0]))]).unwrap();
             assert!(manifest(newest(&live).unwrap()).starts_with(&format!("[[\"Class_F 0\",\"{kind}\",")));
         }
         // the squad logo goes by its name, and is taken off when the document has none
@@ -322,9 +393,13 @@ mod tests {
         let without = numbered(vec![slot("camo1", 255)]);
         let with = numbered(vec![slot("camo1", 255), slot(SQUAD_LOGO, 0)]);
         for document in [with, without] {
-            send(&profile, &[Item { has_logo_plates: true, ..item("B_Heli_F", Category::Helicopter, document) }])
-                .unwrap();
-            let expected = r##",[[0,"#reset"],["clan","#reset"]]]]"##;
+            send(
+                &profile,
+                World::Vr,
+                &[Item { has_logo_plates: true, ..item("B_Heli_F", Category::Helicopter, document) }],
+            )
+            .unwrap();
+            let expected = r##",[[0,"#reset"],["clan","#reset"]],[]]]"##;
             assert!(manifest(newest(&live).unwrap()).ends_with(expected));
         }
         for kind in ["vehicle", "person", "uniform", "backpack"] {
@@ -339,21 +414,71 @@ mod tests {
         let heli = |slots: &[usize]| item("B_Heli_F", Category::Helicopter, painted(slots));
         let named = |name: &str, item: Item| Item { name: name.into(), ..item };
         let bag = item("B_Bag_F", Category::Bag, painted(&[1]));
-        send(&profile, &[heli(&[0]), named("Red & \"<new>\"", heli(&[0])), bag]).unwrap();
+        send(&profile, World::Vr, &[heli(&[0]), named("Red & \"<new>\"", heli(&[0])), bag]).unwrap();
         let live = profile.join("missions").join("ArmaLivery_live_test.VR").join("live");
         let manifest = |number| fs::read_to_string(live.join(format!("manifest_{number}.txt"))).unwrap();
         let expected = [
-            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]]],"##,
-            r##"["B_Heli_F 1","vehicle","B_Heli_F","Red &amp; '&lt;new&gt;'",[[0,"live\1_1_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]]],"##,
-            r##"["B_Bag_F 0","backpack","B_Bag_F","My B_Bag_F",[[0,"#reset"],[1,"live\1_2_1_camo2_co.paa"],[2,"#reset"]]]]"##,
+            r##"[["B_Heli_F 0","vehicle","B_Heli_F","My B_Heli_F",[[0,"live\1_0_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]],[]],"##,
+            r##"["B_Heli_F 1","vehicle","B_Heli_F","Red &amp; '&lt;new&gt;'",[[0,"live\1_1_0_camo1_co.paa"],[1,"#reset"],[2,"#reset"]],[]],"##,
+            r##"["B_Bag_F 0","backpack","B_Bag_F","My B_Bag_F",[[0,"#reset"],[1,"live\1_2_1_camo2_co.paa"],[2,"#reset"]],[]]]"##,
         ];
         assert_eq!(manifest(1), expected.concat());
         assert_eq!(sorted(&live).len(), 4);
         // the second one takes the place of the first once that is closed
-        send(&profile, &[heli(&[2])]).unwrap();
+        send(&profile, World::Vr, &[heli(&[2])]).unwrap();
         assert!(manifest(2).starts_with(r#"[["B_Heli_F 0","#) && !manifest(2).contains("B_Bag_F"));
-        send(&profile, &[heli(&[2])]).unwrap();
+        send(&profile, World::Vr, &[heli(&[2])]).unwrap();
         assert_eq!(sorted(&live).iter().filter(|file| file.starts_with("1_")).count(), 0, "all of them go");
+        fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn each_map_has_a_mission_of_its_own() {
+        let profile = scratch("maps");
+        let (slots, document) = with_a_spot(Some(Finish::CUSTOM));
+        for world in World::ALL {
+            let materials = of_a_spot(&slots, &document);
+            let item = Item { materials, ..item("B_Heli_F", Category::Helicopter, document.clone()) };
+            assert!(!send(&profile, world, &[item]).unwrap());
+            let mission = profile.join("missions").join(format!("ArmaLivery_live_test.{}", world.name()));
+            assert_eq!(fs::read_to_string(mission.join("init.sqf")).unwrap(), SCRIPT);
+            // its own count, and the whole path of the map is that of its own folder
+            let live = mission.join("live");
+            assert_eq!(newest(&live).unwrap(), 1);
+            let text = fs::read_to_string(live.join("1_0_0.rvmat")).unwrap();
+            assert!(text.contains(&format!("texture = \"{}\";", live.join("1_0_0_smdi.paa").display())), "{text}");
+
+            let sqm = fs::read_to_string(mission.join("mission.sqm")).unwrap();
+            assert!(sqm.contains(NAME) && sqm.matches('{').count() == sqm.matches('}').count());
+            let addons = sqm.split("addons[]=").nth(1).unwrap().split(';').next().unwrap();
+            assert!(addons.split('"').skip(1).step_by(2).all(|addon| addon.starts_with("A3_")), "{addons}");
+        }
+        fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn sends_materials_and_takes_them_away_again() {
+        let profile = scratch("materials");
+        let live = profile.join("missions").join("ArmaLivery_live_test.VR").join("live");
+        let send = |finish| {
+            let (slots, document) = with_a_spot(finish);
+            let materials = of_a_spot(&slots, &document);
+            send(&profile, World::Vr, &[Item { materials, ..item("B_Heli_F", Category::Helicopter, document) }])
+                .unwrap();
+            fs::read_to_string(live.join(format!("manifest_{}.txt", newest(&live).unwrap()))).unwrap()
+        };
+        // a finish alone leaves the texture as it is
+        let manifest = send(Some(Finish { alone: true, ..Finish::CUSTOM }));
+        assert!(manifest.ends_with(r##",[[0,"#reset"],[1,"#reset"]],[[0,"live\1_0_0.rvmat"]]]]"##), "{manifest}");
+        let map = live.join("1_0_0_smdi.paa");
+        let text = fs::read_to_string(live.join("1_0_0.rvmat")).unwrap();
+        assert!(text.contains(&format!("texture = \"{}\";", map.display())), "{text}");
+        assert_eq!(Paa::parse(&fs::read(&map).unwrap()).unwrap().mips.len(), 5);
+        for _ in 0..2 {
+            assert!(send(None).ends_with(r##",[[0,"#reset"]]]]"##));
+        }
+        assert!(!live.join("1_0_0.rvmat").exists() && !map.exists());
+        assert!(SCRIPT.contains("setObjectMaterial _x"));
         fs::remove_dir_all(&profile).unwrap();
     }
 
@@ -361,7 +486,8 @@ mod tests {
     fn a_texture_the_game_holds_open_goes_later() {
         use std::os::windows::fs::OpenOptionsExt;
         let profile = scratch("open");
-        let send = |slot| send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[slot]))]).unwrap();
+        let send =
+            |slot| _ = send(&profile, World::Vr, &[item("B_Heli_F", Category::Helicopter, painted(&[slot]))]).unwrap();
         send(0);
         let held = profile.join("missions").join("ArmaLivery_live_test.VR").join("live").join("1_0_0_camo1_co.paa");
         let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&held).unwrap(); // others may only read it
@@ -379,7 +505,7 @@ mod tests {
         let mission = profile.join("missions").join("ArmaLivery_live_test.VR");
         fs::create_dir_all(&mission).unwrap();
         fs::write(mission.join("mission.sqm"), "the user's").unwrap();
-        let error = send(&profile, &[item("B_Heli_F", Category::Helicopter, painted(&[0]))]).unwrap_err();
+        let error = send(&profile, World::Vr, &[item("B_Heli_F", Category::Helicopter, painted(&[0]))]).unwrap_err();
         assert!(format!("{error:#}").contains("was not made by ArmaLivery"));
         assert_eq!(files(&mission).unwrap(), ["mission.sqm"]);
         assert_eq!(fs::read_to_string(mission.join("mission.sqm")).unwrap(), "the user's");

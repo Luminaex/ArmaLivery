@@ -10,7 +10,7 @@ The left button paints: in the 3D view across every texture slot under the brush
 | **B** | Brush. **[** and **]** change its size, and so does **Alt** with a drag of the right button to the side; there are also hardness, opacity, smoothing and **Mirror** (**H**) |
 | **E** | Eraser, on the chosen layer |
 | **S** | Clone: **Alt**+click where to copy from, then paint |
-| **G** | Fill: a single triangle, a whole UV island, or the part of it with a similar colour |
+| **G** | Fill: a single triangle, a whole UV island, or the part of it with a similar colour. **Fill whole slot** fills everything that the model shows of the slot in the UV view, in one step |
 | **I** | Eyedropper (or **Alt**+click with any tool but Clone) |
 | **M** | Select by rectangle, lasso, UV island, triangle or colour. With **Island**, click parts one by one to add them, and click one again to take it out. **Triangle** does the same with [single triangles](#single-triangles). With the others **Shift** adds and **Alt** subtracts; **Ctrl+Shift+I** inverts, **Ctrl+D** clears. **Delete** takes the selected paint off the chosen layers |
 | **T** | Transform: move, scale, turn or flip. **Enter** puts it down, **Esc** cancels |
@@ -48,6 +48,9 @@ A text or a picture has a layer of its own, lies on the surface across panels an
 layer to change, move, turn, scale or flip it. **Another** puts the next one down, like the one in hand, and **To paint** turns
 it into ordinary paint.
 A click in the UV view lays it flat on that texture.
+
+**Spacing**, beside the font, has the letter spacing, the line spacing, a slant for fonts without italics, and whether the lines of a
+text start at the left, are centred or end at the right. For wide or narrow letters drag a side of the box.
 
 Drag it, or its corners, sides and knob. A click anywhere else, on the model or beside it, only lets go of it: nothing moves, and
 nothing new is placed by that click. After that a click on a text or picture takes hold of it, and with Text or Picture a click
@@ -134,7 +137,7 @@ With texts and pictures only:
 - Drag, turn or scale one, and the others follow as if all were on one sheet that is laid onto the model: round bends and over
   gaps they keep their distances along the surface, and moved back they lie as before. What is on another side of the model only
   goes along. Each has its box; the handles are on the one you used last.
-- Font, bold, italic and colour go to all chosen texts. Opacity, blend mode and **Effects** go to all of them; **Hue** there is
+- Font, bold, italic, spacing and colour go to all chosen texts. Opacity, blend mode and **Effects** go to all of them; **Hue** there is
   how to recolour pictures.
 
 They can lie on different slots of the model. What lies flat on another texture than the one you drag, or on the model while you
@@ -147,6 +150,25 @@ texture (most helicopters) only one can be readable, in the game as well; the bo
 
 If you open or hide parts later, ArmaLivery asks which view counts before it changes a text or picture. A project shows a text
 correctly on a PC without its font, but the font is needed to change it.
+
+## Material and finish
+
+The **Material** tab, beside Layers and Slots, has two parts: the layer first, and **Whole slot material** folded away under it. Hold the pointer on a small label there for the whole explanation.
+
+- **Layer**, only where this layer is painted: its finish, with **Relief, wear and heat**. It lies over the slot's material and goes to
+  all chosen layers. **Relief** above 0 makes the paint stand out from the surface, and below 0 cuts it in; you see it at the edges of the
+  paint.
+- **Slot**, the whole texture of this slot: its material, and **Glow**. Glow makes the whole texture shine by itself in the game, not
+  only what you paint. Lamps and mirrors on the same slot get the same material.
+
+To change another slot, choose it in the Slots tab or right click it on the model. Only vehicles can have a material or a finish. The
+3D view shows both roughly, and **Send to game** as they really are. An export has the colours and the wear, and nothing else of them.
+
+![The Material tab, and a helicopter with a chrome stripe, a gloss line and a matte belly on metallic paint](../../docs/media/materials.png?raw=true)
+
+**Materials**, over the 3D view, moves the light, which shows best how a finish shines. It also switches materials and finishes off there.
+
+![The same paint as matte, gloss, polished and chrome while the light moves](../../docs/media/finishes.gif?raw=true)
 
 ## Layers
 

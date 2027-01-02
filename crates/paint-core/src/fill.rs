@@ -1,5 +1,5 @@
-//! The fill tool: colours a triangle, a whole UV island, or the part of it that has much the same colour as where one
-//! clicked.
+//! The fill tool: colours a triangle, a whole UV island, the part of it that has much the same colour as where one
+//! clicked, or all that is used of a slot's texture.
 
 use rayon::prelude::*;
 
@@ -16,7 +16,7 @@ pub struct Fill {
     pub reach: Reach,
 }
 
-/// How far a fill goes from where it starts. It never leaves the UV island.
+/// How far a fill goes from where it starts. Only [`Reach::Slot`] leaves the UV island.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reach {
     /// The clicked triangles and nothing beside them.
@@ -25,6 +25,8 @@ pub enum Reach {
     /// As far as the colours one sees, all layers together, hang together and are no further than this from the first
     /// one: the share (0 to 1) of the whole scale that the most different channel may be off.
     Similar(f32),
+    /// Every shown triangle of the slot, wherever it starts.
+    Slot,
 }
 
 /// What a texel is to the fill, from least to most.
@@ -102,11 +104,12 @@ pub(crate) fn region(
     let islands: Vec<usize> = triangles.iter().map(|&triangle| surface.triangles[triangle].island).collect();
     let on_islands = |number: usize| match reach {
         Reach::Triangle => triangles.contains(&number),
+        Reach::Slot => shown(number),
         _ => islands.contains(&surface.triangles[number].island) && shown(number),
     };
     let mut map = texel_map(surface, slot, on_islands);
     match reach {
-        Reach::Triangle | Reach::Island => {
+        Reach::Triangle | Reach::Island | Reach::Slot => {
             map.iter_mut().filter(|texel| **texel != Texel::Outside).for_each(|texel| *texel = Texel::Filled);
         }
         Reach::Similar(tolerance) => {
@@ -238,6 +241,7 @@ mod tests {
 
     use super::*;
     use crate::document::Slot;
+    use crate::selection::Selection;
     use crate::surface::Triangle;
 
     const SIZE: [u32; 2] = [512, 256];
@@ -299,6 +303,21 @@ mod tests {
         assert_eq!((red_rows.clone().min(), red_rows.max()), (Some(28), Some(99)));
         document.undo();
         assert!(red_columns(&document).is_empty() && !document.can_undo(), "one step");
+    }
+
+    #[test]
+    fn a_slot_is_filled_on_every_shown_island_within_the_selection() {
+        let (mut document, surface) = (document(200, [0, 0, 0, 255]), surface());
+        assert!(fill(&mut document, &surface, &[0], [0, 0], |_| true, red(Reach::Slot)));
+        assert_eq!(red_columns(&document), [(28, 303)], "the gutters of the two meet");
+        document.undo();
+        assert!(red_columns(&document).is_empty() && !document.can_undo(), "one step");
+        fill(&mut document, &surface, &[0], [0, 0], |triangle| triangle < 2, red(Reach::Slot));
+        assert_eq!(red_columns(&document), [(28, 67)], "what is hidden stays as it is");
+        document.undo();
+        document.select(Selection::around(&document, &surface, &[0], [40, 40], |_| true, Reach::Island));
+        fill(&mut document, &surface, &[0], [0, 0], |_| true, red(Reach::Slot));
+        assert_eq!(red_columns(&document), [(28, 67)], "only what is selected");
     }
 
     #[test]

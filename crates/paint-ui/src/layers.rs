@@ -1,7 +1,7 @@
 //! The layer panel.
 
 use eframe::egui::{self, Align2, Key, Sense, Stroke, TextStyle};
-use paint_core::{Blend, Content, Document, Effects, Layer, OutlineEffect, ShadowEffect};
+use paint_core::{Blend, Content, Document, Effects, Finish, Layer, OutlineEffect, Pattern, PatternKind, ShadowEffect};
 
 use crate::canvas::Hand;
 use crate::editor::{Editor, Wish};
@@ -25,6 +25,61 @@ enum Command {
 
 /// What is dragged when a layer is moved: its number.
 struct Dragged(usize);
+
+/// What a layer without a finish has.
+const NO_FINISH: &str = "As the game";
+
+/// What a finish does apart from its shine.
+fn more_finish(ui: &mut egui::Ui, old: Finish, picked: &mut Finish, dragged: &mut Finish) {
+    ui.horizontal_wrapped(|ui| {
+        let hint = "Above 0 the paint stands out from the surface, and below 0 it is cut into it, such as lettering, rivets and \
+                    panel lines. Its edges are what you see of it";
+        ui.label("Relief");
+        let mut percent = dragged.relief * 100.0;
+        let slider = egui::Slider::new(&mut percent, -100.0..=100.0).fixed_decimals(0).suffix("%");
+        if ui.add(slider).on_hover_text(hint).changed() {
+            dragged.relief = percent / 100.0;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let label = old.pattern.map_or("none", |pattern| pattern.kind.label());
+        let list = egui::ComboBox::from_id_salt("pattern").selected_text(format!("Wear: {label}"));
+        let list = list.show_ui(ui, |ui| {
+            if ui.selectable_label(old.pattern.is_none(), "none").clicked() {
+                picked.pattern = None;
+            }
+            for kind in PatternKind::ALL {
+                let is_it = old.pattern.is_some_and(|pattern| pattern.kind == kind);
+                if ui.selectable_label(is_it, kind.label()).clicked() && !is_it {
+                    picked.pattern = Some(Pattern::new(kind));
+                }
+            }
+        });
+        list.response.on_hover_text(
+            "Only a part of the paint is seen, as scratches, chips or grime. Fill a layer with the colour of bare metal or of dirt and \
+             choose one. It is part of the paint, so an export has it too",
+        );
+    });
+    if let Some(pattern) = &mut dragged.pattern {
+        ui.horizontal_wrapped(|ui| {
+            percent_slider(ui, "Amount", &mut pattern.amount, 0.0, "How much of the surface has it");
+            ui.label("Size");
+            let size = egui::Slider::new(&mut pattern.size, Pattern::SIZES[0]..=Pattern::SIZES[1]);
+            ui.add(size.logarithmic(true).fixed_decimals(2).suffix(" m")).on_hover_text("How large its pieces are");
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        let mut is_marked = old.heat.is_some();
+        let hint = "How warm the paint is for a thermal camera, whatever its colour: a marking that only is seen there. The 3D view does \
+                    not show it. With \"Finish only\" it is not seen without one";
+        if ui.checkbox(&mut is_marked, "Thermal").on_hover_text(hint).changed() {
+            picked.heat = is_marked.then_some(1.0);
+        }
+        if let Some(heat) = &mut dragged.heat {
+            percent_slider(ui, "Warmth", heat, 0.0, "0 stays as cold as its surroundings, and 100 is as warm as a hot engine");
+        }
+    });
+}
 
 impl<V: Opened> Editor<'_, V> {
     pub fn layers(&mut self, ui: &mut egui::Ui) {
@@ -147,6 +202,61 @@ impl<V: Opened> Editor<'_, V> {
             let hint = "Outline, shadow and a change of colours for everything on the chosen layers";
             ui.toggle_value(self.effects_open, "Effects").on_hover_text(hint);
         });
+    }
+
+    /// What the chosen layers make of the surface where they are painted, for a program that has a use for it.
+    pub fn finish(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = self.open.as_deref() else { return };
+        let document = &open.canvas.document;
+        let (before, chosen) = (document.layers()[document.active()].finish, document.chosen());
+        let old = before.unwrap_or(Finish::NONE);
+        // what is picked is a step of its own, and what is dragged becomes one once that ends
+        let (mut picked, mut dragged) = (old, old);
+        ui.horizontal_wrapped(|ui| {
+            let label = old.label().unwrap_or(NO_FINISH);
+            let list = egui::ComboBox::from_id_salt("finish").selected_text(format!("Finish: {label}"));
+            let list = list.show_ui(ui, |ui| {
+                let all = [(NO_FINISH, Finish::NONE)].into_iter().chain(Finish::ALL).chain([("Custom", Finish::CUSTOM)]);
+                for (name, finish) in all {
+                    if ui.selectable_label(name == label, name).clicked() && name != label {
+                        picked = old.shining_as(finish);
+                    }
+                }
+            });
+            list.response.on_hover_text(
+                "How the chosen layers shine, wherever they have paint. \"As the game\" leaves the shine as it is under them: the \
+                 game's, or that of a layer further down",
+            );
+            if before.is_some() {
+                ui.checkbox(&mut picked.alone, "Finish only").on_hover_text(
+                    "Only the finish is seen, and not the colours of the layer. Paint it first and then tick this, as you would not \
+                     see what you paint",
+                );
+            }
+        });
+        if !old.keeps_shine {
+            ui.horizontal_wrapped(|ui| {
+                let hint = "How much light it gives back: from dull paint to a mirror";
+                percent_slider(ui, "Shine", &mut dragged.shine, 0.0, hint);
+                let hint = "How small and clear the lights on it are: from a wide glow to points";
+                percent_slider(ui, "Sharpness", &mut dragged.sharpness, 0.0, hint);
+            });
+        }
+        egui::CollapsingHeader::new("Relief, wear and heat").id_salt("more finish").show(ui, |ui| {
+            more_finish(ui, old, &mut picked, &mut dragged);
+        });
+        let set = |document: &mut Document, finish: Finish| {
+            let finish = finish.if_any();
+            chosen.iter().for_each(|&layer| document.change_layer(layer, |layer| layer.finish = finish));
+        };
+        if picked != old {
+            self.step(|document| {
+                set(document, picked);
+                document.commit();
+            });
+        } else if dragged != old {
+            self.change_live(ui.ctx(), |document| set(document, dragged));
+        }
     }
 
     /// The window with the effects of the active layer. What is changed there changes on others that are chosen, too. A
@@ -298,7 +408,9 @@ impl<V: Opened> Editor<'_, V> {
                 Content::Picture(_) => "picture",
             });
             let effects = (!layer.effects.is_none()).then_some("effects");
-            let details = [Some(settings.as_str()).filter(|settings| !settings.is_empty()), effects, kind];
+            let finish = layer.finish.map(Finish::words);
+            let settings = Some(settings.as_str()).filter(|settings| !settings.is_empty());
+            let details = [settings, finish.as_deref(), effects, kind];
             let details = details.into_iter().flatten().collect::<Vec<_>>().join(", ");
             let details = painter.text(inside.right_center(), Align2::RIGHT_CENTER, details, font.clone(), colour);
             let for_name = inside.with_max_x(details.left() - 8.0);

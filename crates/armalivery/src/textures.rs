@@ -13,7 +13,7 @@ use crate::game_files::GameFiles;
 pub enum Texture {
     /// sRGB and alpha, each 0 to 1.
     Colour([f32; 4]),
-    /// The image and, for [`Use::Context`], its smaller versions, each half the size of the one before.
+    /// The image and, unless it is for [`Use::Slot`], its smaller versions, each half the size of the one before.
     Image(Vec<Image>),
     /// The game has no image under this name; the text says why.
     Missing(String),
@@ -25,10 +25,13 @@ pub enum Use {
     Slot,
     /// To be looked at only: a reduced image with its smaller versions.
     Context,
+    /// As [`Use::Context`], larger and with all channels as they are: numbers for the look of a material.
+    Map,
 }
 
 const SLOT_SIZE: u32 = 8192;
 const CONTEXT_SIZE: u32 = 1024;
+const MAP_SIZE: u32 = 2048;
 
 /// Whether the texture's alpha means transparency. In others it is unused or means something else.
 pub fn has_transparency(path: &str) -> bool {
@@ -44,7 +47,7 @@ pub fn load(files: &GameFiles, path: &str, wanted: Use) -> Result<Texture> {
         return Ok(Texture::Missing(format!("{path} is not in the game's files")));
     };
     let data = files.read(&found)?;
-    let images = decode(&data, has_transparency(&found), wanted);
+    let images = decode(&data, has_transparency(&found) || wanted == Use::Map, wanted);
     images.map(Texture::Image).with_context(|| format!("could not read {found}"))
 }
 
@@ -67,7 +70,7 @@ pub fn load_file(path: &Path, wanted: Use) -> Result<Vec<Image>> {
             |(pixels, [width, height]): (Vec<_>, [u32; 2])| Image { width, height, rgba: pixels.into_flattened() };
         Ok(match wanted {
             Use::Slot => vec![image((pixels, size))],
-            Use::Context => {
+            Use::Context | Use::Map => {
                 let fits = |(_, size): &(Vec<_>, [u32; 2])| size[0].max(size[1]) <= CONTEXT_SIZE;
                 mips::chain(pixels, size).into_iter().filter(fits).map(image).collect()
             }
@@ -81,7 +84,11 @@ fn has_ending(path: &Path, ending: &str) -> bool {
 }
 
 fn decode(data: &[u8], keep_alpha: bool, wanted: Use) -> Result<Vec<Image>> {
-    let max_size = if wanted == Use::Slot { SLOT_SIZE } else { CONTEXT_SIZE };
+    let max_size = match wanted {
+        Use::Slot => SLOT_SIZE,
+        Use::Context => CONTEXT_SIZE,
+        Use::Map => MAP_SIZE,
+    };
     let paa = Paa::parse(data)?;
     let fits = paa.mips.iter().position(|mip| mip.width.max(mip.height) <= max_size);
     let first = fits.with_context(|| format!("no version of the texture is as small as {max_size}"))?;
@@ -102,7 +109,7 @@ fn decode(data: &[u8], keep_alpha: bool, wanted: Use) -> Result<Vec<Image>> {
     Ok(images)
 }
 
-fn procedural_colour(text: &str) -> Result<[f32; 4]> {
+pub fn procedural_colour(text: &str) -> Result<[f32; 4]> {
     let numbers = text.split_once("color(").and_then(|(_, rest)| rest.split_once(')')).map(|(numbers, _)| numbers);
     let Some(numbers) = numbers else { bail!("{text} is a kind of procedural texture that is not supported") };
     let mut colour: [f32; 4] = [0.0, 0.0, 0.0, 1.0];

@@ -8,7 +8,9 @@ mod document;
 mod dynamics;
 mod effects;
 mod fill;
+mod finish;
 pub mod mips;
+mod pattern;
 mod placed;
 mod preview;
 pub mod project;
@@ -26,14 +28,17 @@ mod tip;
 pub use blend::Blend;
 pub use copy::{Alignment, Snapshot};
 pub use cutout::{Cutout, Fit, Moving, Spots, Squares, Texel, spots};
-pub use document::{Document, Layer, Origin, Slot};
+pub use document::{Document, LEVEL, Layer, Origin, Slot};
 pub use dynamics::{Dynamics, Variation};
 pub use effects::{Effects, OutlineEffect, ShadowEffect};
 pub use fill::{Fill, Reach, fill};
+pub use finish::Finish;
+pub use pattern::{Pattern, PatternKind};
 pub use placed::{
-    Beam, Content, Image, Lie, Picture, Placed, Rendered, STEEP, TURNED_AWAY, Text, render, render_again, selected_on,
+    Beam, Content, Image, Lie, Picture, Placed, Rendered, STEEP, TURNED_AWAY, Text, TextAlign, Typesetting, render,
+    render_again, selected_on,
 };
-pub use preview::{Patch, Preview};
+pub use preview::{Layered, NO_DETAIL, Patch, Preview};
 pub use selection::{Combine, Outline, Selection};
 pub use sheet::{MovedPart, PictureMask, PicturePart, Sheet};
 pub use stroke::{Brush, Dab, Ink, Source, Spacing, Stroke};

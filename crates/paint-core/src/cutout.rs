@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use crate::blend::{Blend, over};
 use crate::document::{Document, Layer, Slot};
 use crate::effects::Effects;
+use crate::finish::Finish;
 use crate::mips::halve;
 use crate::selection::Selection;
 use crate::surface::Surface;
@@ -32,6 +33,7 @@ pub struct Cutout {
     opacity: f32,
     blend: Blend,
     effects: Effects,
+    finish: Option<Finish>,
     /// Per slot and tile its smaller versions, each half as large as the one before, once they are wanted.
     smaller: Vec<Vec<OnceLock<Vec<Vec<Pixel>>>>>,
 }
@@ -146,7 +148,8 @@ impl Cutout {
         }
         let count = |slot: &Tiles| (0..slot.count()).map(|_| OnceLock::new()).collect();
         let smaller = slots.iter().map(count).collect();
-        Some(Self { slots, sizes, names, opacity: layer.opacity, blend: layer.blend, effects: layer.effects, smaller })
+        let Layer { opacity, blend, effects, finish, .. } = **layer;
+        Some(Self { slots, sizes, names, opacity, blend, effects, finish, smaller })
     }
 
     pub fn is_on(&self, slot: usize) -> bool {
@@ -244,9 +247,11 @@ impl Cutout {
             opacity: self.opacity,
             blend: self.blend,
             effects: self.effects,
+            finish: self.finish,
             slots: on_slots(&self.slots, &new),
             object: None,
             under: None,
+            patterned: None,
             visible_before: None,
         }
     }

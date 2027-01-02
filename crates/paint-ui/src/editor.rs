@@ -302,6 +302,36 @@ impl<V: Opened> Editor<'_, V> {
         button.on_hover_text("Lighting, wireframe, grid, glass, and parts that are not seen at first");
     }
 
+    /// The switch for what the slots are made of and the light on it, for a model of which that is known. `check`: how to see what
+    /// it really looks like.
+    pub fn materials_button(&mut self, ui: &mut egui::Ui, check: &str) {
+        if self.open.as_deref().is_none_or(|open| open.vehicle.shine.is_none()) {
+            return;
+        }
+        let Display { lit, materials, sun, .. } = &mut *self.display;
+        let (button, _) = staying_open("Materials").ui(ui, |ui| {
+            ui.add_enabled(*lit, egui::Checkbox::new(materials, "Show materials and finishes"))
+                .on_hover_text("Shine, reflections, bumps and glow. Off shows plain paint in simple light")
+                .on_disabled_hover_text("Needs \"Lit\" in the menu Show");
+            ui.weak(format!("Approximate. {check}"));
+            ui.separator();
+            ui.add_enabled_ui(*lit && *materials, |ui| {
+                ui.add(
+                    egui::Slider::new(&mut sun.turn, 0.0..=360.0).suffix("\u{b0}").fixed_decimals(0).text("Light from"),
+                )
+                .on_hover_text("0 is from behind, 90 from the right, 180 from the front");
+                ui.add(
+                    egui::Slider::new(&mut sun.height, 0.0..=90.0)
+                        .suffix("\u{b0}")
+                        .fixed_decimals(0)
+                        .text("Light height"),
+                )
+                .on_hover_text("0 is at the horizon, 90 straight above");
+            });
+        });
+        button.on_hover_text("What shines and how, and where the light comes from");
+    }
+
     /// `example`: of parts that can share their paint.
     pub fn shared_button(&mut self, ui: &mut egui::Ui, example: &str) {
         let hint = format!(

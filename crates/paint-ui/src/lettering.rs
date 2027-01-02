@@ -5,9 +5,10 @@ use std::io::Cursor;
 use anyhow::{Context, Result, ensure};
 use cosmic_text::fontdb::{FaceInfo, Query};
 use cosmic_text::{
-    Attrs, Buffer, CacheKeyFlags, Color, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style, SwashCache, Weight,
+    Attrs, Buffer, CacheKeyFlags, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics, PhysicalGlyph, Shaping,
+    Style, SwashCache, Weight,
 };
-use paint_core::{Content, Image, Pixel, Text, project};
+use paint_core::{Content, Image, Pixel, Text, TextAlign, project};
 
 /// Images are not wider or higher than this, in pixels.
 pub const LARGEST_SIDE: u32 = 8192;
@@ -30,6 +31,14 @@ struct Loaded {
 pub struct Styles {
     pub bold: bool,
     pub italic: bool,
+}
+
+/// A text that is drawn.
+struct Letters {
+    pixels: Vec<Pixel>,
+    size: [u32; 2],
+    /// This many pixels are as high as a capital letter.
+    unit: f32,
 }
 
 impl Fonts {
@@ -64,7 +73,10 @@ impl Fonts {
     /// `unit`: this many pixels should be as high as a capital letter. A picture has the size it has.
     pub fn image(&mut self, content: &Content, unit: f32) -> Result<Option<Image>> {
         match content {
-            Content::Text(text) => self.text(text, unit),
+            Content::Text(text) => {
+                let letters = self.text(text, unit)?;
+                Ok(letters.map(|Letters { pixels, size, unit }| Image::new(&pixels, size, unit)))
+            }
             Content::Picture(picture) => {
                 let (pixels, size) =
                     decode_png(&picture.file).with_context(|| format!("could not use {}", picture.name))?;
@@ -79,7 +91,7 @@ impl Fonts {
         Ok(())
     }
 
-    fn text(&mut self, text: &Text, unit: f32) -> Result<Option<Image>> {
+    fn text(&mut self, text: &Text, unit: f32) -> Result<Option<Letters>> {
         self.ensure_installed(&text.font)?;
         let Loaded { system, glyphs, .. } = self.loaded();
         let attributes = Attrs::new()
@@ -95,12 +107,23 @@ impl Fonts {
         // symbols have no capital letters
         let capital = metrics.cap_height.filter(|height| *height > 0.0).unwrap_or(metrics.ascent);
         let capital = capital / f32::from(metrics.units_per_em);
+        let set = text.typesetting;
+        let mut attributes = attributes.letter_spacing(set.letter_spacing * capital);
+        if set.letter_spacing != 0.0 {
+            // letters that are joined in one glyph would stay together
+            let mut features = FontFeatures::new();
+            features.disable(FeatureTag::STANDARD_LIGATURES);
+            attributes = attributes.font_features(features);
+        }
+        let slope = set.slant.to_radians().tan();
+        // how far a row of a letter goes to the right, `y` below the line it stands on
+        let leaning = |y: i32| -(y as f32 + 0.5) * slope;
 
         // once more if it is too large
         let mut unit = unit;
         loop {
             let size = unit / capital;
-            let mut buffer = Buffer::new(system, Metrics::new(size, size * LINE));
+            let mut buffer = Buffer::new(system, Metrics::new(size, size * LINE * set.line_spacing));
             buffer.set_size(None, None);
             buffer.set_text(&text.text, &attributes, Shaping::Advanced, None);
             buffer.shape_until_scroll(system, false);
@@ -108,18 +131,24 @@ impl Fonts {
             let placed: Vec<PhysicalGlyph> = buffer
                 .layout_runs()
                 .flat_map(|run| {
-                    let left = (widest - run.line_w) / 2.0;
+                    let left = match set.align {
+                        TextAlign::Left => 0.0,
+                        TextAlign::Centre => (widest - run.line_w) / 2.0,
+                        TextAlign::Right => widest - run.line_w,
+                    };
                     run.glyphs.iter().map(move |glyph| glyph.physical((left, run.line_y), 1.0)).collect::<Vec<_>>()
                 })
                 .collect();
-            // the box is as large as what one sees of it
+            // the box is as large as what one sees of it, or as the leaning boxes of its letters
             let mut bounds: Option<[i32; 4]> = None;
             for glyph in &placed {
                 let Some(image) = glyphs.get_image(system, glyph.cache_key) else { continue };
                 let place = image.placement;
                 if place.width > 0 && place.height > 0 {
                     let (left, top) = (glyph.x + place.left, glyph.y - place.top);
-                    let new = [left, top, left + place.width as i32, top + place.height as i32];
+                    let ends = [-place.top, place.height as i32 - 1 - place.top].map(leaning);
+                    let (least, most) = (ends[0].min(ends[1]).floor() as i32, ends[0].max(ends[1]).ceil() as i32);
+                    let new = [left + least, top, left + place.width as i32 + most, top + place.height as i32];
                     let [a, b, c, d] = bounds.unwrap_or(new);
                     bounds = Some([a.min(new[0]), b.min(new[1]), c.max(new[2]), d.max(new[3])]);
                 }
@@ -135,19 +164,34 @@ impl Fonts {
             // the colour is there where the letters are not, too, so that their edges do not get dark
             let mut pixels: Vec<Pixel> = vec![[r, g, b, 0]; width as usize * height as usize];
             for glyph in &placed {
+                let (mut row, mut before) = (i32::MIN, 0.0);
                 glyphs.with_pixels(system, glyph.cache_key, Color::rgb(r, g, b), |x, y, colour| {
-                    let (x, y) = ((glyph.x + x - left) as usize, (glyph.y + y - top) as usize);
-                    let pixel = &mut pixels[y * width as usize + x];
-                    let new = colour.as_rgba();
-                    // letters that touch each other do not add up
-                    if new[3] > pixel[3] {
-                        *pixel = new;
+                    let [r, g, b, alpha] = colour.as_rgba();
+                    let mut put = |x: i32, alpha: f32| {
+                        let (x, y) = ((glyph.x + x - left) as usize, (glyph.y + y - top) as usize);
+                        let pixel = &mut pixels[y * width as usize + x];
+                        let alpha = (alpha + 0.5) as u8;
+                        // letters that touch each other do not add up
+                        if alpha > pixel[3] {
+                            *pixel = [r, g, b, alpha];
+                        }
+                    };
+                    if y != row {
+                        (row, before) = (y, 0.0);
                     }
+                    // a row that leans by a part of a pixel has each of its pixels in two places
+                    let (whole, part) = (leaning(y).floor(), leaning(y) - leaning(y).floor());
+                    let (x, alpha) = (x + whole as i32, f32::from(alpha));
+                    put(x, alpha * (1.0 - part) + before * part);
+                    if part > 0.0 {
+                        put(x + 1, alpha * part);
+                    }
+                    before = alpha;
                 });
             }
             // each size has glyphs of its own
             glyphs.image_cache.clear();
-            return Ok(Some(Image::new(&pixels, [width, height], unit)));
+            return Ok(Some(Letters { pixels, size: [width, height], unit }));
         }
     }
 }
@@ -184,13 +228,17 @@ pub fn decode_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
 mod tests {
     use std::sync::Arc;
 
-    use paint_core::Picture;
+    use paint_core::{Picture, Typesetting};
 
     use super::*;
 
     fn text(words: &str) -> Content {
+        set(words, Typesetting::default())
+    }
+
+    fn set(words: &str, typesetting: Typesetting) -> Content {
         let (text, font) = (words.into(), "Arial".into());
-        Content::Text(Text { text, font, bold: false, italic: false, colour: [200, 100, 50] })
+        Content::Text(Text { text, font, bold: false, italic: false, colour: [200, 100, 50], typesetting })
     }
 
     /// Arial is a part of Windows.
@@ -210,6 +258,45 @@ mod tests {
         // too large for a picture, so it has fewer pixels, but the same proportions
         let (small, large) = (extent("HHHHHHHHHHHH", 100.0), extent("HHHHHHHHHHHH", 4096.0));
         assert!((small - large).abs().max_element() < 0.1, "{small} and {large}");
+    }
+
+    #[test]
+    fn letters_and_lines_stand_as_they_are_set() {
+        let usual = Typesetting::default();
+        let mut fonts = Fonts::default();
+        let mut extent = |words: &str, set_as| fonts.image(&set(words, set_as), 200.0).unwrap().unwrap().extent();
+        let is_near = |a: glam::Vec2, x: f32, y: f32| (a - glam::Vec2::new(x, y)).abs().max_element() < 0.02;
+
+        // three gaps between four letters, and none after the last
+        let (one, four) = (extent("H", usual), extent("HHHH", usual));
+        let apart = Typesetting { letter_spacing: 0.5, ..usual };
+        assert!(is_near(extent("HHHH", apart), four.x + 1.5, four.y) && is_near(extent("H", apart), one.x, one.y));
+
+        // only the way between the lines changes
+        let two = extent("H\nH", usual);
+        let close = extent("H\nH", Typesetting { line_spacing: 0.5, ..usual });
+        assert!(is_near(close, two.x, one.y + (two.y - one.y) / 2.0), "{two} and {close}");
+
+        // the top goes to the side by as much as it is high, either way
+        for slant in [45.0, -45.0] {
+            let leaning = extent("H", Typesetting { slant, ..usual });
+            assert!(is_near(leaning, one.x + one.y, one.y), "{leaning}");
+        }
+    }
+
+    #[test]
+    fn short_lines_go_where_they_are_aligned() {
+        let mut fonts = Fonts::default();
+        // the middle of the I, as a share of the width
+        let mut middle = |align| {
+            let Content::Text(text) = set("HHHH\nI", Typesetting { align, ..Typesetting::default() }) else { panic!() };
+            let Letters { pixels, size: [width, height], .. } = fonts.text(&text, 100.0).unwrap().unwrap();
+            let row = &pixels[(width * (height - 50)) as usize..][..width as usize];
+            let inked: Vec<_> = (0..width).filter(|&x| row[x as usize][3] > 128).collect();
+            inked.iter().sum::<u32>() as f32 / inked.len() as f32 / width as f32
+        };
+        let middles = [TextAlign::Left, TextAlign::Centre, TextAlign::Right].map(&mut middle);
+        assert!(middles[0] < 0.1 && (middles[1] - 0.5).abs() < 0.02 && middles[2] > 0.9, "{middles:?}");
     }
 
     #[test]

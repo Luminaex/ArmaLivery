@@ -1,16 +1,17 @@
 //! The row with the settings of the tool in hand.
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text};
+use paint_core::{Combine, Content, Document, Lie, Picture, Placed, Text, TextAlign, Typesetting};
 
 use crate::canvas::{Canvas, FillBy, FitTo, Hand, Kind, Tool};
 use crate::controls::BRUSH_DRAG;
-use crate::editor::{Editor, Wish};
+use crate::editor::{Editor, Wish, staying_open};
 use crate::lettering::{Fonts, read_png};
 use crate::model::{Display, Model, Opened};
 use crate::palettes::{Colour, Palettes};
@@ -23,6 +24,11 @@ use crate::widgets::percent_slider;
 impl<V: Opened> Editor<'_, V> {
     /// The row with the settings of the tool in hand.
     pub fn tool_options(&mut self, ui: &mut egui::Ui) {
+        self.tool_options_with(ui, |_, _| {});
+    }
+
+    /// `more_to_fill`: what the program adds to the settings of the fill tool.
+    pub fn tool_options_with(&mut self, ui: &mut egui::Ui, more_to_fill: impl FnOnce(&mut Self, &mut egui::Ui)) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().slider_width = 64.0;
             let tool = &mut *self.tool;
@@ -87,6 +93,7 @@ impl<V: Opened> Editor<'_, V> {
                         let hint = "How different a colour may be from the one you click; all layers count";
                         percent_slider(ui, "Tolerance", &mut tool.tolerance, 0.0, hint);
                     });
+                    more_to_fill(self, ui);
                 }
                 Kind::Eyedropper => drop(ui.weak("Click or drag over the model or its texture")),
                 Kind::Select => self.select_options(ui),
@@ -105,6 +112,20 @@ impl<V: Opened> Editor<'_, V> {
                 self.clear_selection_button(ui);
             }
         });
+    }
+
+    /// Fills all that is shown of the slot in the UV view.
+    pub fn fill_slot_button(&mut self, ui: &mut egui::Ui) {
+        let hint = "Fills everything that the model shows of the slot in the UV view, on the chosen layer. With a selection, only \
+                    what is selected";
+        if !ui.button("Fill whole slot").on_hover_text(hint).clicked() {
+            return;
+        }
+        self.step(|_| {}); // which puts down what is moved
+        if let Some(open) = self.open.as_deref_mut().filter(|open| !open.canvas.is_painting()) {
+            let result = open.canvas.fill_slot(&open.vehicle, self.display, self.tool, open.slot);
+            *self.error = result.err().map(|error| format!("{error:#}"));
+        }
     }
 
     fn clear_selection_button(&mut self, ui: &mut egui::Ui) {
@@ -475,7 +496,56 @@ fn text_fields(
             (*value, is_changed) = (!*value, true);
         }
     }
+    is_changed |= typesetting_menu(ui, &mut text.typesetting);
     is_changed | palettes.button(ui, recent, &mut text.colour)
+}
+
+/// How the letters stand to each other. Returns whether something was changed.
+fn typesetting_menu(ui: &mut egui::Ui, set: &mut Typesetting) -> bool {
+    let before = *set;
+    let (button, _) = staying_open("Spacing").ui(ui, |ui| {
+        egui::Grid::new("typesetting").num_columns(2).show(ui, |ui| {
+            let hint = "Between the letters, in heights of a capital letter. Less than 0 brings them closer";
+            percent_row(ui, "Letter spacing", &mut set.letter_spacing, Typesetting::LETTER_SPACINGS, hint);
+            let hint = "From one line to the next. 100% is the usual for the font";
+            percent_row(ui, "Line spacing", &mut set.line_spacing, Typesetting::LINE_SPACINGS, hint);
+            ui.label("Slant");
+            let slider = egui::Slider::new(&mut set.slant, Typesetting::SLANTS).max_decimals(1).suffix("°");
+            ui.add(slider)
+                .on_hover_text("Leans the letters, to the right above 0. Works with every font, also without italics");
+            ui.end_row();
+            ui.label("Lines");
+            ui.horizontal(|ui| {
+                for (align, label, hint) in [
+                    (TextAlign::Left, "Left", "All lines start at the left"),
+                    (TextAlign::Centre, "Centre", "Every line is in the middle"),
+                    (TextAlign::Right, "Right", "All lines end at the right"),
+                ] {
+                    ui.selectable_value(&mut set.align, align, label).on_hover_text(hint);
+                }
+            });
+            ui.end_row();
+        });
+        let is_usual = *set == Typesetting::default();
+        if ui.add_enabled(!is_usual, egui::Button::new("Reset")).on_hover_text("As the font has it, centred").clicked()
+        {
+            *set = Typesetting::default();
+        }
+    });
+    button.on_hover_text(
+        "Letter and line spacing, slant, and how lines are aligned. Drag a side of the box for the width",
+    );
+    *set != before
+}
+
+fn percent_row(ui: &mut egui::Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>, hint: &str) {
+    ui.label(label);
+    let mut percent = *value * 100.0;
+    let slider = egui::Slider::new(&mut percent, range.start() * 100.0..=range.end() * 100.0);
+    if ui.add(slider.max_decimals(1).suffix("%")).on_hover_text(hint).changed() {
+        *value = percent / 100.0;
+    }
+    ui.end_row();
 }
 
 /// `None` when the user changed their mind.

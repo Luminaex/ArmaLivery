@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Vec2, Vec2Swizzles, Vec3};
 use paint_core::{
     Alignment, Content, Document, Image, Layer, Lie, Picture, PictureMask, Placed, Rendered, Selection, Surface, Text,
-    render, render_again, selected_on,
+    Typesetting, render, render_again, selected_on,
 };
 
 use crate::canvas::{Kind, Place, Target};
@@ -39,7 +39,14 @@ impl Default for PlacingSettings {
     fn default() -> Self {
         let text = "Text".into();
         Self {
-            text: Text { text, font: "Arial".into(), bold: true, italic: false, colour: [255; 3] },
+            text: Text {
+                text,
+                font: "Arial".into(),
+                bold: true,
+                italic: false,
+                colour: [255; 3],
+                typesetting: Typesetting::default(),
+            },
             text_size: 0.15,
             picture: None,
             picture_size: 0.4,
@@ -416,20 +423,24 @@ pub fn changed_with(other: &Placed, lie: Lie, old: &Placed, new: &Placed) -> Pla
     if let (Content::Text(text), Content::Text(old), Content::Text(new)) =
         (&mut out.content, &old.content, &new.content)
     {
-        if old.font != new.font {
-            text.font.clone_from(&new.font);
-        }
-        if old.bold != new.bold {
-            text.bold = new.bold;
-        }
-        if old.italic != new.italic {
-            text.italic = new.italic;
-        }
-        if old.colour != new.colour {
-            text.colour = new.colour;
-        }
+        follow(&mut text.font, &old.font, &new.font);
+        follow(&mut text.bold, &old.bold, &new.bold);
+        follow(&mut text.italic, &old.italic, &new.italic);
+        follow(&mut text.colour, &old.colour, &new.colour);
+        let (set, old, new) = (&mut text.typesetting, &old.typesetting, &new.typesetting);
+        follow(&mut set.letter_spacing, &old.letter_spacing, &new.letter_spacing);
+        follow(&mut set.line_spacing, &old.line_spacing, &new.line_spacing);
+        follow(&mut set.slant, &old.slant, &new.slant);
+        follow(&mut set.align, &old.align, &new.align);
     }
     out
+}
+
+/// Gives something a new value if that is what has changed.
+fn follow<T: PartialEq + Clone>(value: &mut T, old: &T, new: &T) {
+    if old != new {
+        value.clone_from(new);
+    }
 }
 
 /// Makes the pixels of what is placed, and keeps the images it had last.

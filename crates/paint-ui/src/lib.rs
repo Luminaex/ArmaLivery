@@ -26,6 +26,7 @@ pub mod picturing;
 pub mod placing;
 pub mod remembered;
 pub mod selecting;
+pub mod shine;
 pub mod shortcuts;
 pub mod snapping;
 pub mod strokes;

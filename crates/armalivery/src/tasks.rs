@@ -23,8 +23,9 @@ use crate::family;
 use crate::former_name::FORMER_ENDING;
 use crate::gpu::Gpu;
 use crate::job::Job;
-use crate::live::{self, Profile};
+use crate::live::{self, Profile, World};
 use crate::local_files;
+use crate::materials;
 use crate::mesh::{Mesh, SQUAD_LOGO, Slot};
 use crate::own_model::{self, Answer, Purpose, Setup};
 use crate::report::Report;
@@ -61,8 +62,7 @@ pub enum Done {
         version: u64,
     },
     Exported(Export),
-    /// How many, and the titles of those that the game does not have.
-    Sent(usize, Vec<String>),
+    Sent(Sent),
     MadeGif(PathBuf),
     Updated,
 }
@@ -83,6 +83,30 @@ pub enum Next {
     /// Puts it in the place of this version, and starts it.
     Update(Release),
     Quit,
+}
+
+/// What there is to say once everything is sent to the game.
+pub struct Sent {
+    count: usize,
+    /// The titles of those that the game does not have.
+    left_out: Vec<String>,
+    /// Which slots did not get all that the finishes on them do, and why.
+    problems: Vec<String>,
+    world: World,
+    /// The mission had the script of an older version.
+    was_older: bool,
+}
+
+impl Next {
+    /// Opening this file; `None` if it is neither a project nor a model.
+    pub fn of_file(path: &Path) -> Option<Self> {
+        let is_a = |ending: &&str| path.extension().is_some_and(|other| other.eq_ignore_ascii_case(ending));
+        if [PROJECT_ENDING, FORMER_ENDING].iter().any(is_a) {
+            Some(Self::OpenProject(path.to_owned()))
+        } else {
+            is_a(&own_model::ENDING).then(|| Self::OpenModel(path.to_owned()))
+        }
+    }
 }
 
 pub enum Dialog {
@@ -157,6 +181,7 @@ fn open(
         Vehicle::open(catalogue, gpu, project.class(), logo, &project.known_slots())?
     };
     let mut document = project.into_document(slots)?;
+    materials::check_notes(&document)?;
     document.note_model(&vehicle.model);
     if let Next::Recover(orphan) = wanted {
         document.mark_unsaved();
@@ -398,16 +423,25 @@ impl Panels {
                 }
             }
             Ok(Done::Exported(export)) => self.dialog = Some(Dialog::Exported(export)),
-            Ok(Done::Sent(count, left_out)) => {
+            Ok(Done::Sent(Sent { count, left_out, problems, world, was_older })) => {
                 let what = if count == 1 { "Sent".to_owned() } else { format!("Sent {count} tabs") };
                 let left_out = match left_out.as_slice() {
                     [] => String::new(),
                     names => format!(" Not sent, as only what is in the game can be: {}.", names.join(", ")),
                 };
+                let problems = match problems.as_slice() {
+                    [] => String::new(),
+                    slots => format!(" Not everything is possible there: {}.", slots.join("; ")),
+                };
+                let running = if was_older {
+                    "If it is playing already, stop it and play it again: this version of ArmaLivery has changed the mission."
+                } else {
+                    "If it is playing already, just switch to it; a mission on another map that is playing does not show this."
+                };
                 self.notice = Some(format!(
-                    "{what}. In Arma 3's editor open {} (map: Virtual Reality) and play it. If it is playing already, just \
-                     switch to it.{left_out}",
-                    live::NAME
+                    "{what}. In Arma 3's editor open {} on the map {} and play it. {running}{left_out}{problems}",
+                    live::NAME,
+                    world.in_editor()
                 ));
             }
             Ok(Done::Updated) => return self.finish_update(ctx),
@@ -560,6 +594,9 @@ impl Panels {
                 "The paint is only on textures that this colour does not have. Choose the colour that you painted"
                     .into(),
             );
+        } else if export.is_empty() && export.has_finishes {
+            self.error =
+                Some("Only finishes are painted, and an export leaves them out: Send to game shows them".into());
         } else if export.is_empty() {
             self.error = Some("No layer that is shown has any paint, so there is nothing to export".into());
         } else if existing.is_empty() {
@@ -613,9 +650,14 @@ impl Panels {
         let (own, sent): (Vec<_>, Vec<_>) = self.tabs().map(|(_, open)| open).partition(|open| open.vehicle.is_own());
         let left_out = own.into_iter().map(tabs::title).collect();
         let items: Vec<_> = sent.into_iter().map(live::Item::of).collect();
-        self.start(ctx, "Sending it to the game".into(), None, move || {
-            live::send(&profile, &items)?;
-            Ok(Done::Sent(items.len(), left_out))
+        let world = self.world;
+        self.start(ctx, format!("Sending it to the game, on {}", world.in_editor()), None, move || {
+            let was_older = live::send(&profile, world, &items)?;
+            let problem = |item: &live::Item| {
+                item.materials.problems.iter().map(|problem| format!("{}, {problem}", item.name)).collect::<Vec<_>>()
+            };
+            let problems = items.iter().flat_map(problem).collect();
+            Ok(Done::Sent(Sent { count: items.len(), left_out, problems, world, was_older }))
         });
     }
 
@@ -631,6 +673,7 @@ impl Panels {
         let Some(open) = &mut self.open else { return };
         open.canvas.settle();
         open.canvas.upload(&self.gpu, &open.vehicle);
+        open.vehicle.show_materials(&self.gpu, &open.canvas.document);
         let turntable = Turntable {
             gpu: self.gpu.clone(),
             vehicle: open.vehicle.clone(),
@@ -839,10 +882,8 @@ impl Panels {
         };
         self.log.write(&format!("Dropped {}", path.display()));
         let is_a = |ending: &&str| path.extension().is_some_and(|other| other.eq_ignore_ascii_case(ending));
-        if [PROJECT_ENDING, FORMER_ENDING].iter().any(is_a) {
-            self.request(ctx, Next::OpenProject(path.clone()));
-        } else if is_a(&own_model::ENDING) {
-            self.request(ctx, Next::OpenModel(path.clone()));
+        if let Some(next) = Next::of_file(path) {
+            self.request(ctx, next);
         } else if !is_a(&"png") {
             self.error = Some(format!("{} is neither a project, a model nor a PNG", path.display()));
         } else if self.open.is_none() {

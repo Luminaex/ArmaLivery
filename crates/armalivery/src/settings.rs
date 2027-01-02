@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::Panels;
 use crate::controls::Mouse;
 use crate::kept::Keep;
-use crate::live::Profile;
+use crate::live::{Profile, World};
 use crate::shortcuts::{Action, GROUPS, Shortcut, Shortcuts};
 use crate::tasks::Next;
 use crate::widgets::search_field;
@@ -22,10 +22,27 @@ pub struct Settings {
     pub arma_folder: Option<PathBuf>,
     /// The folder of the Arma 3 profile that the live test goes to, once the user picked one.
     pub profile: Option<PathBuf>,
+    pub send_to: SendTo,
     pub shortcuts: Shortcuts,
     pub mouse: Mouse,
     pub look: Look,
     pub updates: Updates,
+}
+
+/// Which map the live test is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SendTo {
+    /// Whether the next start begins with the one that was used last.
+    pub remember: bool,
+    /// What the next start begins with.
+    pub world: World,
+}
+
+impl Default for SendTo {
+    fn default() -> Self {
+        Self { remember: true, world: World::default() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

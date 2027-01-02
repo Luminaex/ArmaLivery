@@ -4,19 +4,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use a3_formats::paa::Image;
 use anyhow::{Result, ensure};
-use paint_core::{Slot, mips};
+use paint_core::{Document, Slot, mips};
 use rayon::prelude::*;
 
-use crate::catalogue::{Catalogue, Category};
+use crate::catalogue::{Catalogue, Category, Subject};
 use crate::family::{self, Known};
 use crate::gpu::{self, Gpu};
+use crate::materials::{self, Materials};
 use crate::mesh::{Group, Kind, Mesh, PartState, SQUAD_LOGO};
 use crate::model::{Display, Look, Model, SlotLayout, Worn};
 use crate::moving::Rig;
 use crate::parts::Parts;
+use crate::patterns;
+use crate::shine::{Shine, Surface};
 use crate::textures::{self, Texture, Use};
 
 /// Side of the canvas for a slot that has a plain colour or no image at all.
@@ -40,6 +44,10 @@ pub struct Vehicle {
     pub has_logo_plates: bool,
     pub parts: Parts,
     pub rig: Rig,
+    /// What the slots are made of in the game.
+    pub materials: Materials,
+    /// What the document said of them when it was last brought to the 3D view.
+    materials_shown: Mutex<Option<Arc<BTreeMap<String, serde_json::Value>>>>,
     /// The parts as the mesh has them now.
     posed: Vec<PartState>,
     shown: Model,
@@ -158,7 +166,20 @@ impl Vehicle {
         }
 
         let drawn = mesh.groups.iter().map(|group| group_look(gpu, group, &looks, &layouts, &slots)).collect();
+        let is_vehicle = object.category.subject() == Subject::Vehicle;
+        let materials = if is_vehicle { Materials::read(&catalogue.files, &mesh) } else { Materials::default() };
+        let read_maps = |slot: usize| {
+            let mut problems = Vec::new();
+            (materials.maps(&catalogue.files, gpu, slot, &mut problems), problems)
+        };
+        let (maps, wrong): (Vec<_>, Vec<_>) = (0..layouts.len()).into_par_iter().map(read_maps).unzip();
+        problems.extend(wrong.into_iter().flatten());
+        let shine = is_vehicle.then(|| Shine::new(gpu, &layouts, maps, &patterns::pairs()));
+        let mut shown = Model::new(gpu, mesh.shape, layouts, drawn, elsewhere);
+        shown.shine = shine;
         let vehicle = Self {
+            materials,
+            materials_shown: Mutex::default(),
             class: object.class.clone(),
             category: object.category,
             name: object.name.clone(),
@@ -168,9 +189,29 @@ impl Vehicle {
             parts: mesh.parts,
             posed: mesh.rig.start(),
             rig: mesh.rig,
-            shown: Model::new(gpu, mesh.shape, layouts, drawn, elsewhere),
+            shown,
         };
         Ok((vehicle, slots))
+    }
+
+    /// To be called before the model is drawn: brings the 3D view up to date with what the document says that the slots are made of.
+    pub fn show_materials(&self, gpu: &Gpu, document: &Document) {
+        let Some(shine) = &self.shown.shine else { return };
+        let mut before = self.materials_shown.lock().expect("nothing panics while it has this");
+        if before.as_ref().is_some_and(|before| Arc::ptr_eq(before, document.notes())) {
+            return;
+        }
+        *before = Some(document.notes().clone());
+        for (index, slot) in self.shown.mesh.slots.iter().enumerate() {
+            let is_cut_out = self.shown.slots[index].has_image && textures::has_transparency(&slot.texture);
+            let alpha_cutoff = if is_cut_out { ALPHA_CUTOFF } else { 0.0 };
+            // one that is not understood is shown plain; the panel Material says why
+            let surface = {
+                let chosen = materials::chosen(document, &slot.origin.key);
+                self.materials.surface(index, self.shown.slots[index].size, chosen).ok()
+            };
+            shine.set(gpu, index, surface.map(|surface| Surface { alpha_cutoff, ..surface }));
+        }
     }
 
     /// A model of the user's own, whose parts do not move.
@@ -184,6 +225,8 @@ impl Vehicle {
             has_logo_plates: false,
             parts: Parts::default(),
             rig: Rig::default(),
+            materials: Materials::default(),
+            materials_shown: Mutex::default(),
             posed: Vec::new(),
             shown: model,
         }

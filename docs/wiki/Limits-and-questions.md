@@ -8,8 +8,10 @@
   that a config or an `.rvmat` says is taken into account.
 - **Vests, helmets and other gear** whose textures a script cannot replace. The same goes for some slots; the Slots tab says
   why. The patches on a soldier's shoulders (`insignia` and the squad's logo) are set in other ways.
-- **The game's shading**: the 3D view shows the colour textures with simple lighting, without bumps or reflections. It cannot
-  edit those either.
+- **The game's shading**: the 3D view shows [materials and finishes](Painting.md#material-and-finish) only roughly; **Send to
+  game** is the real check. Apart from the gloss finish and Glow, they have been little tried in the game.
+- **Materials in your own mission**: only vehicles have them, and **Export** writes the colours and the wear but no material
+  or finish.
 - **PSD files**: pictures go in and out as PNG.
 - **Posing**: soldiers stand in the model's rest pose, without head, vest, helmet and weapon.
 - Text and pictures do not reach the far side, hidden parts or what lies behind something. They stretch where the surface

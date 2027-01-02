@@ -1,17 +1,20 @@
 //! What is being painted: the game's textures at the bottom, layers above them, and the steps to undo.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::blend::{Blend, composite, over};
 use crate::cutout::{Cutout, faded, has_paint};
 use crate::effects::{Effects, Under};
+use crate::finish::Finish;
+use crate::pattern::Patterned;
 use crate::placed::{Content, Picture, Placed, Rendered};
 use crate::selection::Selection;
 use crate::surface::Surface;
@@ -76,6 +79,8 @@ struct Stack {
     active: usize,
     /// Others that were chosen together with it.
     also: BTreeSet<usize>,
+    /// What the program says of slots, by [`Origin::key`], such as what they are made of.
+    notes: Arc<BTreeMap<String, Value>>,
     /// What tools may change; `None` when that is everything.
     selection: Option<Arc<Selection>>,
 }
@@ -88,12 +93,16 @@ pub struct Layer {
     pub opacity: f32,
     pub blend: Blend,
     pub effects: Effects,
+    /// `None` leaves the shine as it is under the layer.
+    pub finish: Option<Finish>,
     /// The paint, without the effects. One per slot.
     pub(crate) slots: Vec<Tiles>,
     /// What the paint was made from, if it is a text or a picture that can be changed.
     pub(crate) object: Option<Arc<Placed>>,
     /// Outline and shadow. During a stroke they are those from before it.
     pub(crate) under: Option<Arc<Under>>,
+    /// Where the finish lets the paint be seen, if it has a pattern.
+    pub(crate) patterned: Option<Arc<Patterned>>,
     /// While a single layer is shown alone: whether this one was visible before. Not saved.
     pub(crate) visible_before: Option<bool>,
 }
@@ -143,9 +152,11 @@ impl Layer {
             opacity: 1.0,
             blend: Blend::Normal,
             effects: Effects::default(),
+            finish: None,
             slots,
             object: None,
             under: None,
+            patterned: None,
             visible_before: None,
         }
     }
@@ -158,6 +169,16 @@ impl Layer {
     /// Whether what is painted on it can be seen at all.
     pub fn is_shown(&self) -> bool {
         self.visible && self.opacity > 0.0
+    }
+
+    /// Whether its colours are seen, and not only its finish.
+    pub fn is_coloured(&self) -> bool {
+        self.finish.is_none_or(|finish| !finish.alone)
+    }
+
+    /// Whether anything of it is on the slot, effects included.
+    pub fn is_on(&self, slot: usize) -> bool {
+        self.seen_tiles().any(|(on, _)| on == slot)
     }
 
     pub fn slot_count(&self) -> usize {
@@ -196,13 +217,25 @@ impl Layer {
         Self { slots: tiles::on_slots(&self.slots, new), object, under, ..self.clone() }
     }
 
+    /// Whether the same paint looks the same on both, its shine included.
     fn is_like(&self, other: &Self) -> bool {
-        (self.visible, self.opacity, self.blend, self.effects)
-            == (other.visible, other.opacity, other.blend, other.effects)
+        (self.visible, self.opacity, self.blend, self.effects, self.finish)
+            == (other.visible, other.opacity, other.blend, other.effects, other.finish)
     }
 
     /// A tile of the paint with its effects, before opacity and blend mode; `None` when there is nothing on it.
     fn look(&self, slot: usize, tile: usize) -> Option<Cow<'_, [Pixel]>> {
+        let mut look = self.whole_look(slot, tile)?;
+        if let Some(patterned) = &self.patterned {
+            for (pixel, &share) in look.to_mut().iter_mut().zip(patterned.tile(slot, tile)) {
+                pixel[3] = ((u32::from(pixel[3]) * u32::from(share) + 127) / 255) as u8;
+            }
+        }
+        Some(look)
+    }
+
+    /// As [`Self::look`], as if it had no pattern.
+    fn whole_look(&self, slot: usize, tile: usize) -> Option<Cow<'_, [Pixel]>> {
         let paint = self.slots[slot].get(tile);
         let under = self.under.as_ref().and_then(|under| under.tiles[slot].get(tile));
         let recoloured = |pixel: Pixel| if self.effects.has_colours() { self.effects.recoloured(pixel) } else { pixel };
@@ -233,13 +266,33 @@ impl Layer {
 
     /// Works out outline and shadow again if the paint or the settings have changed.
     fn refresh(&mut self, surface: Option<&Arc<Surface>>) {
+        let is_fresh = self.is_under_fresh(surface);
+        let old = self.under.take().filter(|_| is_fresh);
         self.under = self.effects.has_under().then(|| {
+            if let Some(old) = old {
+                return old;
+            }
             let surface = surface.expect("a document whose layers have effects needs the model's surface");
             Arc::new(Under::new(surface, &self.slots, &self.effects))
+        });
+        self.patterned = self.finish.and_then(|finish| finish.pattern).map(|pattern| {
+            let surface = surface.expect("a document whose layers have patterns needs the model's surface");
+            let old = self.patterned.take().filter(|old| old.is_for(surface, pattern));
+            let wanted: HashSet<_> = self.seen_tiles().collect();
+            old.unwrap_or_else(|| Arc::new(Patterned::new(surface, pattern, |at| wanted.contains(&at))))
         });
     }
 
     fn is_fresh(&self, surface: Option<&Arc<Surface>>) -> bool {
+        let is_pattern_fresh = match (&self.patterned, self.finish.and_then(|finish| finish.pattern), surface) {
+            (Some(patterned), Some(pattern), Some(surface)) => patterned.is_for(surface, pattern),
+            (None, None, _) => true,
+            _ => false,
+        };
+        is_pattern_fresh && self.is_under_fresh(surface)
+    }
+
+    fn is_under_fresh(&self, surface: Option<&Arc<Surface>>) -> bool {
         match (&self.under, surface) {
             (Some(under), Some(surface)) => {
                 self.effects.has_under() && under.is_for(surface, &self.slots, &self.effects)
@@ -296,7 +349,9 @@ impl Stack {
             Arc::ptr_eq(a, b)
                 || a.name == b.name && a.object == b.object && a.is_like(b) && a.different_tiles(b).is_empty()
         };
-        self.layers.len() == other.layers.len() && self.layers.iter().zip(&other.layers).all(same)
+        self.notes == other.notes
+            && self.layers.len() == other.layers.len()
+            && self.layers.iter().zip(&other.layers).all(same)
     }
 
     /// The tiles that may look different; some may turn out not to.
@@ -372,6 +427,7 @@ impl Document {
                 layers: layers.into_iter().map(Arc::new).collect(),
                 active,
                 also: BTreeSet::new(),
+                notes: Arc::default(),
                 selection: None,
             },
             pending: None,
@@ -504,9 +560,42 @@ impl Document {
         }
     }
 
-    /// Whether there is something on the slot that can be seen.
+    /// Whether there is something on the slot that can be seen. A finish alone is not.
     pub fn is_painted(&self, slot: usize) -> bool {
-        self.stack.layers.iter().any(|layer| layer.is_shown() && layer.seen_tiles().any(|(on, _)| on == slot))
+        self.stack.layers.iter().any(|layer| layer.is_shown() && layer.is_coloured() && layer.is_on(slot))
+    }
+
+    /// Those of the layers that are shown and have something on the slot, bottom first.
+    pub fn finishes(&self, slot: usize) -> Vec<Finish> {
+        let layers = self.stack.layers.iter().filter(|layer| layer.is_shown() && layer.is_on(slot));
+        layers.filter_map(|layer| layer.finish).collect()
+    }
+
+    /// What the program has said of a slot, by its [`Origin::key`].
+    pub fn note(&self, key: &str) -> Option<&Value> {
+        self.stack.notes.get(key)
+    }
+
+    /// All that the program has said of slots.
+    pub fn notes(&self) -> &Arc<BTreeMap<String, Value>> {
+        &self.stack.notes
+    }
+
+    /// Says something else of a slot, or nothing. It is saved with the document, and a step to undo after [`Self::commit`].
+    pub fn set_note(&mut self, key: &str, note: Option<Value>) {
+        self.change(|stack| {
+            let notes = Arc::make_mut(&mut stack.notes);
+            match note {
+                Some(note) => notes.insert(key.into(), note),
+                None => notes.remove(key),
+            };
+        });
+    }
+
+    /// As [`Self::with_layers`]: with what was said of the slots when it was saved.
+    pub(crate) fn with_notes(mut self, notes: BTreeMap<String, Value>) -> Self {
+        self.stack.notes = Arc::new(notes);
+        self
     }
 
     /// Whether any layer has paint on the slot, seen or not.
@@ -882,6 +971,9 @@ impl Document {
             "\"{}\", the lowest of them, must have the blend mode Normal for that",
             lowest.name
         );
+        if let Some(other) = layers.iter().find(|layer| layer.finish != lowest.finish) {
+            bail!("\"{}\" and \"{}\" have different finishes, and one layer has only one", other.name, lowest.name);
+        }
         Ok(first..=last)
     }
 
@@ -906,12 +998,16 @@ impl Document {
     }
 
     fn merged(&self, above: &Layer, below: &Layer) -> Layer {
-        let mut merged = Layer::empty(below.name.clone(), &self.slots);
+        // a pattern is in the paint from now on
+        let finish = below.finish.and_then(|finish| Finish { pattern: None, ..finish }.if_any());
+        let mut merged = Layer { finish, ..Layer::empty(below.name.clone(), &self.slots) };
         let numbers: BTreeSet<_> = above.seen_tiles().chain(below.seen_tiles()).collect();
         let tiles = numbers.into_par_iter().map(|(slot, tile)| {
             let (above_tile, below_tile) = (above.look(slot, tile), below.look(slot, tile));
             let content = match (above_tile, below.slots[slot].get(tile)) {
-                (None, Some(tile)) if below.opacity == 1.0 && below.effects.is_none() => tile.clone(),
+                (None, Some(tile)) if below.opacity == 1.0 && below.effects.is_none() && below.patterned.is_none() => {
+                    tile.clone()
+                }
                 (above_tile, _) => {
                     let mut pixels = below_tile.map_or_else(|| vec![[0; 4]; TILE_PIXELS], |tile| tile.to_vec());
                     let weaken = |pixel: &mut Pixel| pixel[3] = (f32::from(pixel[3]) * below.opacity + 0.5) as u8;
@@ -967,14 +1063,12 @@ impl Document {
     /// What one tile looks like with every layer on it: the pixels of its area.
     pub(crate) fn flatten_tile(&self, slot: usize, tile: usize) -> (Area, Vec<Pixel>) {
         let Slot { size, base, .. } = &self.slots[slot];
-        let area = area_of(*size, tile);
-        let mut out = Vec::with_capacity((area.width * area.height) as usize);
-        for y in area.y..area.y + area.height {
-            let start = (y * size[0] + area.x) as usize;
-            out.extend_from_slice(&base[start..start + area.width as usize]);
-        }
-        for layer in self.stack.layers.iter().filter(|layer| layer.is_shown()) {
-            let Some(above) = layer.look(slot, tile) else { continue };
+        let (area, mut out) = cut(base, *size, tile);
+        for layer in self.stack.layers.iter().filter(|layer| layer.is_shown() && layer.is_coloured()) {
+            let Some(mut above) = layer.look(slot, tile) else { continue };
+            if let Some(finish) = layer.finish.filter(|finish| finish.mirror && !finish.keeps_shine) {
+                above.to_mut().iter_mut().flat_map(|pixel| &mut pixel[..3]).for_each(|c| *c = finish.darkened(*c));
+            }
             for (out, above) in out.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
                 composite(layer.blend, out, &above[..out.len()], layer.opacity);
             }
@@ -990,13 +1084,98 @@ impl Document {
     }
     /// The slot's finished texture, rows from the top.
     pub fn flatten(&self, slot: usize) -> Vec<Pixel> {
+        self.assembled(slot, |tile| self.flatten_tile(slot, tile))
+    }
+
+    /// The slot's finishes laid over each other as the program writes them: `written` says how, `None` for one that leaves it as it
+    /// is, and `under` is what there is below all layers. A layer counts as much as it covers, outline and shadow included, whatever its blend mode.
+    pub fn flatten_finishes(
+        &self,
+        slot: usize,
+        under: &[Pixel],
+        written: impl Fn(Finish) -> Option<Pixel> + Sync,
+    ) -> Vec<Pixel> {
+        let size = self.slots[slot].size;
+        assert_eq!(under.len(), size[0] as usize * size[1] as usize);
+        self.assembled(slot, |tile| {
+            let (area, mut out) = cut(under, size, tile);
+            for layer in self.stack.layers.iter().filter(|layer| layer.is_shown()) {
+                let Some(finish) = layer.finish.and_then(&written) else { continue };
+                let Some(above) = layer.look(slot, tile) else { continue };
+                for (out, above) in out.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
+                    for (out, above) in out.iter_mut().zip(above) {
+                        *out = over(*out, finish, f32::from(above[3]) / 255.0 * layer.opacity);
+                    }
+                }
+            }
+            (area, out)
+        })
+    }
+
+    /// The finishes on one tile's area, to be laid over whatever shines under them: of each pixel the shine (the root of its
+    /// light, which is what is mixed), the sharpness, both as much as they count, and how much of what is under them they cover.
+    pub(crate) fn finish_tile(&self, slot: usize, tile: usize) -> (Area, Vec<Pixel>) {
+        let area = area_of(self.slots[slot].size, tile);
+        let mut mixed = vec![[0.0f32; 3]; (area.width * area.height) as usize];
+        for layer in self.stack.layers.iter().filter(|layer| layer.is_shown()) {
+            let Some(Finish { shine, sharpness, .. }) = layer.finish.filter(|finish| !finish.keeps_shine) else {
+                continue;
+            };
+            let Some(above) = layer.look(slot, tile) else { continue };
+            for (out, above) in mixed.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
+                for (out, above) in out.iter_mut().zip(above).filter(|(_, above)| above[3] > 0) {
+                    let alpha = f32::from(above[3]) / 255.0 * layer.opacity;
+                    for (out, own) in out.iter_mut().zip([shine * shine, sharpness, 1.0]) {
+                        *out += (own - *out) * alpha;
+                    }
+                }
+            }
+        }
+        let written = |[light, sharpness, covered]: [f32; 3]| {
+            let [r, g, b] = [light.sqrt(), sharpness, covered].map(|share| (share * 255.0).round() as u8);
+            [r, g, b, 255]
+        };
+        (area, mixed.into_iter().map(written).collect())
+    }
+
+    /// What else the finishes make of one tile's area, of each pixel: how high it is (from 1, cut in as far as possible, over
+    /// [`LEVEL`] to 255), and how much of it is a mirror.
+    pub(crate) fn detail_tile(&self, slot: usize, tile: usize) -> (Area, Vec<Pixel>) {
+        let area = area_of(self.slots[slot].size, tile);
+        let mut mixed = vec![[0.0f32; 2]; (area.width * area.height) as usize];
+        for layer in self.stack.layers.iter().filter(|layer| layer.is_shown()) {
+            let finish = layer.finish.unwrap_or(Finish::NONE);
+            // what is no mirror covers one
+            let mirror = (!finish.keeps_shine).then_some(f32::from(u8::from(finish.mirror)));
+            let Some(above) = layer.look(slot, tile) else { continue };
+            for (out, above) in mixed.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
+                for ([height, mirrors], above) in out.iter_mut().zip(above).filter(|(_, above)| above[3] > 0) {
+                    let alpha = f32::from(above[3]) / 255.0 * layer.opacity;
+                    *height += finish.relief * alpha;
+                    *mirrors += mirror.map_or(0.0, |mirror| (mirror - *mirrors) * alpha);
+                }
+            }
+        }
+        let written = |[height, mirror]: [f32; 2]| {
+            let height = f32::from(LEVEL) + 127.0 * height.clamp(-1.0, 1.0);
+            [height.round() as u8, (mirror * 255.0).round() as u8, 0, 255]
+        };
+        (area, mixed.into_iter().map(written).collect())
+    }
+
+    /// The slot's [`Layered::Details`](crate::Layered::Details).
+    pub fn flatten_details(&self, slot: usize) -> Vec<Pixel> {
+        self.assembled(slot, |tile| self.detail_tile(slot, tile))
+    }
+
+    fn assembled(&self, slot: usize, content: impl Fn(usize) -> (Area, Vec<Pixel>) + Sync) -> Vec<Pixel> {
         let size = self.slots[slot].size;
         let width = size[0] as usize;
         let across = width.div_ceil(TILE as usize);
         let mut out = vec![[0; 4]; width * size[1] as usize];
         out.par_chunks_mut(width * TILE as usize).enumerate().for_each(|(row, out)| {
             for column in 0..across {
-                let (area, pixels) = self.flatten_tile(slot, row * across + column);
+                let (area, pixels) = content(row * across + column);
                 for (y, line) in pixels.chunks(area.width as usize).enumerate() {
                     out[y * width + area.x as usize..][..line.len()].copy_from_slice(line);
                 }
@@ -1004,6 +1183,20 @@ impl Document {
         });
         out
     }
+}
+
+/// The height of a surface that no finish has changed.
+pub const LEVEL: u8 = 128;
+
+/// The pixels of a tile's area out of those of a whole texture.
+fn cut(pixels: &[Pixel], size: [u32; 2], tile: usize) -> (Area, Vec<Pixel>) {
+    let area = area_of(size, tile);
+    let mut out = Vec::with_capacity((area.width * area.height) as usize);
+    for y in area.y..area.y + area.height {
+        let start = (y * size[0] + area.x) as usize;
+        out.extend_from_slice(&pixels[start..start + area.width as usize]);
+    }
+    (area, out)
 }
 
 #[cfg(test)]
@@ -1063,6 +1256,101 @@ mod tests {
             document.undo();
         }
         assert_eq!((document.flatten(0)[0], document.layers().len()), (GREY, 1));
+    }
+
+    #[test]
+    fn finishes_are_laid_over_what_is_under_them() {
+        let written = |finish: Finish| Some([255, (finish.shine * 200.0) as u8, (finish.sharpness * 100.0) as u8, 255]);
+        let under = vec![[255, 40, 20, 255]; 512 * 256];
+        let mut document = document([512, 256]);
+        fill(&mut document, 0, [200, 0, 0, 255]);
+        let red = document.flatten(0);
+        assert!(document.finishes(0).is_empty() && document.flatten_finishes(0, &under, written) == under);
+
+        let gloss = Finish { shine: 1.0, sharpness: 0.5, ..Finish::CUSTOM };
+        document.change_layer(0, |layer| layer.finish = Some(gloss));
+        document.commit();
+        assert!(document.has_unsaved_changes() && document.flatten(0) == red, "the colours stay");
+        let flat = document.flatten_finishes(0, &under, written);
+        assert_eq!((document.finishes(0), flat[0], flat[256]), (vec![gloss], [255, 200, 50, 255], under[0]));
+
+        // half a layer over it, whose colours are not seen; one without a finish changes nothing
+        document.add_layer();
+        fill(&mut document, 0, [0, 0, 200, 255]);
+        let alone = Finish { shine: 0.0, sharpness: 0.5, alone: true, ..Finish::CUSTOM };
+        document.change_layer(1, |layer| (layer.opacity, layer.finish) = (0.5, Some(alone)));
+        document.commit();
+        assert!(document.flatten(0) == red);
+        assert_eq!(document.flatten_finishes(0, &under, written)[0], [255, 100, 50, 255]);
+        assert!(document.merging().unwrap_err().to_string().contains("different finishes"));
+        document.undo();
+        assert_eq!(document.flatten(0)[0], [0, 0, 200, 255]);
+        assert_eq!(document.flatten_finishes(0, &under, written)[0], [255, 200, 50, 255]);
+        document.redo();
+
+        // a finish alone is no paint to write a texture for
+        document.change_layer(0, |layer| layer.finish = Some(alone));
+        document.change_layer(1, |layer| layer.opacity = 1.0);
+        document.commit();
+        assert!(!document.is_painted(0) && document.has_paint(0) && document.flatten(0)[0] == GREY);
+        document.merge_down().unwrap();
+        assert_eq!(document.finishes(0), [alone]);
+        document.set_visible(&[0], false);
+        assert!(document.finishes(0).is_empty());
+    }
+
+    #[test]
+    fn a_finish_makes_more_than_shine() {
+        let mut document = document([512, 256]);
+        document.set_surface(Arc::new(Surface::flat(&[[512, 256]])));
+        fill(&mut document, 0, [100, 200, 50, 255]);
+        let set = |document: &mut Document, layer, finish| {
+            document.change_layer(layer, |layer| layer.finish = Some(finish));
+            document.commit();
+        };
+        let cut = Finish { relief: -0.5, ..Finish::NONE };
+        set(&mut document, 0, cut);
+        let details = document.flatten_details(0);
+        assert_eq!((details[0], details[256]), ([65, 0, 0, 255], [LEVEL, 0, 0, 255]));
+        assert_eq!(document.finish_tile(0, 0).1[0], [0, 0, 0, 255], "its shine is that under it");
+
+        // paint over it follows the height
+        document.add_layer();
+        fill(&mut document, 0, [100, 200, 50, 255]);
+        assert_eq!(document.flatten_details(0)[0], [65, 0, 0, 255]);
+        set(&mut document, 1, Finish::ALL[4].1);
+        assert_eq!((document.flatten_details(0)[0], document.flatten(0)[0]), ([65, 255, 0, 255], [48, 96, 24, 255]));
+
+        // a pattern lets a part of the paint be seen, and is paint after merging
+        let pattern = crate::Pattern { size: 2.0, ..crate::Pattern::new(crate::PatternKind::Grime) };
+        for layer in 0..2 {
+            set(&mut document, layer, Finish { pattern: Some(pattern), ..Finish::NONE });
+        }
+        let pixels = document.flatten(0);
+        let greens = || pixels[..256].iter().map(|pixel| pixel[1]);
+        assert!(greens().max().unwrap() > greens().min().unwrap() + 40);
+        document.merge_down().unwrap();
+        assert!(document.layers()[0].finish.is_none());
+        let off = document.flatten(0).iter().zip(&pixels).map(|(a, b)| a[0].abs_diff(b[0])).max().unwrap();
+        assert!(off <= 1, "{off}");
+        document.undo();
+        assert!(document.flatten(0) == pixels);
+    }
+
+    #[test]
+    fn what_is_said_of_a_slot_can_be_undone() {
+        let mut document = document([256, 256]);
+        document.set_note("slot", Some("chrome".into()));
+        document.commit();
+        assert!(document.has_unsaved_changes() && document.note("slot").is_some());
+        document.undo();
+        assert!(document.note("slot").is_none());
+        document.redo();
+        document.set_note("slot", Some("chrome".into()));
+        document.commit();
+        assert!(!document.can_redo() && document.note("slot") == Some(&"chrome".into()));
+        document.undo();
+        assert!(!document.can_undo(), "saying it again was no step");
     }
 
     #[test]

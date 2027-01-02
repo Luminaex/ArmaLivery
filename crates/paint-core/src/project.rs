@@ -1,17 +1,20 @@
 //! Project files: a zip with `project.json` and one file of raw RGBA pixels per painted tile. The textures under the
 //! layers are not in it; they come from the game each time.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::blend::Blend;
 use crate::document::{Document, Layer, Origin, Slot};
 use crate::effects::Effects;
+use crate::finish::Finish;
 use crate::placed::{Content, Placed};
 use crate::tiles::{Pixel, TILE_PIXELS, tile_count};
 
@@ -36,10 +39,11 @@ impl Format {
     }
 }
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// The oldest version that can still be read. It had one layer, without a blend mode, that could not be hidden. Version 2
 /// had no effects, texts and pictures, before version 4 all slots were those of one class, and
-/// before version 5 each had the very texture that its origin names, where it is now that of the class's colour. Before version 6 all pictures had their own proportions.
+/// before version 5 each had the very texture that its origin names, where it is now that of the class's colour. Before version 6 all pictures had their own proportions,
+/// and before version 7 no layer had a finish, no slot a note, and all texts were set in the usual way.
 const OLDEST_VERSION: u32 = 1;
 const DESCRIPTION: &str = "project.json";
 const TILE_BYTES: usize = TILE_PIXELS * size_of::<Pixel>();
@@ -55,6 +59,9 @@ struct Description {
     /// The number of the layer that was worked on. Not in version 1.
     #[serde(default)]
     active: usize,
+    /// What the program says of slots, by the keys of their origins. Since version 7.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    notes: BTreeMap<String, Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +90,9 @@ struct LayerDescription {
     /// Since version 3.
     #[serde(default)]
     object: Option<Placed>,
+    /// Since version 7.
+    #[serde(default)]
+    finish: Option<Finish>,
     /// Slot and tile of every painted tile.
     tiles: Vec<(usize, usize)>,
 }
@@ -117,6 +127,7 @@ pub fn save(format: Format, document: &Document, class: &str, to: impl Write + S
         blend: layer.blend,
         effects: layer.effects,
         object: layer.object().map(|object| Placed::clone(object)),
+        finish: layer.finish,
         tiles: layer.tiles().map(|(slot, tile, _)| (slot, tile)).collect(),
     };
     let description = Description {
@@ -126,6 +137,7 @@ pub fn save(format: Format, document: &Document, class: &str, to: impl Write + S
         slots: document.slots().iter().map(slot).collect(),
         layers: document.layers().iter().map(layer).collect(),
         active: document.active(),
+        notes: BTreeMap::clone(document.notes()),
     };
     let mut zip = ZipWriter::new(to);
     let options =
@@ -221,6 +233,9 @@ impl<R: Read + Seek> Project<R> {
                 if let Some(view) = object.view.as_object_mut() {
                     view.remove("helpers"); // a switch that there was before the first release
                 }
+                if let Content::Text(text) = &object.content {
+                    text.typesetting.check().with_context(|| format!("\"{}\" cannot be used", settings.name))?;
+                }
                 if let Content::Picture(picture) = &mut object.content {
                     let name = picture_name(index);
                     let file = self.zip.by_name(&name).with_context(|| format!("{name} is missing"))?;
@@ -231,8 +246,14 @@ impl<R: Read + Seek> Project<R> {
                     ensure!(bytes.len() as u64 <= PICTURE_BYTES, "{name} in the project is too large");
                 }
             }
-            let (visible, blend, effects) = (saved.visible, saved.blend, saved.effects);
-            let mut layer = Layer { opacity, visible, blend, effects, object: object.map(Arc::new), ..settings };
+            let (visible, blend, effects, finish) = (saved.visible, saved.blend, saved.effects, saved.finish);
+            if let Some(finish) = finish {
+                finish.check().with_context(|| format!("\"{}\" cannot be used", settings.name))?;
+            }
+            // what is left of one that did nothing but glow, which layers no longer do
+            let finish = finish.filter(|&finish| finish != Finish::NONE);
+            let object = object.map(Arc::new);
+            let mut layer = Layer { opacity, visible, blend, effects, finish, object, ..settings };
             for (slot, tile) in saved.tiles {
                 let name = tile_name(index, slot, tile);
                 let exists = slots.get(slot).is_some_and(|slot| tile < tile_count(slot.size()));
@@ -247,7 +268,7 @@ impl<R: Read + Seek> Project<R> {
             }
             layers.push(layer);
         }
-        Ok(Document::with_layers(slots, layers, active))
+        Ok(Document::with_layers(slots, layers, active).with_notes(self.description.notes))
     }
 }
 
@@ -309,6 +330,9 @@ mod tests {
         document.add_layer();
         document.replace_tile(1, 0, 0, Some(Arc::new(vec![[9, 200, 77, 200]; TILE_PIXELS])));
         document.change_layer(1, |layer| (layer.opacity, layer.blend) = (0.35, Blend::SoftLight));
+        let finish = Finish { shine: 0.7, sharpness: 0.123, alone: true, relief: -0.25, ..Finish::CUSTOM };
+        document.set_note("camo1", Some(serde_json::json!({ "Metallic": [1, 2, 3] })));
+        document.change_layer(1, |layer| layer.finish = Some(finish));
         document.duplicate_layer();
         document.change_layer(2, |layer| (layer.visible, layer.name) = (false, "Stripes, \"côté\"".into()));
         document.add_layer();
@@ -318,9 +342,12 @@ mod tests {
         let mut opened = opened.into_document(slots([50, 60, 70, 255])).unwrap();
         let settings = |document: &Document| {
             let layers = document.layers().iter();
-            layers.map(|l| (l.name.clone(), l.visible, l.opacity, l.blend, l.tiles().count())).collect::<Vec<_>>()
+            layers
+                .map(|l| (l.name.clone(), l.visible, l.opacity, l.blend, l.finish, l.tiles().count()))
+                .collect::<Vec<_>>()
         };
         assert_eq!(settings(&opened), settings(&document));
+        assert!(opened.notes() == document.notes() && opened.note("camo1").is_some());
         assert_eq!((opened.active(), opened.layers().len()), (1, 4));
         assert!((0..2).all(|slot| opened.flatten(slot) == document.flatten(slot)));
         // what is hidden is in the file as well
@@ -328,6 +355,16 @@ mod tests {
             document.change_layer(2, |layer| layer.visible = true);
         }
         assert!(opened.flatten(0) == document.flatten(0));
+    }
+
+    #[test]
+    fn a_finish_that_cannot_be_is_an_error() {
+        let mut document = painted();
+        document.change_layer(0, |layer| layer.finish = Some(Finish { shine: 7.0, ..Finish::CUSTOM }));
+        document.commit();
+        let project = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap();
+        let error = format!("{:#}", project.into_document(slots([0; 4])).err().unwrap());
+        assert!(error.contains("Layer 1") && error.contains("shine of 7"), "{error}");
     }
 
     #[test]
@@ -357,7 +394,7 @@ mod tests {
     #[test]
     fn texts_pictures_and_effects_come_back_and_can_still_be_changed() {
         use crate::placed::tests::{SIZES, a_box, on_the_right, with_an_object};
-        use crate::{OutlineEffect, ShadowEffect, Text};
+        use crate::{OutlineEffect, ShadowEffect, Text, TextAlign, Typesetting};
         let mut document = with_an_object(crate::Lie { stretch: 1.7, ..on_the_right() });
         document.change_layer(1, |layer| {
             layer.effects = Effects {
@@ -370,7 +407,10 @@ mod tests {
         document.commit();
         let (mut text, rendered) = crate::placed::tests::object(crate::Lie { turn: 0.1, ..on_the_right() });
         let (font, words) = ("Arial".into(), "G-ÄBC\nzwei".into());
-        text.content = Content::Text(Text { text: words, font, bold: true, italic: false, colour: [9, 8, 7] });
+        let typesetting =
+            Typesetting { letter_spacing: 0.25, line_spacing: 0.7, slant: -12.5, align: TextAlign::Right };
+        let words = Text { text: words, font, bold: true, italic: false, colour: [9, 8, 7], typesetting };
+        text.content = Content::Text(words.clone());
         document.add_object("G-ÄBC".into(), text, rendered);
         document.commit();
 
@@ -395,12 +435,25 @@ mod tests {
         lie.as_object_mut().unwrap().remove("stretch").unwrap();
         assert_eq!(serde_json::from_value::<crate::Lie>(lie).unwrap(), on_the_right());
 
+        // and before version 7 nothing how a text is set
+        let mut older = serde_json::to_value(&words).unwrap();
+        older.as_object_mut().unwrap().remove("typesetting").unwrap();
+        let usual = Typesetting::default();
+        assert_eq!(serde_json::from_value::<Text>(older).unwrap(), Text { typesetting: usual, ..words.clone() });
+
         // what an older program kept about its view
         let mut older = crate::Placed::clone(document.layers()[1].object().unwrap());
         older.view = serde_json::json!({ "helpers": false, "glass": true });
         document.change_object(1, older, crate::Rendered { tiles: Vec::new(), is_shared: false });
         let opened = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap().into_document(slots()).unwrap();
         assert_eq!(opened.layers()[1].object().unwrap().view, serde_json::json!({ "glass": true }));
+
+        // letters further apart than they can be
+        let mut apart = crate::Placed::clone(document.layers()[2].object().unwrap());
+        apart.content = Content::Text(Text { typesetting: Typesetting { letter_spacing: 99.0, ..usual }, ..words });
+        document.change_object(2, apart, crate::Rendered { tiles: Vec::new(), is_shared: false });
+        let error = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap().into_document(slots()).err().unwrap();
+        assert!(format!("{error:#}").contains("letter spacing of 99"), "{error:#}");
 
         // one that lies on a slot the class does not have
         let Content::Picture(_) = &document.layers()[1].object().unwrap().content else { panic!() };

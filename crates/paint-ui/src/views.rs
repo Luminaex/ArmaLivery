@@ -214,7 +214,7 @@ impl ModelView {
             view_projection,
             eye: self.camera.eye(),
             line_offset: LINE_OFFSET,
-            light: self.camera.light_direction(),
+            light: model.light(display, &self.camera),
             lit: if display.lit { 1.0 } else { 0.0 },
         };
         let [red, green, blue] = work.background;
@@ -225,6 +225,12 @@ impl ModelView {
             }
             drawn.draw(pass, &shown, shared.as_deref(), selected.as_ref().map(|(marks, tinted)| (&**marks, *tinted)));
         });
+
+        if model.shows_materials(display) {
+            let (at, font) = (rect.left_bottom() + egui::vec2(8.0, -6.0), egui::FontId::proportional(12.0));
+            let text = "Materials and shine: approximate";
+            ui.painter_at(rect).text(at, egui::Align2::LEFT_BOTTOM, text, font, ui.visuals().weak_text_color());
+        }
 
         let to_screen = |p: Vec3| sight.at(p).map(|at| rect.center() + egui::vec2(at.x, at.y));
         let pointer = sizing.or(pointer_over(&response));

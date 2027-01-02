@@ -6,6 +6,32 @@
 [] spawn {
     waitUntil {time > 0};
     player allowDamage false;
+    // the time of day, to see the finishes under a moving sun: a whole day goes by in about two minutes
+    {
+        _x params ["_label", "_hour"];
+        player addAction [format ["Time: %1", _label], {
+            params ["", "", "", "_hour"];
+            skipTime ((_hour - dayTime + 24) % 24);
+        }, _hour, 0, false, false];
+    } forEach [["dawn", 6], ["noon", 12], ["dusk", 18.5], ["night", 0]];
+    player addAction ["Day and night: start or stop", {
+        if (isNil "ArmaLivery_dayCycle") then {
+            ArmaLivery_dayCycle = addMissionEventHandler ["EachFrame", {skipTime (0.2 * diag_deltaTime)}];
+        } else {
+            removeMissionEventHandler ["EachFrame", ArmaLivery_dayCycle];
+            ArmaLivery_dayCycle = nil;
+        };
+    }, nil, 0, false, false];
+    // binoculars that can see heat, for what a layer does to a thermal camera, and vehicles that are warm enough to show it
+    player addMagazine "Laserbatteries";
+    player addWeapon "Laserdesignator";
+    {
+        _x params ["_label", "_heat"];
+        player addAction [format ["Vehicles: %1", _label], {
+            params ["", "", "", "_heat"];
+            {_x setVehicleTIPars [_heat, _heat, _heat]} forEach vehicles;
+        }, _heat, 0, false];
+    } forEach [["engine hot", 1], ["engine cold", 0]];
     private _start = getPosATL player;
     private _facing = getDir player;
 
@@ -87,7 +113,7 @@
             {player removeAction _x} forEach _actions;
             _actions = [];
             {
-                _x params ["_key", "_kind", "_class", "_name", "_textures"];
+                _x params ["_key", "_kind", "_class", "_name", "_textures", "_materials"];
                 private _index = _shown findIf {(_x select 0) == _key};
                 if (_index < 0) then {
                     private _object = switch (_kind) do {
@@ -134,6 +160,10 @@
                 {
                     _painted setObjectTexture _x;
                 } forEach _textures;
+                // only vehicles have any
+                {
+                    _painted setObjectMaterial _x;
+                } forEach _materials;
                 private _arguments = [_object, _reach, _facing, _fnc_getOut];
                 _actions pushBack (player addAction [format ["Go to %1", _name], _fnc_goTo, _arguments, 0, false]);
             } forEach _items;
