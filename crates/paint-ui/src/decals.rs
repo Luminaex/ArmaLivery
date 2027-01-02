@@ -127,7 +127,7 @@ impl Decals {
             |picture: &&Picture| community.iter().chain(own.iter()).all(|decal| decal.picture.file != picture.file);
         let current = current.filter(is_new);
         let keep = ui.add_enabled(current.is_some(), Button::new("Keep the picture in use"));
-        let keep = keep.on_hover_text("Puts the PNG you chose here, for the next time");
+        let keep = keep.on_hover_text("Puts the picture you chose here, for the next time");
         if keep.clicked()
             && let Some(picture) = current
         {

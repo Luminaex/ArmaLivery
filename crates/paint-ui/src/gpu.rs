@@ -573,6 +573,8 @@ pub struct Picture<D> {
     pub view: Arc<ViewBinding>,
     pub globals: Globals,
     pub draw: D,
+    /// Of whatever else is drawn at the same place.
+    pub is_in_front: bool,
 }
 
 /// Issues the draw calls of a [`Picture`].
@@ -594,7 +596,13 @@ impl<D: Fn(&mut Pass<'_>) + Send + Sync> CallbackTrait for Picture<D> {
         Vec::new()
     }
 
-    fn paint(&self, _info: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, _resources: &CallbackResources) {
+    fn paint(&self, info: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, _resources: &CallbackResources) {
+        if self.is_in_front {
+            // all pictures of the window share their depths, and this is nearer than nearly all that another one can have
+            let at = info.viewport_in_pixels();
+            let [left, top, width, height] = [at.left_px, at.top_px, at.width_px, at.height_px].map(|side| side as f32);
+            pass.set_viewport(left, top, width, height, 0.0, 0.01);
+        }
         pass.set_bind_group(0, &self.view.group, &[]);
         (self.draw)(&mut Pass { pass, gpu: &self.gpu });
     }

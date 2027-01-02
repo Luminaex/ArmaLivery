@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Color32, Event, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, TouchId, TouchPhase,
 };
 use eframe::egui_wgpu;
+use egui_phosphor::regular as icon;
 use glam::{Mat4, Vec2, Vec3};
 use paint_core::mirrored;
 
@@ -15,10 +16,9 @@ use crate::controls::{Drag, Mouse};
 use crate::gpu::{Filter, Globals, Gpu, Pass, Picture, ViewBinding};
 use crate::model::{Display, Model, Opened, SharedTexels, Worn};
 use crate::selecting::{SelectionMarks, Sight};
+use crate::theme;
 use crate::transforming::Handles;
 
-/// Of the UV view.
-const BACKGROUND: Color32 = Color32::from_rgb(27, 30, 34);
 const HIGHLIGHT_FILL: Color32 = Color32::from_rgba_premultiplied(110, 72, 0, 110);
 const HIGHLIGHT_LINE: Stroke = Stroke { width: 1.5, color: Color32::from_rgb(255, 210, 63) };
 const RING: Stroke = Stroke { width: 1.5, color: Color32::WHITE };
@@ -61,7 +61,7 @@ pub struct Work<'a, V> {
     /// Why nothing was painted.
     pub error: &'a mut Option<String>,
     pub mouse: &'a Mouse,
-    /// Behind the model.
+    /// Behind the model and the texture.
     pub background: [u8; 3],
 }
 
@@ -207,7 +207,8 @@ impl ModelView {
         work.paint(Target::Model, &sight, &moves);
 
         let picks_triangles = work.tool.picks_triangles();
-        let shown = Display { wireframe: display.wireframe || picks_triangles, ..display.clone() };
+        let wireframe = display.wireframe || picks_triangles;
+        let shown = Display { wireframe, dark_grid: theme::is_bright(work.background), ..display.clone() };
         let (drawn, shared, worn) = (model.clone(), work.shared.cloned(), worn.cloned());
         let selected = work.shown_selection();
         let globals = Globals {
@@ -218,7 +219,8 @@ impl ModelView {
             lit: if display.lit { 1.0 } else { 0.0 },
         };
         let [red, green, blue] = work.background;
-        ui.painter_at(rect).rect_filled(rect, 0.0, Color32::from_rgb(red, green, blue));
+        let background = Color32::from_rgb(red, green, blue);
+        ui.painter_at(rect).rect_filled(rect, 0.0, background);
         paint(ui, rect, &self.gpu, &self.binding, globals, move |pass| {
             if let Some(worn) = &worn {
                 worn.draw(pass);
@@ -228,8 +230,12 @@ impl ModelView {
 
         if model.shows_materials(display) {
             let (at, font) = (rect.left_bottom() + egui::vec2(8.0, -6.0), egui::FontId::proportional(12.0));
-            let text = "Materials and shine: approximate";
-            ui.painter_at(rect).text(at, egui::Align2::LEFT_BOTTOM, text, font, ui.visuals().weak_text_color());
+            let text = format!("{}  Materials are approximate", icon::INFO);
+            // the background can be the user's own
+            let weak = ui.visuals().weak_text_color();
+            let can_be_read = theme::contrast(weak, background) >= 4.5;
+            let colour = if can_be_read { weak } else { theme::readable_on(background) };
+            ui.painter_at(rect).text(at, egui::Align2::LEFT_BOTTOM, text, font, colour);
         }
 
         let to_screen = |p: Vec3| sight.at(p).map(|at| rect.center() + egui::vec2(at.x, at.y));
@@ -366,7 +372,8 @@ impl UvView {
         let (drawn, wireframe, shared) =
             (model.clone(), self.wireframe || work.tool.picks_triangles(), work.shared.cloned());
         let selected = work.shown_selection();
-        ui.painter_at(rect).rect_filled(rect, 0.0, BACKGROUND);
+        let [red, green, blue] = work.background;
+        ui.painter_at(rect).rect_filled(rect, 0.0, Color32::from_rgb(red, green, blue));
         paint(ui, rect, &self.gpu, &self.binding, globals, move |pass| {
             drawn.draw_uv(
                 pass,
@@ -652,7 +659,20 @@ fn paint(
     globals: Globals,
     draw: impl Fn(&mut Pass<'_>) + Send + Sync + 'static,
 ) {
-    let picture = Picture { gpu: gpu.clone(), view: view.clone(), globals, draw };
+    let picture = Picture { gpu: gpu.clone(), view: view.clone(), globals, draw, is_in_front: false };
+    ui.painter_at(rect).add(egui_wgpu::Callback::new_paint_callback(rect, picture));
+}
+
+/// A picture in a window that can lie over the 3D view.
+pub fn paint_in_front(
+    ui: &egui::Ui,
+    rect: Rect,
+    gpu: &Arc<Gpu>,
+    view: &Arc<ViewBinding>,
+    globals: Globals,
+    draw: impl Fn(&mut Pass<'_>) + Send + Sync + 'static,
+) {
+    let picture = Picture { gpu: gpu.clone(), view: view.clone(), globals, draw, is_in_front: true };
     ui.painter_at(rect).add(egui_wgpu::Callback::new_paint_callback(rect, picture));
 }
 

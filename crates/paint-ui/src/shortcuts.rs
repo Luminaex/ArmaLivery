@@ -48,6 +48,8 @@ pub enum Action {
     Frame,
     FitTexture,
     Shared,
+    /// Between the 3D and the UV view, where only one of them is seen.
+    SwitchView,
     ViewFrontCorner,
     ViewRearCorner,
     ViewFront,
@@ -148,6 +150,7 @@ pub const GROUPS: [(&str, &[Row]); 6] = [
             (Action::Frame, "Show the whole model", NONE, Key::F),
             (Action::FitTexture, "Show the whole texture", SHIFT, Key::F),
             (Action::Shared, "Mark shared places", NONE, Key::U),
+            (Action::SwitchView, "Other view: 3D or UV", NONE, Key::V),
             (Action::ViewFrontCorner, "From the front corner", NONE, Key::Num1),
             (Action::ViewRearCorner, "From the rear corner", NONE, Key::Num2),
             (Action::ViewFront, "From the front", NONE, Key::Num3),

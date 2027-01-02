@@ -248,10 +248,12 @@ impl Cutout {
             blend: self.blend,
             effects: self.effects,
             finish: self.finish,
+            mark: None,
             slots: on_slots(&self.slots, &new),
             object: None,
             under: None,
             patterned: None,
+            grained: None,
             visible_before: None,
         }
     }

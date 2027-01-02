@@ -16,10 +16,12 @@ paint-core = { path = "crates/paint-core" }
 paint-ui = { path = "crates/paint-ui" }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 eframe = { version = "=0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu"] }
-egui_dock = "=0.23.0"
+egui_dock = { version = "=0.23.0", features = ["serde"] }
 egui-phosphor = "0.15"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["derive"] }
+# reads pictures of the user's; PNG files go through png
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "tga", "tiff", "webp"] }
 glam = { version = "0.34", features = ["bytemuck", "serde"] }
 rayon = "1.12"
 png = "0.18"

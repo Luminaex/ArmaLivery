@@ -25,6 +25,16 @@ are. If anything goes wrong, the version you have stays.
 It has to be able to write to its own folder: if you put it under `C:\Program Files`, download the new zip yourself instead.
 [Settings](Settings.md#updates) can turn the question off, and ask at once.
 
+## The tutorial and Guided
+
+At the first start you choose how ArmaLivery looks, and can start the tutorial or skip it. **Guided tutorial** on the start screen has it
+at any time. It goes with you through five steps: choose what to paint, give it a base colour, add stripes and lettering, choose how
+it shines, and see it in the game. What you paint is real and can be saved. **Leave the tutorial**, at the top right, goes
+back to your own setup at any time, and what you painted stays open.
+
+If you like to work that way, choose the setup **Guided** in [Settings](Settings.md#appearance). **All tools**, at the top
+right, goes from there to the setup Standard.
+
 ## Pick something to paint
 
 Choose **New** on the start screen, or later the button with the model's name at the top. The list holds vehicles, uniforms
@@ -74,6 +84,7 @@ the textures into your addon.
 | 3D view | right click | select the slot under the pointer |
 | UV view | right or middle drag, wheel | pan, zoom |
 | UV view | **Shift+F** | show the whole texture |
+| both | **V** | go to the other view, where one is behind the other |
 
 [Settings](Settings.md) has other mouse buttons, such as Blender's, and other keys.
 
@@ -104,6 +115,7 @@ In `%LOCALAPPDATA%\ArmaLivery`:
 | | |
 |---|---|
 | `settings.json`, `pbo_index.json` | settings, and what is in the game's archives; both can be deleted |
+| `panels.json` | where you moved the panels; can be deleted |
 | `autosave` | work that was not saved |
 | `brushes`, `palettes`, `decals` | your own |
 | `remembered.json` | recent projects and colours, what you painted last, and favourites; can be deleted |

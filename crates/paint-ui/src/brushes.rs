@@ -17,7 +17,8 @@ use crate::canvas::Tool;
 use crate::community::{self, Share, free_slug, is_in, picture_to_share};
 use crate::local_files;
 use crate::palettes::SHARE_HINT;
-use crate::widgets::{delete_button, percent_slider};
+use crate::picture_files;
+use crate::widgets::{delete_button, percent_slider, switch};
 
 const PRESETS: &str = "presets.json";
 const TIPS: &str = "tips";
@@ -207,7 +208,8 @@ impl Brushes {
 
     /// Copies a picture into the program's folder and makes it a tip, so that presets with it go on working.
     fn import_tip(&mut self, ctx: &egui::Context, path: &Path) -> Result<TipName> {
-        let image = read_tip(path)?;
+        let bytes = picture_files::read(path)?;
+        let image = tip_from_png(&bytes)?;
         let stem = path.file_stem().context("the file has no name")?.to_string_lossy();
         let is_free = |file: &String| {
             let taken = |tip: &LoadedTip| matches!(&tip.name, TipName::File(name) if name.eq_ignore_ascii_case(file));
@@ -215,7 +217,6 @@ impl Brushes {
         };
         let mut files = [format!("{stem}.png")].into_iter().chain((2..).map(|number| format!("{stem} {number}.png")));
         let file = files.find(is_free).context("there is no free name for it")?;
-        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
         local_files::write(&self.folder.join(TIPS).join(&file), &bytes)?;
         let name = TipName::File(file);
         self.add_tip(ctx, name.clone(), Some(image));
@@ -312,8 +313,8 @@ impl Brushes {
             );
             ui.label("Pen pressure");
             ui.horizontal(|ui| {
-                ui.toggle_value(&mut dynamics.pressure_sizes, "Size").on_hover_text("A light touch paints thinner");
-                ui.toggle_value(&mut dynamics.pressure_fades, "Opacity").on_hover_text("A light touch paints weaker");
+                switch(ui, &mut dynamics.pressure_sizes, "Size").on_hover_text("A light touch paints thinner");
+                switch(ui, &mut dynamics.pressure_fades, "Opacity").on_hover_text("A light touch paints weaker");
             });
         });
         ui.separator();
@@ -331,11 +332,11 @@ impl Brushes {
                     chosen = Some(tip.name.clone());
                 }
             }
-            let hint = "Use a PNG as a tip: black paints, white does not. Of a picture with transparency, what is \
+            let hint = "Use a picture as a tip: black paints, white does not. Of a picture with transparency, what is \
                         opaque paints.";
-            load = ui.button("Load PNG...").on_hover_text(hint).clicked();
+            load = ui.button("Load picture...").on_hover_text(hint).clicked();
         });
-        if load && let Some(path) = rfd::FileDialog::new().add_filter("PNG picture", &["png"]).pick_file() {
+        if load && let Some(path) = picture_files::choose() {
             let name = self.import_tip(ui.ctx(), &path);
             chosen = Some(name.with_context(|| format!("{} cannot be a tip", path.display()))?);
         }
@@ -497,6 +498,10 @@ mod tests {
         let tip = brushes.import_tip(&ctx, &source).unwrap();
         assert_eq!(tip, TipName::File("star.png".into()));
         assert_eq!(brushes.import_tip(&ctx, &source).unwrap(), TipName::File("star 2.png".into()));
+        let webp = root.join("moon.webp");
+        let moon = image::GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
+        image::DynamicImage::from(moon).into_rgb8().save(&webp).unwrap();
+        assert_eq!(brushes.import_tip(&ctx, &webp).unwrap(), TipName::File("moon.png".into()));
         let starry = BrushSettings { tip, size: 0.3, ..BrushSettings::default() };
         brushes.save_preset("Stars", &starry).unwrap();
         brushes.save_preset("Stars", &BrushSettings { size: 0.4, ..starry.clone() }).unwrap();

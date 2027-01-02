@@ -32,6 +32,19 @@ pub struct Surface {
     pub(crate) sizes: Vec<[u32; 2]>,
 }
 
+impl Surface {
+    /// Side of a texel of a slot on the surface, on average over what the model shows of it.
+    pub(crate) fn mean_texel(&self, slot: usize) -> f32 {
+        let own = self.triangles.iter().filter(|triangle| triangle.slot == slot);
+        let (sum, whole) = own.fold((0.0, 0.0), |(sum, whole), triangle| {
+            let [a, b, c] = triangle.at;
+            let area = (b - a).perp_dot(c - a).abs();
+            (sum + triangle.texel * area, whole + area)
+        });
+        if whole > 0.0 { sum / whole } else { 1.0 }
+    }
+}
+
 /// A triangle in texels.
 #[derive(Clone)]
 pub(crate) struct Prepared {

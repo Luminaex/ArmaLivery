@@ -24,6 +24,8 @@ pub struct Mesh {
     pub has_logo_plates: bool,
     pub parts: Parts,
     pub rig: Rig,
+    /// Whether a vertex belongs to a wheel or to the blades of a rotor.
+    pub spins: Vec<bool>,
 }
 
 impl Deref for Mesh {
@@ -103,6 +105,7 @@ impl Mesh {
         }
         let bone_names: Vec<_> = model.bones.iter().map(|bone| bone.name.to_lowercase()).collect();
         let bones: Vec<_> = lod.main_bones.iter().map(|bone| bone.map(|bone| bone_names[bone].as_str())).collect();
+        mesh.spins = bones.iter().map(|bone| bone.is_some_and(spins)).collect();
         mesh.parts = Parts::new(&mesh, &bones, subject);
         mesh.rig = rig;
         Rig::finish(&mut mesh);
@@ -228,8 +231,19 @@ impl Mesh {
         }
         mesh.normals = mesh.smooth_normals();
         (mesh.min, mesh.max) = mesh.bounds();
-        Ok(Self { shape: mesh, has_logo_plates: false, parts: Parts::default(), rig: Rig::default() })
+        Ok(Self {
+            shape: mesh,
+            has_logo_plates: false,
+            parts: Parts::default(),
+            rig: Rig::default(),
+            spins: Vec::new(),
+        })
     }
+}
+
+/// `bone`: its name in lower case. Older models have Czech ones.
+fn spins(bone: &str) -> bool {
+    ["blade", "tail rotor", "wheel", "koleso", "kolo", "vrtule"].iter().any(|word| bone.contains(word))
 }
 
 /// Whether some faces have the selection for the squad's logo, and none of the class's slots has all of them.

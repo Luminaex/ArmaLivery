@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
-use eframe::egui::{self, Button, Color32, Id, Popup, PopupCloseBehavior, Sense, StrokeKind};
+use eframe::egui::ecolor::Hsva;
+use eframe::egui::{self, Button, Color32, Id, Popup, PopupCloseBehavior, Pos2, Rect, Sense, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::community::{self, Share, free_slug, is_in};
@@ -17,6 +18,8 @@ const MOST_COLOURS: usize = 64;
 const LONGEST_NAME: usize = 60;
 /// Side of a colour in the menu, in points.
 const SWATCH: f32 = 18.0;
+/// How many of the colours used last stand beside the button.
+const AT_HAND: usize = 6;
 
 type Rgb = [u8; 3];
 
@@ -107,7 +110,9 @@ impl Palettes {
     /// Shows a colour; a click offers others. Returns whether another was chosen. `recent`: what was used last.
     pub fn button(&mut self, ui: &mut egui::Ui, recent: &[Colour], colour: &mut Rgb) -> bool {
         let before = *colour;
-        let shown = Button::new("").fill(colour32(before)).min_size(ui.spacing().interact_size);
+        // it can have the colour of what is around it
+        let edge = (1.0, Color32::from_black_alpha(80));
+        let shown = Button::new("").fill(colour32(before)).stroke(edge).min_size(ui.spacing().interact_size);
         let button = ui.add(shown).on_hover_text("Choose a colour, or one of a palette");
         let menu = Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         let shown = menu.show(|ui| {
@@ -135,6 +140,37 @@ impl Palettes {
             self.chosen = first.filter(|first| *first != *colour).map(|_| *colour).or(self.chosen);
         }
         *colour != before
+    }
+
+    /// The button, and beside it what was used last, one click away.
+    pub fn button_with_recent(&mut self, ui: &mut egui::Ui, recent: &[Colour], colour: &mut Rgb) -> bool {
+        let is_changed = self.button(ui, recent, colour);
+        let at_hand = &recent[..recent.len().min(AT_HAND)];
+        if at_hand.is_empty() {
+            return is_changed; // nothing would still take a row
+        }
+        // as one piece, which is not broken between two rows
+        let clicked = ui.horizontal(|ui| swatches(ui, at_hand, *colour, "\nUsed last")).inner;
+        if let Some((index, false)) = clicked {
+            *colour = at_hand[index].0;
+            return true;
+        }
+        is_changed
+    }
+
+    /// The same, always open, for a panel: the shades of a colour, the rainbow, and a menu with the palettes.
+    pub fn panel(&mut self, ui: &mut egui::Ui, recent: &[Colour], colour: &mut Rgb) {
+        shades(ui, colour);
+        ui.horizontal(|ui| {
+            self.button_with_recent(ui, recent, colour);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let menu = Popup::menu(&ui.button("Palettes").on_hover_text("Ready-made colours, and your own"));
+                let menu = menu.close_behavior(PopupCloseBehavior::CloseOnClickOutside).width(320.0);
+                if let Some(Err(error)) = menu.show(|ui| self.choice(ui, colour)).map(|shown| shown.inner) {
+                    self.problem = Some(error);
+                }
+            });
+        });
     }
 
     fn choice(&mut self, ui: &mut egui::Ui, colour: &mut Rgb) -> Result<()> {
@@ -236,6 +272,70 @@ fn colour32([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// All shades of one hue, and a bar with all hues. As wide as there is room, and not high.
+fn shades(ui: &mut egui::Ui, colour: &mut Rgb) {
+    const HEIGHT: f32 = 96.0;
+    const BAR: f32 = 12.0;
+    const STEPS: usize = 32;
+    let id = ui.scope_id().with("shades");
+    // grey has no hue, and black no saturation either, so what was chosen is kept as long as it is this colour
+    let kept: Option<(Rgb, [f32; 3])> = ui.data(|data| data.get_temp(id));
+    let of_colour = || {
+        let Hsva { h, s, v, .. } = Hsva::from_srgb(*colour);
+        [h, s, v]
+    };
+    let [mut hue, mut saturation, mut value] =
+        kept.filter(|(known, _)| known == colour).map_or_else(of_colour, |(_, kept)| kept);
+    let of = |h: f32, s: f32, v: f32| colour32(Hsva::new(h, s, v, 1.0).to_srgb());
+    let mut is_changed = false;
+
+    let (field, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
+    if let Some(at) = response.interact_pointer_pos() {
+        let at = (at - field.min) / field.size();
+        (saturation, value) = (at.x.clamp(0.0, 1.0), 1.0 - at.y.clamp(0.0, 1.0));
+        is_changed = true;
+    }
+    response.on_hover_text("Lighter and darker, greyer and stronger");
+    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), BAR), Sense::click_and_drag());
+    if let Some(at) = response.interact_pointer_pos() {
+        hue = ((at.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        is_changed = true;
+    }
+    response.on_hover_text("The hue");
+
+    let painter = ui.painter();
+    painter.add(mesh(field, [STEPS, STEPS], |x, y| of(hue, x, 1.0 - y)));
+    painter.add(mesh(bar, [STEPS * 2, 1], |x, _| of(x, 1.0, 1.0)));
+    let at = field.min + vec2(saturation, 1.0 - value) * field.size();
+    painter.circle_stroke(at, 6.0, (3.0, Color32::BLACK));
+    painter.circle_stroke(at, 6.0, (1.5, Color32::WHITE));
+    let at = Rect::from_center_size(pos2(bar.left() + hue * bar.width(), bar.center().y), vec2(5.0, BAR + 4.0));
+    painter.rect(at, 1.0, Color32::WHITE, (1.0, Color32::BLACK), StrokeKind::Outside);
+
+    if is_changed {
+        *colour = Hsva::new(hue, saturation, value, 1.0).to_srgb();
+        ui.data_mut(|data| data.insert_temp(id, (*colour, [hue, saturation, value])));
+    }
+}
+
+/// A rectangle whose colours are given for places from 0 to 1 across and down.
+fn mesh(rect: Rect, [columns, rows]: [usize; 2], colour: impl Fn(f32, f32) -> Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=rows {
+        for x in 0..=columns {
+            let (x, y) = (x as f32 / columns as f32, y as f32 / rows as f32);
+            let at: Pos2 = rect.min + vec2(x, y) * rect.size();
+            mesh.colored_vertex(at, colour(x, y));
+        }
+    }
+    let row = columns as u32 + 1;
+    for corner in (0..rows as u32).flat_map(|y| (0..columns as u32).map(move |x| y * row + x)) {
+        mesh.add_triangle(corner, corner + 1, corner + row);
+        mesh.add_triangle(corner + 1, corner + row, corner + row + 1);
+    }
+    mesh
+}
+
 /// Colours to choose from. Returns the one that was clicked, and whether with the right button.
 fn swatches(ui: &mut egui::Ui, colours: &[Colour], current: Rgb, hint: &str) -> Option<(usize, bool)> {
     let mut clicked = None;
@@ -244,6 +344,8 @@ fn swatches(ui: &mut egui::Ui, colours: &[Colour], current: Rgb, hint: &str) -> 
         for (index, colour) in colours.iter().enumerate() {
             let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SWATCH), Sense::click());
             ui.painter().rect_filled(rect, 2.0, colour32(colour.0));
+            // it can be as dark or as light as the window
+            ui.painter().rect_stroke(rect, 2.0, (1.0, Color32::from_black_alpha(80)), StrokeKind::Inside);
             if colour.0 == current || response.hovered() {
                 ui.painter().rect_stroke(rect, 2.0, (2.0, ui.visuals().strong_text_color()), StrokeKind::Inside);
             }

@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod appearance;
 mod catalogue;
 mod crash;
+mod detail_finder;
+mod details;
 mod export;
 mod family;
 mod former_name;
 mod game_files;
+mod gif_window;
+mod guided;
 #[cfg(test)]
 mod install_tests;
 mod layouts;
@@ -18,8 +23,10 @@ mod materials;
 mod mesh;
 mod moving;
 mod own_model;
+mod panels_file;
 mod parts;
 mod patterns;
+mod raster;
 mod remembered;
 mod report;
 mod settings;
@@ -37,7 +44,7 @@ use anyhow::{Result, anyhow};
 use eframe::egui;
 use paint_ui::{
     autosave, brushes, camera, canvas, community, controls, decals, editor, gpu, job, kept, local_files, model, open,
-    palettes, shine, shortcuts, theme, views, whole_file, widgets,
+    palettes, samples, shine, shortcuts, theme, views, whole_file, widgets,
 };
 
 /// `armalivery [class]`: opens that vehicle at start.

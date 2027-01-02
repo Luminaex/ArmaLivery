@@ -9,6 +9,7 @@ mod dynamics;
 mod effects;
 mod fill;
 mod finish;
+mod grain;
 pub mod mips;
 mod pattern;
 mod placed;
@@ -28,11 +29,12 @@ mod tip;
 pub use blend::Blend;
 pub use copy::{Alignment, Snapshot};
 pub use cutout::{Cutout, Fit, Moving, Spots, Squares, Texel, spots};
-pub use document::{Document, LEVEL, Layer, Origin, Slot};
+pub use document::{Document, LEVEL, Layer, Made, Origin, Slot};
 pub use dynamics::{Dynamics, Variation};
 pub use effects::{Effects, OutlineEffect, ShadowEffect};
-pub use fill::{Fill, Reach, fill};
+pub use fill::{Fill, Reach, fill, fill_slots};
 pub use finish::Finish;
+pub use grain::{Grain, GrainTile};
 pub use pattern::{Pattern, PatternKind};
 pub use placed::{
     Beam, Content, Image, Lie, Picture, Placed, Rendered, STEEP, TURNED_AWAY, Text, TextAlign, Typesetting, render,

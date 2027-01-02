@@ -5,15 +5,19 @@ use std::time::Duration;
 
 use anyhow::Result;
 use eframe::egui::{self, Button};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::app::Panels;
+use crate::appearance::{self, Setup};
 use crate::controls::Mouse;
+use crate::export::SkinFolder;
 use crate::kept::Keep;
 use crate::live::{Profile, World};
 use crate::shortcuts::{Action, GROUPS, Shortcut, Shortcuts};
 use crate::tasks::Next;
-use crate::widgets::search_field;
+use crate::theme::Style;
+use crate::turntable::Shot;
+use crate::widgets::{choice, search_field};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +31,36 @@ pub struct Settings {
     pub mouse: Mouse,
     pub look: Look,
     pub updates: Updates,
+    pub gif: Gif,
+    /// Where the last export that was made outside a mission is to be in one.
+    pub skin_folder: SkinFolder,
+    /// The window that asks for a style and a setup was answered.
+    pub welcomed: bool,
+}
+
+/// How the last GIF was made.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gif {
+    pub background: GifBackground,
+    /// For [`GifBackground::Own`].
+    pub colour: [u8; 3],
+    /// `None`: from where the 3D view looks.
+    pub shot: Option<Shot>,
+    /// Whether it turns the other way round.
+    pub is_reversed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GifBackground {
+    /// That of the 3D view.
+    #[default]
+    View,
+    Dark,
+    Light,
+    Own,
+    None,
 }
 
 /// Which map the live test is on.
@@ -57,10 +91,20 @@ pub struct Updates {
 pub struct Look {
     /// Size of everything in the window, as a share of what Windows suggests.
     pub scale: f32,
-    /// Behind the model, also in a GIF.
-    pub background: [u8; 3],
+    pub style: Style,
+    pub setup: Setup,
+    /// Behind the model and the texture. `None`: as the style has it.
+    #[serde(deserialize_with = "own_background", skip_serializing_if = "Option::is_none")]
+    pub background: Option<[u8; 3]>,
     /// Seconds between two autosaves, at least.
     pub autosave: u64,
+}
+
+/// Before there were styles, every file had this one, whether somebody wanted it or not.
+const FORMER_BACKGROUND: [u8; 3] = [27, 30, 34];
+
+fn own_background<'de, D: Deserializer<'de>>(from: D) -> Result<Option<[u8; 3]>, D::Error> {
+    Ok(Option::deserialize(from)?.filter(|background| *background != FORMER_BACKGROUND))
 }
 
 const SCALES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
@@ -74,7 +118,7 @@ impl Default for Updates {
 
 impl Default for Look {
     fn default() -> Self {
-        Self { scale: 1.0, background: [27, 30, 34], autosave: 20 }
+        Self { style: Style::default(), setup: Setup::default(), scale: 1.0, background: None, autosave: 20 }
     }
 }
 
@@ -82,35 +126,52 @@ impl Look {
     pub fn autosave(&self) -> Duration {
         Duration::from_secs(self.autosave)
     }
+
+    pub fn background(&self) -> [u8; 3] {
+        self.background.unwrap_or(self.style.palette().view)
+    }
 }
 
 impl Keep for Settings {
     const WHAT: &str = "the settings";
 
     fn is_usable(&self) -> bool {
-        let Self { mouse, look, .. } = self;
-        mouse.is_usable() && SCALES.contains(&look.scale) && AUTOSAVES.contains(&look.autosave)
+        let Self { mouse, look, gif, .. } = self;
+        gif.shot.is_none_or(|shot| shot.is_usable())
+            && mouse.is_usable()
+            && SCALES.contains(&look.scale)
+            && AUTOSAVES.contains(&look.autosave)
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
+    Appearance,
     Shortcuts,
     Game,
     Mouse,
-    Look,
+    Saving,
     Updates,
 }
 
 /// The pages, their names and the words that their settings are found by. The keys are found by their own names.
-const PAGES: [(Page, &str, &str); 5] = [
+const PAGES: [(Page, &str, &str); 6] = [
+    (
+        Page::Appearance,
+        "Appearance",
+        "look style classic booth neutral cockpit dark light theme setup standard painter guided panels layout interface size scale \
+         background colour gif",
+    ),
     (Page::Shortcuts, "Shortcuts", "keys keyboard"),
     (Page::Game, "Folders and game", "arma 3 folder steam send to game profile test mission"),
     (Page::Mouse, "Mouse and camera", "buttons orbit pan zoom speed blender drag view"),
-    (Page::Look, "Look and saving", "interface size scale background colour autosave seconds gif"),
+    (Page::Saving, "Saving", "autosave seconds"),
     (Page::Updates, "Updates", "new version check github start"),
 ];
+
+/// Of the window.
+const WIDTH: f32 = 664.0;
 
 fn has_words(texts: &[&str], search: &str) -> bool {
     let text = texts.join(" ").to_lowercase();
@@ -158,15 +219,15 @@ impl Panels {
             let before = self.settings.now.clone();
             let mut is_open = true;
             let window = egui::Window::new("Settings").id(egui::Id::unique("settings")).open(&mut is_open);
-            window.resizable(false).collapsible(false).default_pos([420.0, 110.0]).show(ctx, |ui| {
-                ui.set_width(540.0);
+            window.resizable(false).collapsible(false).default_pos([300.0, 60.0]).show(ctx, |ui| {
+                ui.set_width(WIDTH);
                 if search_field(ui, &mut self.settings_window.search, "Search the settings").changed() {
                     self.settings_window.leave_page();
                 }
                 ui.horizontal(|ui| {
                     for (page, label, _) in PAGES {
                         let is_shown = self.settings_window.search.is_empty() && self.settings_window.page == page;
-                        if ui.selectable_label(is_shown, label).clicked() {
+                        if choice(ui, is_shown, label).clicked() {
                             self.settings_window.page = page;
                             self.settings_window.search.clear();
                             self.settings_window.leave_page();
@@ -193,6 +254,7 @@ impl Panels {
             self.settings_window.is_changed = false;
             self.error = self.settings.save().err().map(|error| format!("{error:#}"));
         }
+        crate::theme::use_style(ctx, self.settings.now.look.style);
         ctx.set_zoom_factor(self.settings.now.look.scale);
     }
 
@@ -206,7 +268,8 @@ impl Panels {
             }
             Page::Game => self.game_settings(ui),
             Page::Mouse => self.settings.now.mouse.settings(ui),
-            Page::Look => self.look_settings(ui),
+            Page::Appearance => self.appearance_settings(ui),
+            Page::Saving => self.saving_settings(ui),
             Page::Updates => self.update_settings(ui),
         }
     }
@@ -304,37 +367,61 @@ impl Panels {
         }
     }
 
-    fn look_settings(&mut self, ui: &mut egui::Ui) {
+    fn appearance_settings(&mut self, ui: &mut egui::Ui) {
+        let is_tutorial = self.guide.is_tutorial;
         let look = &mut self.settings.now.look;
+        appearance::styles(ui, &mut look.style);
+        ui.add_space(6.0);
+        appearance::setups(ui, &mut look.setup);
+        if is_tutorial {
+            ui.weak("The tutorial is open; the setup is used once you leave it.");
+        }
+        ui.add_space(6.0);
         egui::Grid::new("look").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label("Interface size");
             // not a slider: it would move away under the pointer
             ui.horizontal(|ui| {
                 for scale in SCALES {
-                    ui.selectable_value(&mut look.scale, scale, format!("{:.0}%", scale * 100.0));
+                    if choice(ui, look.scale == scale, format!("{:.0}%", scale * 100.0)).clicked() {
+                        look.scale = scale;
+                    }
                 }
             });
             ui.end_row();
-            ui.label("Background");
+            ui.label("3D background");
             ui.horizontal(|ui| {
-                // it can be as dark as the window
-                let edge = egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.fg_stroke).corner_radius(4);
-                edge.show(ui, |ui| self.palettes.button(ui, &self.remembered.now.colours, &mut look.background));
-                ui.weak("Behind the model, also in a GIF");
+                let of_style = look.background();
+                if choice(ui, look.background.is_none(), "From the style").clicked() {
+                    look.background = None;
+                }
+                if choice(ui, look.background.is_some(), "My own colour").clicked() {
+                    look.background.get_or_insert(of_style);
+                }
+                if let Some(background) = &mut look.background {
+                    // it can be as dark as the window
+                    let edge =
+                        egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.fg_stroke).corner_radius(4);
+                    edge.show(ui, |ui| self.palettes.button(ui, &self.remembered.now.colours, background));
+                }
+                ui.weak("Also behind the texture");
             });
             ui.end_row();
-            ui.label("Autosave");
-            ui.horizontal(|ui| {
-                let field = egui::DragValue::new(&mut look.autosave).range(AUTOSAVES).prefix("every ").suffix(" s");
-                ui.add(field).on_hover_text("Very large projects are copied less often than this");
-                ui.weak("Your own file only changes when you save");
-            });
+            ui.label("Panels");
+            let button = ui.add_enabled(look.setup != Setup::Guided, Button::new("Put the panels of this setup back"));
+            let button = button.on_disabled_hover_text("The panels of Guided stay where they are");
+            self.reset_panels |= button.on_hover_text("Where they were at first, in their first sizes").clicked();
             ui.end_row();
         });
-        ui.separator();
-        if ui.button("Reset").clicked() {
-            *look = Look::default();
-        }
+    }
+
+    fn saving_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Autosave");
+            let autosave = &mut self.settings.now.look.autosave;
+            let field = egui::DragValue::new(autosave).range(AUTOSAVES).prefix("every ").suffix(" s");
+            ui.add(field).on_hover_text("Very large projects are copied less often than this");
+            ui.weak("Your own file only changes when you save");
+        });
     }
 }
 
@@ -360,6 +447,18 @@ mod tests {
         let old = Kept::<Settings>::load(path.clone());
         assert_eq!((old.now.arma_folder, old.now.mouse), (Some("C:/Games/Arma 3".into()), Mouse::default()));
 
+        // with the background that nobody chose, and with one that somebody did
+        fs::write(&path, r#"{"look":{"scale":1.25,"background":[27,30,34],"autosave":20}}"#).unwrap();
+        let old = Kept::<Settings>::load(path.clone()).now;
+        assert_eq!(old.look, Look { scale: 1.25, ..Look::default() });
+        assert_eq!((old.look.background(), old.welcomed), (Style::Classic.palette().view, false));
+        fs::write(&path, r#"{"look":{"style":"booth","setup":"painter","background":[90,90,90]}}"#).unwrap();
+        let own = Kept::<Settings>::load(path.clone());
+        assert_eq!((own.now.look.style, own.now.look.setup), (Style::Booth, Setup::Painter));
+        assert_eq!(own.now.look.background(), [90; 3]);
+        own.save().unwrap();
+        assert_eq!(Kept::<Settings>::load(path.clone()).now, own.now);
+
         for damaged in ["{", r#"{"look":{"scale":0.0}}"#, r#"{"shortcuts":{"undo":"Nonsense"}}"#] {
             fs::write(&path, damaged).unwrap();
             let kept = Kept::<Settings>::load(path.clone());
@@ -375,7 +474,8 @@ mod tests {
     fn settings_are_found_by_their_words() {
         let found =
             |search| PAGES.iter().filter(|(p, l, w)| is_found(*p, l, w, search)).map(|p| p.1).collect::<Vec<_>>();
-        assert_eq!(found("autosave"), ["Look and saving"]);
+        assert_eq!(found("autosave"), ["Saving"]);
+        assert_eq!(found("interface size"), ["Appearance"]);
         assert_eq!(found("undo"), ["Shortcuts"]);
         assert_eq!(found("zoom speed"), ["Mouse and camera"]);
         assert!(found("nonsense").is_empty());

@@ -1,14 +1,22 @@
 //! Pieces of the window that several places use.
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Stroke};
 use egui_phosphor::regular as icon;
+
+use crate::theme;
 
 /// The height of one tool in the strip: its icon over its name.
 const TOOL: f32 = 46.0;
+/// As above, without the name.
+const SLIM_TOOL: f32 = 36.0;
+/// Width of the names of settings that are below each other.
+const LABELS: f32 = 84.0;
+/// The same for the number beside a slider.
+const NUMBER: f32 = 58.0;
 
-/// A tool in the strip: its icon over its name.
-pub fn tool_button(ui: &mut egui::Ui, is_chosen: bool, picture: &str, label: &str) -> egui::Response {
-    let size = egui::vec2(ui.available_width(), TOOL);
+/// A tool in the strip: its icon over its name, or only the icon.
+pub fn tool_button(ui: &mut egui::Ui, is_chosen: bool, picture: &str, label: &str, is_slim: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), if is_slim { SLIM_TOOL } else { TOOL });
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_chosen, label));
     let style = ui.style().interact_selectable(&response, is_chosen);
@@ -20,8 +28,98 @@ pub fn tool_button(ui: &mut egui::Ui, is_chosen: bool, picture: &str, label: &st
         let at = egui::pos2(rect.center().x, rect.top() + height);
         painter.text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), colour);
     };
-    line(17.0, picture, 22.0);
-    line(36.0, label, 11.0);
+    if is_slim {
+        line(SLIM_TOOL / 2.0, picture, 22.0);
+    } else {
+        line(17.0, picture, 22.0);
+        line(36.0, label, 11.0);
+    }
+    response
+}
+
+/// Something that is on or off. It looks like a button either way: with an outline and a hollow dot while it is off.
+pub fn switch(ui: &mut egui::Ui, is_on: &mut bool, label: &str) -> egui::Response {
+    const DOT: f32 = 7.0;
+    const GAP: f32 = 6.0;
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    let padding = ui.spacing().button_padding;
+    let size = text.size() + 2.0 * padding + egui::vec2(DOT + GAP, 0.0);
+    let (rect, mut response) =
+        ui.allocate_at_least(size.max(egui::vec2(0.0, ui.spacing().interact_size.y)), egui::Sense::click());
+    if response.clicked() {
+        *is_on = !*is_on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *is_on, label));
+    let style = ui.style().interact_selectable(&response, *is_on);
+    let edge = if *is_on { style.bg_stroke } else { Stroke::new(1.0, theme::palette(ui.ctx()).switch_edge) };
+    let fill = if *is_on || response.hovered() { style.weak_bg_fill } else { Color32::TRANSPARENT };
+    let (painter, colour) = (ui.painter(), style.text_color());
+    painter.rect(rect, style.corner_radius, fill, edge, egui::StrokeKind::Inside);
+    let dot = rect.left_center() + egui::vec2(padding.x + DOT / 2.0, 0.0);
+    painter.circle(dot, DOT / 2.0 - 0.75, if *is_on { colour } else { Color32::TRANSPARENT }, Stroke::new(1.5, colour));
+    painter.galley(egui::pos2(dot.x + DOT / 2.0 + GAP, rect.center().y - text.size().y / 2.0), text, colour);
+    response
+}
+
+/// One of several things that can be chosen, which looks like a button also while another one is.
+pub fn choice(ui: &mut egui::Ui, is_chosen: bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Button::new(label.into()).selected(is_chosen))
+}
+
+/// The name of a setting and what it is set with: after each other in a row, or on a line of their own in a panel, where
+/// the sliders are as long as fits.
+pub fn setting<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !ui.layout().is_vertical() {
+        ui.label(label);
+        return add(ui);
+    }
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(LABELS, ui.spacing().interact_size.y), egui::Sense::hover());
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, font, ui.visuals().text_color());
+        ui.spacing_mut().interact_size.x = NUMBER;
+        ui.spacing_mut().slider_width = (ui.available_width() - NUMBER - ui.spacing().item_spacing.x).max(40.0);
+        add(ui)
+    })
+    .inner
+}
+
+/// Things that stay beside each other in a panel too.
+pub fn group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if ui.layout().is_vertical() { ui.horizontal_wrapped(add).inner } else { add(ui) }
+}
+
+/// A large button: an icon, what it does, and a line about that.
+pub fn big_button(ui: &mut egui::Ui, is_chosen: bool, picture: &str, label: &str, details: &str) -> egui::Response {
+    const MARGIN: f32 = 12.0;
+    const ICON: f32 = 24.0;
+    let width = ui.available_width();
+    let left = 2.0 * MARGIN + ICON;
+    let text = |style: egui::TextStyle, text: &str| {
+        let font = style.resolve(ui.style());
+        ui.painter().layout(text.to_owned(), font, Color32::PLACEHOLDER, width - left - MARGIN)
+    };
+    let (name, line) = (text(egui::TextStyle::Body, label), {
+        let font = egui::FontId::proportional(egui::TextStyle::Body.resolve(ui.style()).size - 1.5);
+        ui.painter().layout(details.to_owned(), font, Color32::PLACEHOLDER, width - left - MARGIN)
+    });
+    let height = name.size().y + line.size().y + 20.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), is_chosen, label));
+    let style = ui.style().interact_selectable(&response, is_chosen);
+    let (painter, colour) = (ui.painter(), style.text_color());
+    painter.rect(rect, style.corner_radius, style.weak_bg_fill, style.bg_stroke, egui::StrokeKind::Inside);
+    let at = egui::pos2(rect.left() + MARGIN + ICON / 2.0, rect.center().y);
+    painter.text(at, egui::Align2::CENTER_CENTER, picture, egui::FontId::proportional(ICON), colour);
+    let at = rect.left_top() + egui::vec2(left, 10.0);
+    let below = at + egui::vec2(0.0, name.size().y);
+    painter.galley(at, name, colour);
+    painter.galley(below, line, colour);
     response
 }
 
@@ -55,10 +153,9 @@ pub fn delete_button(ui: &mut egui::Ui, hint: &str) -> bool {
 
 /// A slider for a share from 0 to 1, shown as a percentage.
 pub fn percent_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, lowest: f32, hint: &str) -> egui::Response {
-    ui.label(label);
     let mut percent = *value * 100.0;
     let slider = egui::Slider::new(&mut percent, lowest..=100.0).fixed_decimals(0).suffix("%");
-    let response = ui.add(slider).on_hover_text(hint);
+    let response = setting(ui, label, |ui| ui.add(slider)).on_hover_text(hint);
     if response.changed() {
         *value = percent / 100.0;
     }

@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use a3_formats::config::{self, Class, Entry, Value};
@@ -205,8 +205,13 @@ fn grey(value: f64) -> Value {
 }
 
 fn set_stage(class: &mut Class, number: u32, name: &str, value: &str) {
-    let Some(Entry::Class(stage)) = class.entries.get_mut(&format!("stage{number}")) else {
-        unreachable!("`read` has checked the stages")
+    set_text(class, &format!("stage{number}"), name, value);
+}
+
+/// `stage`: in lower case.
+fn set_text(class: &mut Class, stage: &str, name: &str, value: &str) {
+    let Some(Entry::Class(stage)) = class.entries.get_mut(stage) else {
+        unreachable!("`read` has checked the stages, and others were put there")
     };
     stage.entries.insert(name.into(), Entry::Value(Value::Text(value.into())));
 }
@@ -255,7 +260,7 @@ fn in_game(finish: Finish, dimmed: f64) -> (f64, f64) {
 }
 
 /// How the slot shines under the finishes.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Under {
     /// As in the file: red, green, blue and a last number.
     specular: [f64; 4],
@@ -263,7 +268,7 @@ struct Under {
     map: Map,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Map {
     Even(Pixel),
     /// The name and the content of the game's file.
@@ -344,6 +349,7 @@ fn laid_out_like_the_paint(stage: &Class) -> Result<()> {
 }
 
 /// What a slot is to have in the game in place of its own. Each part is `None` where no finish on the slot has it.
+#[derive(PartialEq)]
 pub struct Material {
     class: Class,
     shine: Option<Shining>,
@@ -354,10 +360,36 @@ pub struct Material {
     pattern: Option<(Pattern, [f64; 2])>,
 }
 
-/// The files of a [`Material`]: the text of the `.rvmat`, and the textures that it names.
+/// The files of a [`Material`]: textures of its own, and the `.rvmat` that names them.
 pub struct Files {
-    pub text: String,
-    pub textures: Vec<(PathBuf, Vec<u8>)>,
+    class: Class,
+    pub textures: Vec<MapFile>,
+}
+
+pub struct MapFile {
+    /// What its name ends with, without `.paa`.
+    pub ending: &'static str,
+    /// Which part of the `.rvmat` names it, in lower case.
+    stage: String,
+    pub content: Vec<u8>,
+}
+
+impl Files {
+    /// The `.rvmat`. `path`: that of the texture with this ending, as the game is to look for it. In a file of a mission it finds no
+    /// texture by a path that starts at the mission's folder, so it must be a whole one.
+    pub fn text(&self, path: impl Fn(&str) -> String) -> String {
+        let mut class = self.class.clone();
+        for MapFile { ending, stage, .. } in &self.textures {
+            set_text(&mut class, stage, "texture", &path(ending));
+        }
+        text(&class)
+    }
+}
+
+/// A file's path in the words of an `.rvmat`.
+pub fn whole_path(path: &Path) -> Result<String> {
+    ensure!(path.is_absolute(), "{} is not a whole path", path.display());
+    Ok(path.to_str().with_context(|| format!("the game cannot read the path {}", path.display()))?.to_owned())
 }
 
 /// The `specular`, as the strongest of its three channels, and the `specularPower` that the file must have for all that is in it.
@@ -367,6 +399,7 @@ struct Highest {
 }
 
 /// What shines on a slot.
+#[derive(PartialEq)]
 struct Shining {
     under: Under,
     finishes: Vec<Finish>,
@@ -399,19 +432,24 @@ impl Shining {
 }
 
 impl Material {
-    /// `path`: where the texture with this ending will be. In a file of a mission the game finds no texture by a path that starts at the
-    /// mission's folder, so it must be a whole one.
-    pub fn files(&self, document: &Document, slot: usize, path: impl Fn(&str) -> PathBuf) -> Result<Files> {
+    /// What the names of its own textures end with, as in [`Files::textures`].
+    pub fn maps(&self) -> Vec<&'static str> {
+        let all = [
+            ("smdi", self.shine.is_some()),
+            ("nohq", self.relief.is_some()),
+            ("ti_ca", self.heat.is_some()),
+            ("dt", self.pattern.is_some()),
+        ];
+        all.into_iter().filter(|(_, is_there)| *is_there).map(|(ending, _)| ending).collect()
+    }
+
+    pub fn files(&self, document: &Document, slot: usize) -> Result<Files> {
         let mut class = self.class.clone();
         let mut textures = Vec::new();
-        // the path as the text has it
-        let mut add = |ending: &str, file: Result<Vec<u8>>| {
-            let path = path(ending);
-            ensure!(path.is_absolute(), "{} is not a whole path", path.display());
-            let text = path.to_str().with_context(|| format!("the game cannot read the path {}", path.display()))?;
-            let text = text.to_owned();
-            textures.push((path, file.with_context(|| format!("could not make {text}"))?));
-            anyhow::Ok(text)
+        let mut add = |ending: &'static str, stage: &str, file: Result<Vec<u8>>| {
+            let content = file.with_context(|| format!("could not make the map {ending}"))?;
+            textures.push(MapFile { ending, stage: stage.to_lowercase(), content });
+            anyhow::Ok(())
         };
         if let Some(shine) = &self.shine {
             let highest = shine.highest();
@@ -427,19 +465,18 @@ impl Material {
                 set_stage(&mut class, 7, "texture", SURROUNDINGS);
                 set_stage(&mut class, 7, "useworldenvmap", "true");
             }
-            let map = add("smdi", shine_map(document, slot, shine, &highest))?;
-            set_stage(&mut class, SHINE_MAP, "texture", &map);
+            add("smdi", &format!("stage{SHINE_MAP}"), shine_map(document, slot, shine, &highest))?;
         }
         if let Some(own) = &self.relief {
-            let map = add("nohq", relief_map(document, slot, own))?;
-            put_stage(&mut class, &format!("Stage{BUMPS}"), [("texture", words(&map)), ("uvsource", words("tex"))]);
+            let stage = format!("Stage{BUMPS}");
+            put_stage(&mut class, &stage, [("uvsource", words("tex"))]);
+            add("nohq", &stage, relief_map(document, slot, own))?;
         }
         if let Some(own) = &self.heat {
-            let map = add("ti_ca", heat_map(document, slot, own))?;
-            put_stage(&mut class, HEAT, [("texture", words(&map))]);
+            put_stage(&mut class, HEAT, []);
+            add("ti_ca", HEAT, heat_map(document, slot, own))?;
         }
         if let Some((pattern, [across, down])) = self.pattern {
-            let map = add("dt", pattern.file())?;
             let row = |values: [f64; 3]| Entry::Value(Value::Array(values.map(Value::Number).into()));
             let transform = [
                 ("aside", row([across, 0.0, 0.0])),
@@ -449,10 +486,12 @@ impl Material {
             ];
             let entries = transform.map(|(name, entry)| (name.to_owned(), entry)).into();
             let transform = Entry::Class(Class { name: "uvTransform".into(), base: None, entries });
-            let stage = [("texture", words(&map)), ("uvsource", words("tex")), ("uvtransform", transform)];
-            put_stage(&mut class, &format!("Stage{DETAIL}"), stage);
+            let stage = format!("Stage{DETAIL}");
+            put_stage(&mut class, &stage, [("uvsource", words("tex")), ("uvtransform", transform)]);
+            add("dt", &stage, pattern.file())?;
         }
-        Ok(Files { text: text(&class), textures })
+        debug_assert!(textures.iter().map(|map| map.ending).eq(self.maps()));
+        Ok(Files { class, textures })
     }
 }
 
@@ -539,6 +578,13 @@ fn no_larger(chain: Vec<(Vec<Pixel>, [u32; 2])>, side: u32) -> Vec<(Vec<Pixel>, 
 pub fn chosen(document: &Document, key: &str) -> SlotMaterial {
     let note = document.note(key).map(|note| SlotMaterial::deserialize(note).expect("`check_notes` has seen it"));
     note.unwrap_or_default()
+}
+
+/// Whether the slot is to have anything that only a material can give it.
+pub fn is_changed(document: &Document, slot: usize) -> bool {
+    let does = |finish: &Finish| !finish.keeps_shine || finish.relief != 0.0 || finish.heat.is_some();
+    let is_other = chosen(document, &document.slots()[slot].origin.key) != SlotMaterial::default();
+    is_other || document.finishes(slot).iter().any(does)
 }
 
 pub fn choose(document: &mut Document, key: &str, material: SlotMaterial) {
@@ -699,26 +745,41 @@ impl Materials {
         })
     }
 
+    /// The game's map of the way a slot's surface faces, in this size.
+    pub fn bumps(&self, slot: usize, size: [u32; 2]) -> Result<Vec<Pixel>> {
+        let own = self.own(slot)?;
+        let stage = own.class.class(&format!("stage{BUMPS}")).expect("`check` has seen it");
+        laid_out_like_the_paint(stage).context("its map of the relief cannot be used")?;
+        let texture = stage_texture(&own.class, BUMPS);
+        ensure!(own.bumps.is_some(), "its material has no map of the relief (_nohq), only {texture}");
+        Map::of(texture, own.bumps.as_ref())?.pixels(size, |pixel| pixel)
+    }
+
     /// `slots`: those of the model. The document has the same ones in the same order.
     pub fn to_send(&self, slots: &[Slot], document: &Document) -> ToSend {
         let mut out = ToSend::default();
         for (index, slot) in slots.iter().enumerate() {
             let Some(number) = slot.number else { continue };
-            let (chosen, finishes) = (chosen(document, &slot.origin.key), document.finishes(index));
-            let own = match self.own(index) {
-                Ok(own) => own,
+            let (material, problems) = match self.material(index, document, index) {
+                Ok(found) => found,
                 Err(error) => {
-                    if !finishes.is_empty() {
+                    if !document.finishes(index).is_empty() {
                         out.problems.push(format!("{}: {error:#}", slot.selection));
                     }
                     continue;
                 }
             };
-            let (material, problems) = own.material(chosen, &finishes, document.slots()[index].size());
             out.problems.extend(problems.iter().map(|problem| format!("{}: {problem}", slot.selection)));
             out.materials.push((number, index, material));
         }
         out
+    }
+
+    /// What a slot gets for what the document has at `place`, or `None` if nothing changes, and why anything of it is not possible.
+    pub fn material(&self, slot: usize, document: &Document, place: usize) -> Result<(Option<Material>, Vec<String>)> {
+        let info = &document.slots()[place];
+        let (chosen, finishes) = (chosen(document, &info.origin.key), document.finishes(place));
+        Ok(self.own(slot)?.material(chosen, &finishes, info.size()))
     }
 }
 
@@ -947,7 +1008,7 @@ pub mod tests {
     }
 
     /// A dull material whose map is half as strong and a fifth as sharp as it could be, in a slot of 64 x 64.
-    fn dull() -> Materials {
+    pub fn dull() -> Materials {
         let mut class = material("Super");
         let specular = [0.05, 0.1, 0.1, 1.0].map(Value::Number);
         class.entries.insert("specular".into(), Entry::Value(Value::Array(specular.into())));
@@ -1009,8 +1070,12 @@ pub mod tests {
         SlotMaterial { preset: Some(preset), glow: false }
     }
 
-    fn at_me(ending: &str) -> PathBuf {
-        std::path::Path::new(r"C:\me").join(format!("{ending}.paa"))
+    fn at_me(ending: &str) -> String {
+        format!(r"C:\me\{ending}.paa")
+    }
+
+    fn endings(files: &Files) -> Vec<&str> {
+        files.textures.iter().map(|map| map.ending).collect()
     }
 
     fn image(file: &[u8]) -> Image {
@@ -1021,15 +1086,18 @@ pub mod tests {
     fn files(slots: &[Slot], document: &Document) -> Files {
         let sent = of_a_spot(slots, document);
         assert!(sent.problems.is_empty());
-        sent.materials[0].2.as_ref().unwrap().files(document, 0, at_me).unwrap()
+        sent.materials[0].2.as_ref().unwrap().files(document, 0).unwrap()
     }
 
     #[test]
     fn relief_and_heat_have_maps_of_their_own() {
         let finish = Finish { relief: 1.0, heat: Some(0.8), ..Finish::NONE };
         let (slots, document) = with_a_spot(Some(finish));
-        let Files { text, textures } = files(&slots, &document);
-        let [(_, bumps), (_, heat)] = textures.as_slice() else { panic!("two maps in\n{text}") };
+        let files = files(&slots, &document);
+        let text = files.text(at_me);
+        let [MapFile { content: bumps, .. }, MapFile { content: heat, .. }] = files.textures.as_slice() else {
+            panic!("two maps in\n{text}")
+        };
         for line in [
             "class Stage1\n{\n\ttexture = \"C:\\me\\nohq.paa\";\n\tuvSource = \"tex\";\n};",
             "class StageTI\n{\n\ttexture = \"C:\\me\\ti_ca.paa\";\n};",
@@ -1060,18 +1128,18 @@ pub mod tests {
         materials.slots[0].as_mut().unwrap().as_mut().unwrap().bumps = Some(Err("1.paa is not there".into()));
         let sent = materials.to_send(&slots, &document);
         assert_eq!(sent.problems, ["camo0: no relief: 1.paa is not there"]);
-        let files = sent.materials[0].2.as_ref().unwrap().files(&document, 0, at_me).unwrap();
-        let paths: Vec<_> = files.textures.into_iter().map(|(path, _)| path).collect();
-        assert_eq!(paths, ["smdi", "ti_ca"].map(at_me));
+        let files = sent.materials[0].2.as_ref().unwrap().files(&document, 0).unwrap();
+        assert_eq!(endings(&files), ["smdi", "ti_ca"]);
     }
 
     #[test]
     fn a_mirror_leaves_the_rest_as_dull_as_it_was() {
         let (slots, mut document) = with_a_spot(Some(Finish::ALL[4].1));
         choose(&mut document, "0", made_of(Preset::Glossy));
-        let Files { text, textures } = files(&slots, &document);
+        let files = files(&slots, &document);
+        let (text, textures) = (files.text(at_me), &files.textures);
         assert!(text.contains("specular[] = {2, 2, 2, 1};") && text.contains(MIRROR) && text.contains(SURROUNDINGS));
-        let image = image(&textures[0].1);
+        let image = image(&textures[0].content);
         let strength = |x: usize, y: usize| f64::from(image.rgba[(y * 64 + x) * 4 + 1]) / 255.0 * 2.0;
         assert_eq!(strength(32, 32), 2.0);
         let of = |texture| f64::from(reflects(texture).unwrap()[0]);
@@ -1083,14 +1151,15 @@ pub mod tests {
     fn a_pattern_has_its_size_on_the_model() {
         let (slots, mut document) = with_a_spot(None);
         choose(&mut document, "0", made_of(Preset::Metallic([255, 128, 0])));
-        let Files { text, textures } = files(&slots, &document);
+        let files = files(&slots, &document);
+        let text = files.text(at_me);
         // 3 m to each side
         for line in
             ["aside[] = {10, 0, 0};", "up[] = {0, 10, 0};", "specular[] = {1, 0.216, 0, 1};", "class uvTransform"]
         {
             assert!(text.contains(line), "no {line} in\n{text}");
         }
-        assert_eq!(textures[0].0, at_me("dt"));
+        assert_eq!(endings(&files), ["dt"]);
     }
 
     #[test]
@@ -1099,9 +1168,10 @@ pub mod tests {
         let (slots, document) = with_a_spot(Some(gloss));
         let sent = of_a_spot(&slots, &document);
         let [(0, 0, Some(material))] = sent.materials.as_slice() else { panic!("the slot has one") };
-        let Files { text, textures } = material.files(&document, 0, at_me).unwrap();
+        let files = material.files(&document, 0).unwrap();
+        let (text, textures) = (files.text(at_me), &files.textures);
         assert_eq!(textures.len(), 1);
-        let image = image(&textures[0].1);
+        let image = image(&textures[0].content);
         // 2 x 0.7 x 0.7, and the tint is kept
         for line in [
             "specular[] = {0.49, 0.98, 0.98, 1};",
@@ -1121,15 +1191,16 @@ pub mod tests {
         let (strength, sharpness) = in_game(2, 2);
         assert!((strength - 0.1 * 128.0 / 255.0).abs() < 0.98 / 63.0, "{strength}");
         assert!((sharpness - 100.0 * 0.2).abs() < 242.0 / 31.0, "{sharpness}");
-        assert!(material.files(&document, 0, |_| "live\\1.paa".into()).is_err(), "the game would not find it");
+        assert!(whole_path(Path::new("live\\1.paa")).is_err(), "the game would not find it");
     }
 
     #[test]
     fn a_finish_lies_over_the_material_of_the_slot() {
         let (slots, mut document) = with_a_spot(Some(Finish::ALL[0].1));
         choose(&mut document, "0", made_of(Preset::Chrome));
-        let Files { text, textures } = files(&slots, &document);
-        let image = image(&textures[0].1);
+        let files = files(&slots, &document);
+        let (text, textures) = (files.text(at_me), &files.textures);
+        let image = image(&textures[0].content);
         let at = |x: usize, y: usize| &image.rgba[(y * 64 + x) * 4 + 1..][..2];
         assert_eq!(at(2, 2), [255, 255], "chrome around it");
         assert!(at(32, 32)[0] <= 4 && at(32, 32)[1] <= 12, "{:?}", at(32, 32));
@@ -1193,7 +1264,8 @@ pub mod tests {
         let (slots, mut document) = with_a_spot(None);
         for (preset, other) in [(None, "a3\\5.paa"), (Some(Preset::Chrome), "fresnel(4.6,6.5)")] {
             choose(&mut document, "0", SlotMaterial { preset, glow: true });
-            let Files { text, textures } = files(&slots, &document);
+            let files = files(&slots, &document);
+            let (text, textures) = (files.text(at_me), &files.textures);
             assert!(text.contains("emmisive[] = {50, 50, 50, 1};") && text.contains(other), "{text}");
             assert!(text.contains("PixelShaderID = \"Super\";") && textures.is_empty());
         }

@@ -10,7 +10,7 @@ triggers the problem, describe how to make it.
 
 ## What counts
 
-ArmaLivery reads files that other people may have made: project files, PNG tips and decals, palettes, and game archives, models and
+ArmaLivery reads files that other people may have made: project files, tips, decals and other pictures, palettes, and game archives, models and
 textures. A file that makes it run code, write outside the folders you chose, or destroy your work is a security problem.
 An ordinary crash or error message is a bug; use the bug report form.
 

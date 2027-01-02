@@ -11,26 +11,30 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Id, Modal};
 use paint_core::Document;
 use paint_core::project::{self, Format, Project};
+use paint_ui::picture_files::{FORMATS, is_picture};
 use paint_ui::tool_options::read_picture;
 use serde_json::Value;
 
 use crate::app::{OpenVehicle, Panels, describe_slots, first_used, refit};
+use crate::appearance::Setup as PanelSetup;
 use crate::autosave::{Autosave, Orphan, Recovery, RecoveryAnswer};
 use crate::catalogue::{Catalogue, Object, Subject};
 use crate::community::{Share, Sharing};
-use crate::export::{Code, Export, Variant};
+use crate::details::Found;
+use crate::export::{self, Code, Export, SkinFolder, Variant};
 use crate::family;
 use crate::former_name::FORMER_ENDING;
+use crate::gif_window::GifPreview;
 use crate::gpu::Gpu;
+use crate::guided::Step;
 use crate::job::Job;
 use crate::live::{self, Profile, World};
 use crate::local_files;
-use crate::materials;
+use crate::materials::{self, Materials};
 use crate::mesh::{Mesh, SQUAD_LOGO, Slot};
 use crate::own_model::{self, Answer, Purpose, Setup};
 use crate::report::Report;
 use crate::tabs;
-use crate::turntable::Turntable;
 use crate::update::{self, Release};
 use crate::vehicle::{Base, Vehicle};
 use crate::whole_file;
@@ -61,9 +65,12 @@ pub enum Done {
         path: PathBuf,
         version: u64,
     },
+    /// It is known which materials an export has.
+    Planned(Export),
     Exported(Export),
     Sent(Sent),
     MadeGif(PathBuf),
+    FoundDetails(Found),
     Updated,
 }
 
@@ -115,6 +122,8 @@ pub enum Dialog {
     /// Some of the files exist already.
     Overwrite(Export, Vec<String>),
     Exported(Export),
+    /// Where an export to this folder is to be in a mission, as it is typed.
+    SkinFolder(PathBuf, String),
     /// The textures of a model of the user's own.
     OwnModel(Box<Setup>),
     /// Which profile the live test goes to.
@@ -125,6 +134,8 @@ pub enum Dialog {
     Share(Sharing),
     /// The chosen layer is the only one.
     DeleteLastLayer,
+    /// How a GIF is to look.
+    Gif(Box<GifPreview>),
     MadeGif(PathBuf),
     /// A newer version, before anything is done about it.
     Update(Release),
@@ -353,7 +364,7 @@ impl Panels {
     }
 
     pub fn is_blocked(&self) -> bool {
-        self.busy.is_some() || self.dialog.is_some()
+        self.busy.is_some() || self.dialog.is_some() || self.welcome.is_some()
     }
 
     /// Called when the window is about to close; keeps it open while there is something to lose.
@@ -422,6 +433,13 @@ impl Panels {
                     open.recovered_from = None;
                 }
             }
+            Ok(Done::Planned(export)) => {
+                self.offer_export(ctx, export);
+                if let Some(busy) = &mut self.busy {
+                    busy.then = then;
+                }
+                return;
+            }
             Ok(Done::Exported(export)) => self.dialog = Some(Dialog::Exported(export)),
             Ok(Done::Sent(Sent { count, left_out, problems, world, was_older })) => {
                 let what = if count == 1 { "Sent".to_owned() } else { format!("Sent {count} tabs") };
@@ -445,6 +463,7 @@ impl Panels {
                 ));
             }
             Ok(Done::Updated) => return self.finish_update(ctx),
+            Ok(Done::FoundDetails(found)) => self.put_details(found),
             Ok(Done::MadeGif(path)) => self.dialog = Some(Dialog::MadeGif(path)),
             // what was to follow does not: after a failed save the changes are still only here
             Err(error) => {
@@ -469,6 +488,9 @@ impl Panels {
         let project = opened.project.clone();
         opened.is_remembered |= opened.vehicle.is_own(); // the list of what was painted has the game's classes only
         self.add_tab(opened);
+        if self.setup() == PanelSetup::Guided && self.guide.step == Step::Choose {
+            self.go_to_step(Step::Base);
+        }
         if let Some(path) = project {
             self.remember_project(&path);
         }
@@ -534,8 +556,55 @@ impl Panels {
     }
 
     pub fn choose_export(&mut self, ctx: &egui::Context) {
-        if let Some(folder) = rfd::FileDialog::new().set_title("Export the painted textures to...").pick_folder() {
+        if self.open.is_none() {
+            return;
+        }
+        if let Some(folder) = rfd::FileDialog::new().set_title("Export to any folder").pick_folder() {
+            self.ask_for_skin_folder(ctx, folder);
+        }
+    }
+
+    /// Exports, once it is known where the files will be in the mission. Those of a model of the user's own have no code.
+    pub fn ask_for_skin_folder(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        let is_own = self.open.as_ref().is_some_and(|open| open.vehicle.is_own());
+        if is_own || export::is_in_mission(&folder) {
             self.export_to(ctx, &folder);
+        } else {
+            self.dialog = Some(Dialog::SkinFolder(folder, self.settings.now.skin_folder.as_str().to_owned()));
+        }
+    }
+
+    fn show_skin_folder(&mut self, ctx: &egui::Context, folder: PathBuf, mut text: String) {
+        let (mut wanted, mut cancel) = (None, false);
+        let shown = Modal::new(Id::unique("skin folder")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Where will it be in the mission?");
+            ui.label("The folder that you will copy the files to, as seen from mission.sqm. The code and the materials have it in them.");
+            ui.add_space(6.0);
+            let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+            let parsed = SkinFolder::parse(&text);
+            match &parsed {
+                Ok(_) => ui.weak("With several skins for one vehicle, give each a folder of its own."),
+                Err(error) => ui.colored_label(ui.visuals().warn_fg_color, error.to_string()),
+            };
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let export = ui.add_enabled(parsed.is_ok(), egui::Button::new("Export").selected(parsed.is_ok()));
+                let is_entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if export.clicked() || is_entered {
+                    wanted = parsed.ok();
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(wanted) = wanted {
+            self.settings.now.skin_folder = wanted;
+            if let Err(error) = self.settings.save() {
+                self.error = Some(format!("{error:#}"));
+            }
+            self.export_to(ctx, &folder);
+        } else if !(cancel || shown.should_close()) {
+            self.dialog = Some(Dialog::SkinFolder(folder, text));
         }
     }
 
@@ -567,7 +636,18 @@ impl Panels {
         let colour = &family.colours[object.colour].name;
         let colour = (family.colour_count() > 1 && !colour.is_empty()).then(|| colour.clone());
         let export = Export::plan(folder.to_owned(), object.category, document, &variants, number, colour);
-        self.offer_export(ctx, export);
+        let export = export.meant_for(&self.settings.now.skin_folder);
+        if !export.needs_materials {
+            return self.offer_export(ctx, export);
+        }
+        let (document, catalogue) = (document.clone(), self.catalogue.clone());
+        self.start(ctx, "Preparing the export".into(), None, move || {
+            let own = |class: &str| {
+                let mesh = Mesh::build(&catalogue, catalogue.object(class)?, false)?;
+                Ok(Materials::read(&catalogue.files, &mesh))
+            };
+            Ok(Done::Planned(export.with_materials(&document, &variants, number, own)?))
+        });
     }
 
     fn export_own_to(&mut self, ctx: &egui::Context, folder: &Path) {
@@ -594,9 +674,10 @@ impl Panels {
                 "The paint is only on textures that this colour does not have. Choose the colour that you painted"
                     .into(),
             );
+        } else if export.is_empty() && !export.problems.is_empty() {
+            self.error = Some(format!("There is nothing to export. {}", export.problems.join("; ")));
         } else if export.is_empty() && export.has_finishes {
-            self.error =
-                Some("Only finishes are painted, and an export leaves them out: Send to game shows them".into());
+            self.error = Some("Only finishes are painted, and nothing in the game can show those here".into());
         } else if export.is_empty() {
             self.error = Some("No layer that is shown has any paint, so there is nothing to export".into());
         } else if existing.is_empty() {
@@ -661,36 +742,6 @@ impl Panels {
         });
     }
 
-    pub fn choose_gif(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.open else { return };
-        let dialog = rfd::FileDialog::new().add_filter("GIF", &["gif"]);
-        if let Some(path) = dialog.set_file_name(format!("{}.gif", open.vehicle.file_name())).save_file() {
-            self.gif_to(ctx, path);
-        }
-    }
-
-    pub fn gif_to(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let Some(open) = &mut self.open else { return };
-        open.canvas.settle();
-        open.canvas.upload(&self.gpu, &open.vehicle);
-        open.vehicle.show_materials(&self.gpu, &open.canvas.document);
-        let turntable = Turntable {
-            gpu: self.gpu.clone(),
-            vehicle: open.vehicle.clone(),
-            worn: self.backpack.worn(&open.vehicle).cloned(),
-            display: self.display.clone(),
-            camera: open.model_view.camera,
-            background: self.settings.now.look.background,
-        };
-        let percent = Arc::new(AtomicU32::new(0));
-        let done = percent.clone();
-        self.start(ctx, format!("Making {}", path.display()), None, move || {
-            turntable.save(&path, &done)?;
-            Ok(Done::MadeGif(path))
-        });
-        self.show_percent(percent);
-    }
-
     /// Of the work that was just started.
     pub fn show_percent(&mut self, percent: Arc<AtomicU32>) {
         if let Some(busy) = &mut self.busy {
@@ -712,12 +763,14 @@ impl Panels {
             });
             return;
         }
-        let Some(dialog) = self.dialog.take() else { return };
+        let Some(dialog) = self.dialog.take() else { return self.show_welcome(ctx) };
         let mut dialog = match dialog {
             Dialog::Recover(recovery) => return self.show_recovery(ctx, recovery),
             Dialog::Profile(profiles) => return self.show_profiles(ctx, profiles),
             Dialog::Share(sharing) => return self.show_sharing(ctx, sharing),
             Dialog::OwnModel(setup) => return self.show_setup(ctx, setup),
+            Dialog::Gif(preview) => return self.show_gif_choice(ctx, preview),
+            Dialog::SkinFolder(folder, text) => return self.show_skin_folder(ctx, folder, text),
             Dialog::Report(mut report, from_recovery) => {
                 if report.show(ctx) {
                     self.dialog = Some(Dialog::Report(report, from_recovery));
@@ -779,11 +832,18 @@ impl Panels {
                             ui.weak("The text file has it for all of them.");
                         }
                         ui.label(export.instructions());
-                        ui.add(egui::Label::new(egui::RichText::new(export.snippet()).monospace()).extend());
+                        egui::ScrollArea::vertical().id_salt("code").max_height(280.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(export.snippet()).monospace()).extend());
+                        });
                     }
                     for note in export.notes() {
                         ui.add_space(8.0);
                         ui.label(note);
+                    }
+                    if export.has_materials() {
+                        ui.add_space(8.0);
+                        ui.hyperlink_to("Full guide: materials in a mission", export::GUIDE)
+                            .on_hover_text(export::GUIDE);
                     }
                 }
                 Dialog::DeleteLastLayer => {
@@ -807,6 +867,8 @@ impl Panels {
                 | Dialog::Profile(_)
                 | Dialog::Share(_)
                 | Dialog::OwnModel(_)
+                | Dialog::Gif(_)
+                | Dialog::SkinFolder(..)
                 | Dialog::Report(..) => {
                     unreachable!("they have windows of their own")
                 }
@@ -826,6 +888,8 @@ impl Panels {
                 | Dialog::Profile(_)
                 | Dialog::Share(_)
                 | Dialog::OwnModel(_)
+                | Dialog::Gif(_)
+                | Dialog::SkinFolder(..)
                 | Dialog::Report(..) => {
                     unreachable!("they have windows of their own")
                 }
@@ -878,14 +942,14 @@ impl Panels {
         let path = match dropped.as_slice() {
             [] => return,
             [path] => path,
-            _ => return self.error = Some("Drop one file at a time: a project, a model or a PNG".into()),
+            _ => return self.error = Some("Drop one file at a time: a project, a model or a picture".into()),
         };
         self.log.write(&format!("Dropped {}", path.display()));
-        let is_a = |ending: &&str| path.extension().is_some_and(|other| other.eq_ignore_ascii_case(ending));
         if let Some(next) = Next::of_file(path) {
             self.request(ctx, next);
-        } else if !is_a(&"png") {
-            self.error = Some(format!("{} is neither a project, a model nor a PNG", path.display()));
+        } else if !is_picture(path) {
+            let text = "is neither a project, a model nor a picture that can be read. Pictures can be";
+            self.error = Some(format!("{} {text} {FORMATS}, but not videos", path.display()));
         } else if self.open.is_none() {
             self.error = Some("Open what you want to paint first, then drop the picture onto it".into());
         } else {

@@ -10,9 +10,11 @@
   why. The patches on a soldier's shoulders (`insignia` and the squad's logo) are set in other ways.
 - **The game's shading**: the 3D view shows [materials and finishes](Painting.md#material-and-finish) only roughly; **Send to
   game** is the real check. Apart from the gloss finish and Glow, they have been little tried in the game.
-- **Materials in your own mission**: only vehicles have them, and **Export** writes the colours and the wear but no material
-  or finish.
-- **PSD files**: pictures go in and out as PNG.
+- **Materials in your own mission**: only vehicles have them. They are for multiplayer on the game's own maps. They do not work in a
+  singleplayer mission that is packed as a `.pbo`. See [Materials in a mission](Materials-in-a-mission.md).
+- **Glow, and a colour of the lights of their own, for a layer**: the game has one material for each slot, so only the whole slot can
+  have them. Shine, relief, heat and the look of carbon fibre or metallic paint can differ from layer to layer.
+- **PSD files and videos**: see [which pictures can be used](Painting.md#texts-and-pictures). Textures are exported as `.paa` and PNG.
 - **Posing**: soldiers stand in the model's rest pose, without head, vest, helmet and weapon.
 - Text and pictures do not reach the far side, hidden parts or what lies behind something. They stretch where the surface
   bends away steeply.
@@ -28,6 +30,9 @@ Pen pressure has not been tried with a real tablet, and the program has been tri
 folder.
 
 **Will others see my livery?** Yes, if the textures are in the mission they play and its script puts them on. Nobody needs a mod.
+
+**How do I get my materials into a mission, or send them to somebody?** Export to any folder. All that is in it goes to the folder that you name,
+such as `textures` next to the `mission.sqm`, and the code to the vehicle's init field or a server script: [step by step](Materials-in-a-mission.md).
 
 **Can I sell what I make?** Exported textures are based on the game's own. Read Bohemia Interactive's
 [usage rules](https://www.bohemia.net/en/community/game-content-usage-rules) first.

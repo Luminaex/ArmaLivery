@@ -20,7 +20,8 @@ use crate::shine::Shine;
 const GLASS: [f32; 3] = [0.18, 0.23, 0.27];
 const WIRE: [u8; 4] = [90, 210, 255, 110];
 const UV_WIRE: [u8; 4] = [90, 210, 255, 60];
-const GRID: [u8; 4] = [255, 255, 255, 28];
+/// On a dark background and on a bright one.
+const GRID: [[u8; 4]; 2] = [[255, 255, 255, 28], [0, 0, 0, 60]];
 const WORN: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
 /// Over the texels that several parts share.
 const SHARED: [u8; 4] = [255, 0, 220, 120];
@@ -43,7 +44,8 @@ pub struct Model {
     wire: Lines,
     /// One per group of the mesh.
     wire_parts: Vec<Range<u32>>,
-    grid: Lines,
+    /// As `GRID`.
+    grid: [Lines; 2],
     grid_part: Range<u32>,
     /// The square from (0, 0) to (1, 1), for the UV view.
     uv_square: Surfaces,
@@ -101,6 +103,8 @@ pub struct Display {
     pub sun: Sun,
     pub wireframe: bool,
     pub grid: bool,
+    /// Whether that is dark, which the view decides by what is behind it.
+    pub dark_grid: bool,
     pub hidden_parts: bool,
     pub glass: Glass,
     /// Whether to mark the texels that several parts share.
@@ -160,6 +164,7 @@ impl Default for Display {
             sun: Sun { turn: 110.0, height: 40.0 },
             wireframe: false,
             grid: true,
+            dark_grid: false,
             hidden_parts: false,
             glass: Glass::Tinted,
             shared: false,
@@ -227,7 +232,7 @@ impl Model {
     /// `looks`: one per group of the mesh; those of glass are not used.
     pub fn new(gpu: &Gpu, mesh: Mesh, slots: Vec<SlotLayout>, looks: Vec<Look>, elsewhere: Vec<Triangle>) -> Self {
         let (wire, wire_parts) = wireframe(&mesh);
-        let grid = grid(&mesh);
+        let grid = GRID.map(|colour| grid(&mesh, colour));
         let square = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y].map(|uv| SurfaceVertex {
             position: uv.extend(0.0),
             normal: Vec3::Z,
@@ -245,8 +250,8 @@ impl Model {
             glass_dark: glass(1.0),
             wire: gpu.lines(&wire),
             wire_parts,
-            grid_part: 0..grid.len() as u32,
-            grid: gpu.lines(&grid),
+            grid_part: 0..grid[0].len() as u32,
+            grid: grid.map(|lines| gpu.lines(&lines)),
             uv_square: gpu.surfaces(&square, &[[0, 1, 2], [0, 2, 3]]),
             mesh,
         }
@@ -352,7 +357,7 @@ impl Model {
         });
         pass.solid(&self.surfaces, solid);
         if display.grid {
-            pass.lines(&self.grid, self.grid_part.clone());
+            pass.lines(&self.grid[usize::from(display.dark_grid)], self.grid_part.clone());
         }
         if display.wireframe {
             shown().for_each(|g| pass.lines(&self.wire, self.wire_parts[g].clone()));
@@ -507,11 +512,11 @@ fn wireframe(mesh: &Mesh) -> (Vec<LineVertex>, Vec<Range<u32>>) {
 }
 
 /// One-metre squares on the ground under the model.
-fn grid(mesh: &Mesh) -> Vec<LineVertex> {
+fn grid(mesh: &Mesh, colour: [u8; 4]) -> Vec<LineVertex> {
     let middle = ((mesh.min + mesh.max) / 2.0).round();
     let size = mesh.max - mesh.min;
     let half = (size.x.max(size.z) * 0.8).ceil().clamp(2.0, 200.0);
-    let at = |x: f32, z: f32| LineVertex { position: Vec3::new(middle.x + x, mesh.min.y, middle.z + z), colour: GRID };
+    let at = |x: f32, z: f32| LineVertex { position: Vec3::new(middle.x + x, mesh.min.y, middle.z + z), colour };
     let steps = (0..=(half * 2.0) as u32).map(|i| i as f32 - half);
     steps.flat_map(|i| [at(i, -half), at(i, half), at(-half, i), at(half, i)]).collect()
 }

@@ -106,6 +106,25 @@ impl Camera {
         self
     }
 
+    /// Yaw and pitch in degrees: 0 looks from the rear, 90 from the right side; a pitch of 90 looks straight down.
+    pub fn degrees(&self) -> (f32, f32) {
+        (self.yaw.to_degrees(), self.pitch.to_degrees())
+    }
+
+    /// As [`Self::degrees`] has it.
+    pub fn looking(self, yaw: f32, pitch: f32) -> Self {
+        Self { yaw: yaw.to_radians(), pitch: pitch.to_radians(), ..self }
+    }
+
+    pub fn distance(&self) -> f32 {
+        self.distance
+    }
+
+    /// Everything looks so many times as large.
+    pub fn closer(self, times: f32) -> Self {
+        Self { distance: self.distance / times, ..self }
+    }
+
     pub fn look_from(&mut self, view: View) {
         let (yaw, pitch) = view.angles();
         (self.yaw, self.pitch) = (yaw.to_radians(), pitch.to_radians());

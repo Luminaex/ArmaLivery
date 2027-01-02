@@ -7,44 +7,50 @@ use paint_core::{Document, Finish};
 use crate::app::{OpenVehicle, Panels, slot_title};
 use crate::materials::{self, AS_THE_GAME, Preset, SlotMaterial};
 use crate::palettes::{Colour, Palettes};
+use crate::samples::{Sample, samples};
+use crate::widgets::choice;
 
 /// A few words, and the whole sentence while the pointer is on them.
 type Note = (String, String);
 
 const GAME_ONLY: &str = "Only the game shows how it really looks: press Send to game. The 3D view shows it roughly";
+const EXPORTED: &str =
+    "File, Export... writes it to any folder, with the code for the vehicle and a readme. It works in multiplayer";
 
 impl Panels {
     pub fn material(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let Some(open) = &self.open else { return };
-            let document = &open.canvas.document;
-            let has_finish = document.layers()[document.active()].finish.is_some();
-            let none = open.vehicle.materials.is_empty();
-            if none {
-                ui.weak("Only vehicles can have a material or a finish in the game.");
-                if !has_finish {
-                    return; // one can come along with paint that is pasted
-                }
-            }
-            // the layer's first, so that the whole slot is not changed by mistake
-            self.layer_finish(ui);
-            if !none {
-                ui.separator();
-                self.whole_slot(ui);
-            }
-        });
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.finish_panel(ui, true));
     }
 
-    /// Folded away; its title says what the slot has when that is not the game's own.
-    fn whole_slot(&mut self, ui: &mut egui::Ui) {
+    /// What the chosen layers or the whole slot are made of. `has_details`: with more than the samples.
+    pub fn finish_panel(&mut self, ui: &mut egui::Ui, has_details: bool) {
         let Some(open) = &self.open else { return };
-        let key = &open.vehicle.mesh.slots[open.slot].origin.key;
-        let has = materials::chosen(&open.canvas.document, key);
-        let mut title = "Whole slot material".to_owned();
-        if has != SlotMaterial::default() {
-            title = format!("{title}: {}{}", has.label(), if has.glow { ", glows" } else { "" });
+        let document = &open.canvas.document;
+        if open.vehicle.materials.is_empty() {
+            ui.weak("Only vehicles can have a material or a finish in the game.");
+            // one can come along with paint that is pasted
+            if document.layers()[document.active()].finish.is_some() {
+                self.layer_finish(ui, has_details);
+            }
+            return;
         }
-        egui::CollapsingHeader::new(title).id_salt("whole slot").show(ui, |ui| self.slot_material(ui));
+        let has = materials::chosen(document, &open.vehicle.mesh.slots[open.slot].origin.key);
+        ui.horizontal_wrapped(|ui| {
+            let hint = "Only where the chosen layers are painted. The rest of the slot stays as it is";
+            if choice(ui, !self.whole_slot, "This layer").on_hover_text(hint).clicked() {
+                self.whole_slot = false;
+            }
+            let mut label = "Whole slot".to_owned();
+            if has != SlotMaterial::default() {
+                label = format!("{label}: {}{}", has.label(), if has.glow { ", glows" } else { "" });
+            }
+            let hint = "Everything on the slot has it, painted or not. The finishes of layers lie over it";
+            if choice(ui, self.whole_slot, label).on_hover_text(hint).clicked() {
+                self.whole_slot = true;
+            }
+        });
+        ui.add_space(4.0);
+        if self.whole_slot { self.slot_material(ui) } else { self.layer_finish(ui, has_details) }
     }
 
     fn slot_material(&mut self, ui: &mut egui::Ui) {
@@ -74,7 +80,7 @@ impl Panels {
         if before != SlotMaterial::default() {
             ui.horizontal_wrapped(|ui| {
                 tag(ui, "game only", GAME_ONLY);
-                tag(ui, "not exported", "Materials are a test: an export leaves them out");
+                tag(ui, "exported", EXPORTED);
             });
         }
         if before.glow {
@@ -104,24 +110,28 @@ impl Panels {
         }
     }
 
-    fn layer_finish(&mut self, ui: &mut egui::Ui) {
+    fn layer_finish(&mut self, ui: &mut egui::Ui, has_details: bool) {
         let Some(open) = &self.open else { return };
         let document = &open.canvas.document;
         let layer = &document.layers()[document.active()];
-        let (title, reach) = match document.chosen().len() {
-            1 => (format!("Layer \"{}\"", layer.name), "only where this layer is painted"),
-            count => (format!("{count} layers"), "only where these layers are painted"),
-        };
-        let hint = "The rest of the slot stays as it is. For another layer choose that in the tab Layers";
-        heading(ui, &title, reach, hint);
+        if has_details {
+            let (title, reach) = match document.chosen().len() {
+                1 => (format!("Finish of \u{201c}{}\u{201d}", layer.name), "only where this layer is painted"),
+                count => (format!("Finish of {count} layers"), "only where these layers are painted"),
+            };
+            heading(ui, &title, reach, "For another layer choose that in the tab Layers");
+        }
         let notes = layer.finish.map(|finish| finish_notes(open, finish));
-        self.editor().finish(ui);
+        self.editor().finish_samples(ui);
+        if has_details {
+            ui.add_space(4.0);
+            self.editor().finish_details(ui);
+        }
         let Some(notes) = notes else { return };
         if !self.open.as_ref().is_some_and(|open| open.vehicle.materials.is_empty()) {
             ui.horizontal_wrapped(|ui| {
                 tag(ui, "game only", GAME_ONLY);
-                let hint = "An export of the textures has the colours and the wear, and leaves out the rest";
-                tag(ui, "partly exported", hint);
+                tag(ui, "exported", EXPORTED);
             });
         }
         notes.iter().for_each(|note| warning(ui, note));
@@ -192,18 +202,29 @@ fn material_choice(
     before: SlotMaterial,
     (palettes, recent): (&mut Palettes, &[Colour]),
 ) -> SlotMaterial {
-    let (mut chosen, label) = (before, before.label());
+    let mut chosen = before;
+    let metal = Finish { shine: 0.5, sharpness: 0.45, mirror: true, ..Finish::CUSTOM };
+    let [matte, glossy, metallic, carbon, bare, chrome] = Preset::ALL.map(Some);
+    let [dull, _, gloss, _, mirror, weave, flakes] = Finish::ALL.map(|(_, finish)| Some(finish));
+    // the names are short, as the samples are narrow
+    let all = [
+        (None, AS_THE_GAME, None),
+        (matte, "Matte", dull),
+        (glossy, "Glossy", gloss),
+        (metallic, "Metallic", flakes),
+        (carbon, "Carbon", weave),
+        (bare, "Metal", Some(metal)),
+        (chrome, "Chrome", mirror),
+    ];
+    let hint = |preset: Option<Preset>| preset.map_or("The game's own material", Preset::hint);
+    let shown = all.map(|(preset, name, look)| Sample { name, look, hint: hint(preset) });
+    let is_it = |preset: Option<Preset>| preset.map(Preset::label) == before.preset.map(Preset::label);
+    let current = all.iter().position(|&(preset, ..)| is_it(preset));
+    if let Some(number) = samples(ui, &shown, current).filter(|number| Some(*number) != current) {
+        chosen.preset = all[number].0;
+    }
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let list = egui::ComboBox::from_id_salt("material").selected_text(format!("Material: {label}"));
-        list.show_ui(ui, |ui| {
-            ui.selectable_value(&mut chosen.preset, None, AS_THE_GAME);
-            for preset in Preset::ALL {
-                let is_it = label == preset.label();
-                if ui.selectable_label(is_it, preset.label()).on_hover_text(preset.hint()).clicked() && !is_it {
-                    chosen.preset = Some(preset);
-                }
-            }
-        });
         if let Some(Preset::Metallic(colour)) = &mut chosen.preset {
             ui.label("Light");
             palettes.button(ui, recent, colour);

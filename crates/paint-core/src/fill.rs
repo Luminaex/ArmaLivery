@@ -51,6 +51,34 @@ pub fn fill(
     shown: impl Fn(usize) -> bool,
     fill: Fill,
 ) -> bool {
+    let is_filled = lay(document, surface, triangles, texel, shown, fill);
+    document.commit();
+    is_filled
+}
+
+/// Fills all that is shown of several slots on the active layer, as one step to undo. `triangles`: one of the surface for each slot.
+pub fn fill_slots(
+    document: &mut Document,
+    surface: &Surface,
+    triangles: &[usize],
+    shown: impl Fn(usize) -> bool,
+    colour: [u8; 3],
+) {
+    for triangle in triangles {
+        lay(document, surface, &[*triangle], [0, 0], &shown, Fill { colour, opacity: 1.0, reach: Reach::Slot });
+    }
+    document.commit();
+}
+
+/// As [`fill`], but no step yet.
+fn lay(
+    document: &mut Document,
+    surface: &Surface,
+    triangles: &[usize],
+    texel: [u32; 2],
+    shown: impl Fn(usize) -> bool,
+    fill: Fill,
+) -> bool {
     let Some(map) = region(document, surface, triangles, texel, shown, fill.reach) else { return false };
     let slot = surface.triangles[triangles[0]].slot;
     let size = surface.sizes[slot];
@@ -85,7 +113,6 @@ pub fn fill(
     for (tile, pixels) in filled.collect::<Vec<_>>() {
         document.replace_tile(active, slot, tile, Some(pixels));
     }
-    document.commit();
     true
 }
 

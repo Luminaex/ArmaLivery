@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat2, Vec2, Vec3};
 use paint_core::{
     Combine, Content, Cutout, Document, Fill, Fit, Image, Layer, Layered, Lie, Picture, Placed, Preview, Reach,
-    Rendered, Selection, Surface, Text, TipImage, Triangle, fill,
+    Rendered, Selection, Surface, Text, TipImage, Triangle, fill, fill_slots,
 };
 
 use crate::brushes::BrushSettings;
@@ -90,6 +90,11 @@ pub struct Tool {
 
 impl Tool {
     pub const SIZES: std::ops::RangeInclusive<f32> = 0.002..=5.0;
+
+    /// Whether the tool uses it or takes another one.
+    pub fn has_colour(&self) -> bool {
+        matches!(self.kind, Kind::Brush | Kind::Fill | Kind::Eyedropper)
+    }
 
     /// The brush's radius on a target, in metres or texels; `None` where one cannot paint.
     pub fn radius(&self, model: &Model, target: Target) -> Option<f32> {
@@ -1543,6 +1548,23 @@ impl Canvas {
         );
         self.painted_with = Some(tool.colour);
         Ok(())
+    }
+
+    /// Gives everything that is shown a colour, on a layer with this name under all others, as one step to undo. What is selected
+    /// does not matter.
+    pub fn fill_base(&mut self, model: &Model, display: &Display, colour: [u8; 3], layer: &str) {
+        self.settle();
+        let shown = |number: usize| display.shows(model.mesh.group_of(self.mesh_numbers[number]));
+        let slot_of = |number: usize| model.mesh.group_of(self.mesh_numbers[number]).slot;
+        let can_paint = |slot: &usize| model.mesh.slots[*slot].unpaintable.is_none();
+        let slots = (0..model.mesh.slots.len()).filter(can_paint);
+        let first = |slot| (0..self.mesh_numbers.len()).find(|&number| slot_of(number) == Some(slot) && shown(number));
+        let triangles: Vec<_> = slots.filter_map(first).collect();
+        self.document.choose_base_layer(layer);
+        self.document.change_layer(0, |layer| (layer.visible, layer.opacity) = (true, 1.0));
+        self.document.change_selection(None);
+        fill_slots(&mut self.document, &self.surface, &triangles, shown, colour);
+        self.painted_with = Some(colour);
     }
 
     /// The surface's triangles at a place: in the UV view every shown one that uses it.

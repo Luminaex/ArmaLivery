@@ -17,7 +17,7 @@ use crate::open::Open;
 use crate::palettes::{Colour, Palettes};
 use crate::shortcuts::{Action, Shortcuts};
 use crate::views::Work;
-use crate::widgets::tool_button;
+use crate::widgets::{switch, tool_button};
 
 /// Borrows from the program what painting takes, for as long as a panel is drawn.
 pub struct Editor<'a, V> {
@@ -112,6 +112,7 @@ impl<V: Opened> Editor<'_, V> {
             | Action::CloseTab
             | Action::NextTab
             | Action::PreviousTab
+            | Action::SwitchView
             | Action::Settings => {}
             Action::NudgeLeft
             | Action::NudgeRight
@@ -227,6 +228,15 @@ impl<V: Opened> Editor<'_, V> {
 
     /// The strip on the left.
     pub fn tools(&mut self, ui: &mut egui::Ui) {
+        self.tool_strip(ui, false);
+    }
+
+    /// The same with the icons only.
+    pub fn slim_tools(&mut self, ui: &mut egui::Ui) {
+        self.tool_strip(ui, true);
+    }
+
+    fn tool_strip(&mut self, ui: &mut egui::Ui, is_slim: bool) {
         // the window can be too low for all of them when everything is large
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -264,11 +274,19 @@ impl<V: Opened> Editor<'_, V> {
                     Kind::Picture,
                     icon::IMAGE,
                     "Picture",
-                    "Put a PNG on the model, or change the one on the chosen layer",
+                    "Put a picture on the model, or change the one on the chosen layer",
                 ),
             ] {
                 let hint = self.shortcuts.hint(hint, Action::of_tool(kind));
-                if tool_button(ui, self.tool.kind == kind, picture, label).on_hover_text(hint).clicked() {
+                let hint = if is_slim { format!("{label}: {hint}") } else { hint };
+                // first what paints, then what chooses and moves, then what is put on
+                if matches!(kind, Kind::Select | Kind::Text) {
+                    let width = ui.available_width() * 0.7;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), egui::Sense::hover());
+                    let line = egui::Rect::from_center_size(rect.center(), egui::vec2(width, 0.0));
+                    ui.painter().hline(line.x_range(), line.center().y, ui.visuals().widgets.noninteractive.bg_stroke);
+                }
+                if tool_button(ui, self.tool.kind == kind, picture, label, is_slim).on_hover_text(hint).clicked() {
                     self.tool.kind = kind;
                 }
             }
@@ -337,7 +355,7 @@ impl<V: Opened> Editor<'_, V> {
         let hint = format!(
             "Marks where several parts, such as {example}, use the same place on the texture: paint on one of them is on all"
         );
-        let button = ui.toggle_value(&mut self.display.shared, "Shared");
+        let button = switch(ui, &mut self.display.shared, "Shared");
         button.on_hover_text(self.shortcuts.hint(&hint, Action::Shared));
     }
 
@@ -372,7 +390,7 @@ impl<V: Opened> Editor<'_, V> {
     pub fn uv(&mut self, ui: &mut egui::Ui, title: &str, scenery: &Scenery<'_>) {
         let Some(open) = self.open.as_deref_mut() else { return };
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut open.uv_view.wireframe, "Wireframe");
+            switch(ui, &mut open.uv_view.wireframe, "Wireframe");
             let hint = self.shortcuts.hint("Show the whole texture", Action::FitTexture);
             if ui.button("Fit").on_hover_text(hint).clicked() {
                 open.uv_view.fit();

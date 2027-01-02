@@ -93,6 +93,9 @@ struct LayerDescription {
     /// Since version 7.
     #[serde(default)]
     finish: Option<Finish>,
+    /// Only for layers that the program made itself. Programs that do not know it show them all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     /// Slot and tile of every painted tile.
     tiles: Vec<(usize, usize)>,
 }
@@ -128,6 +131,7 @@ pub fn save(format: Format, document: &Document, class: &str, to: impl Write + S
         effects: layer.effects,
         object: layer.object().map(|object| Placed::clone(object)),
         finish: layer.finish,
+        mark: layer.mark.clone(),
         tiles: layer.tiles().map(|(slot, tile, _)| (slot, tile)).collect(),
     };
     let description = Description {
@@ -253,7 +257,8 @@ impl<R: Read + Seek> Project<R> {
             // what is left of one that did nothing but glow, which layers no longer do
             let finish = finish.filter(|&finish| finish != Finish::NONE);
             let object = object.map(Arc::new);
-            let mut layer = Layer { opacity, visible, blend, effects, finish, object, ..settings };
+            let mark = saved.mark;
+            let mut layer = Layer { opacity, visible, blend, effects, finish, mark, object, ..settings };
             for (slot, tile) in saved.tiles {
                 let name = tile_name(index, slot, tile);
                 let exists = slots.get(slot).is_some_and(|slot| tile < tile_count(slot.size()));
@@ -355,6 +360,59 @@ mod tests {
             document.change_layer(2, |layer| layer.visible = true);
         }
         assert!(opened.flatten(0) == document.flatten(0));
+    }
+
+    #[test]
+    fn layers_that_the_program_made_have_their_place_and_are_known_again() {
+        let mut document = crate::placed::tests::with_an_object(crate::placed::tests::on_the_right());
+        let sizes = crate::placed::tests::SIZES;
+        document.select_layer(1);
+        let order = ["lines", "rivets"].map(String::from);
+        let made = |mark: &str, colour: Pixel| {
+            let mut images = vec![Vec::new(); sizes.len()];
+            images[0] = vec![colour; (sizes[0][0] * sizes[0][1]) as usize];
+            let (mark, name) = (mark.to_owned(), mark.to_uppercase());
+            crate::Made { mark, name, opacity: 0.5, blend: Blend::Normal, finish: None, images }
+        };
+        let names = |document: &Document| document.layers().iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        let before = (names(&document), document.flatten(0));
+        document.put_made(vec![made("rivets", [255; 4])], &order);
+        document.put_made(vec![made("lines", [0, 0, 0, 255])], &order);
+        document.commit();
+        assert_eq!(names(&document), [&before.0[0], "LINES", "RIVETS", &before.0[1]]);
+        assert_eq!(document.active(), 3, "the same layer is the active one");
+        assert!(document.flatten(0) != before.1 && document.flatten_own(0) == before.1);
+
+        // again, on a layer that was given other settings and another name, and hidden
+        document.change_layer(1, |layer| (layer.name, layer.opacity, layer.visible) = ("Mine".into(), 0.25, false));
+        document.put_made(vec![made("lines", [9, 9, 9, 255])], &order);
+        document.commit();
+        let layer = &document.layers()[1];
+        assert!(layer.name == "Mine" && layer.opacity == 0.25 && layer.visible && document.layers().len() == 4);
+
+        let slots = || {
+            sizes.map(|size| {
+                Slot::new("camo".into(), size, vec![[100, 100, 100, 255]; (size[0] * size[1]) as usize]).unwrap()
+            })
+        };
+        let keyed = || {
+            let of =
+                |(n, slot): (usize, Slot)| slot.of(Origin { key: format!("camo{n}"), ..Origin::default() }, Some(n));
+            slots().into_iter().enumerate().map(of).collect::<Vec<_>>()
+        };
+        document.set_slots(keyed());
+        let opened = Project::open(FORMAT, Cursor::new(saved(&document))).unwrap();
+        let mut opened = opened.into_document(keyed()).unwrap();
+        assert_eq!((opened.marked("lines"), opened.marked("rivets"), opened.marked("seams")), (Some(1), Some(2), None));
+        opened.select_layer(1);
+        opened.duplicate_layer();
+        assert_eq!(opened.layers().iter().filter(|layer| layer.mark.is_some()).count(), 2, "a copy is the user's");
+        opened.undo();
+        opened.delete_made(&order);
+        opened.commit();
+        assert_eq!((names(&opened), opened.active()), (before.0.clone(), 0));
+        opened.undo();
+        assert_eq!(opened.layers().len(), 4);
     }
 
     #[test]

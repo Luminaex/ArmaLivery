@@ -17,7 +17,7 @@ use winreg::enums::HKEY_CURRENT_USER;
 use crate::app::OpenVehicle;
 use crate::catalogue::{Category, Subject};
 use crate::export;
-use crate::materials::{Material, ToSend};
+use crate::materials::{Material, ToSend, whole_path};
 use crate::mesh::SQUAD_LOGO;
 use crate::tabs;
 use crate::whole_file;
@@ -214,11 +214,12 @@ fn write_materials(live: &Path, start: &str, item: &Item) -> Result<Vec<String>>
     let write = |(number, slot, material): &(usize, usize, Option<Material>)| {
         let Some(material) = material else { return Ok(format!("[{number},\"#reset\"]")) };
         let path = |ending: &str| live.join(format!("{start}_{number}_{ending}.paa"));
-        let files = material.files(&item.document, *slot, path)?;
-        for (path, texture) in &files.textures {
-            whole_file::write(path, |file| Ok(file.write_all(texture)?))?;
+        whole_path(live)?;
+        let files = material.files(&item.document, *slot)?;
+        for map in &files.textures {
+            whole_file::write(&path(map.ending), |file| Ok(file.write_all(&map.content)?))?;
         }
-        let text = files.text;
+        let text = files.text(|ending| path(ending).display().to_string());
         let name = format!("{start}_{number}.rvmat");
         whole_file::write(&live.join(&name), |file| Ok(file.write_all(text.as_bytes())?))?;
         Ok(format!("[{number},\"{LIVE}\\{name}\"]"))

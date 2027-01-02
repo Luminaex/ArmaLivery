@@ -32,6 +32,8 @@ Invoke-Tool { cargo about generate --locked --fail --workspace --config tools\pa
 $fonts = Split-Path ($metadata.packages | Where-Object name -eq 'epaint_default_fonts').manifest_path
 $texts = Get-ChildItem "$fonts\fonts" -Filter *.txt
 if (-not $texts) { throw "no font licences in $fonts" }
+# the fonts of the styles are in the program too
+$texts = @($texts) + @(Get-Item crates\paint-ui\fonts\Inter-LICENSE.txt, crates\paint-ui\fonts\Lato-LICENSE.txt)
 $rule = '=' * 80
 $more = foreach ($text in $texts) { $rule; "Font: $($text.BaseName)"; ''; [IO.File]::ReadAllText($text.FullName); '' }
 $more += $rule, 'The Rust standard library: see RUST-STANDARD-LIBRARY.html'

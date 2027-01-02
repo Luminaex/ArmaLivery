@@ -1,7 +1,8 @@
 //! The layer panel.
 
-use eframe::egui::{self, Align2, Key, Sense, Stroke, TextStyle};
-use paint_core::{Blend, Content, Document, Effects, Finish, Layer, OutlineEffect, Pattern, PatternKind, ShadowEffect};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Stroke, StrokeKind, TextStyle};
+use egui_phosphor::regular as icon;
+use paint_core::{Blend, Content, Document, Effects, Finish, OutlineEffect, Pattern, PatternKind, ShadowEffect};
 
 use crate::canvas::Hand;
 use crate::editor::{Editor, Wish};
@@ -9,8 +10,10 @@ use crate::menus::Menus;
 use crate::model::Opened;
 use crate::open::Open;
 use crate::palettes::{Colour, Palettes};
-use crate::shortcuts::{Action, Shortcuts};
-use crate::widgets::percent_slider;
+use crate::samples::{Sample, samples};
+use crate::shortcuts::Action;
+use crate::theme;
+use crate::widgets::{percent_slider, setting, shortened};
 
 /// The menu behind the right button.
 #[derive(Clone, Copy)]
@@ -26,24 +29,48 @@ enum Command {
 /// What is dragged when a layer is moved: its number.
 struct Dragged(usize);
 
-/// What a layer without a finish has.
-const NO_FINISH: &str = "As the game";
+/// Side of the square with a layer's colour.
+const CHIP: f32 = 18.0;
+/// Width of the eye before it.
+const EYE: f32 = 24.0;
+
+/// What the samples show. The names are short, as the samples are narrow.
+const FINISHES: [Sample; 8] = {
+    const fn known(name: &'static str, number: usize, hint: &'static str) -> Sample {
+        Sample { name, look: Some(Finish::ALL[number].1), hint }
+    }
+    [
+        Sample {
+            name: "As the game",
+            look: None,
+            hint: "Leaves the shine as it is under these layers: the game's, or that of a layer further down",
+        },
+        known("Matte", 0, "Dull paint without any reflection"),
+        known("Satin", 1, "A soft glow"),
+        known("Gloss", 2, "Like a clean car"),
+        known("Polished", 3, "Clear reflections in the colours of the layer"),
+        known("Chrome", 4, "Nearly a mirror; the colours are dark under it"),
+        known(
+            "Carbon",
+            5,
+            "Carbon fibre: a weave in the colours of the layer, under clear varnish. It looks best on dark grey",
+        ),
+        known("Metallic", 6, "Metallic paint: fine flakes in the colours of the layer"),
+    ]
+};
 
 /// What a finish does apart from its shine.
 fn more_finish(ui: &mut egui::Ui, old: Finish, picked: &mut Finish, dragged: &mut Finish) {
-    ui.horizontal_wrapped(|ui| {
-        let hint = "Above 0 the paint stands out from the surface, and below 0 it is cut into it, such as lettering, rivets and \
-                    panel lines. Its edges are what you see of it";
-        ui.label("Relief");
-        let mut percent = dragged.relief * 100.0;
-        let slider = egui::Slider::new(&mut percent, -100.0..=100.0).fixed_decimals(0).suffix("%");
-        if ui.add(slider).on_hover_text(hint).changed() {
-            dragged.relief = percent / 100.0;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
+    let hint = "Above 0 the paint stands out from the surface, and below 0 it is cut into it, such as lettering, rivets and \
+                panel lines. Its edges are what you see of it";
+    let mut percent = dragged.relief * 100.0;
+    let slider = egui::Slider::new(&mut percent, -100.0..=100.0).fixed_decimals(0).suffix("%");
+    if setting(ui, "Relief", |ui| ui.add(slider)).on_hover_text(hint).changed() {
+        dragged.relief = percent / 100.0;
+    }
+    setting(ui, "Wear", |ui| {
         let label = old.pattern.map_or("none", |pattern| pattern.kind.label());
-        let list = egui::ComboBox::from_id_salt("pattern").selected_text(format!("Wear: {label}"));
+        let list = egui::ComboBox::from_id_salt("pattern").selected_text(label);
         let list = list.show_ui(ui, |ui| {
             if ui.selectable_label(old.pattern.is_none(), "none").clicked() {
                 picked.pattern = None;
@@ -61,14 +88,12 @@ fn more_finish(ui: &mut egui::Ui, old: Finish, picked: &mut Finish, dragged: &mu
         );
     });
     if let Some(pattern) = &mut dragged.pattern {
-        ui.horizontal_wrapped(|ui| {
-            percent_slider(ui, "Amount", &mut pattern.amount, 0.0, "How much of the surface has it");
-            ui.label("Size");
-            let size = egui::Slider::new(&mut pattern.size, Pattern::SIZES[0]..=Pattern::SIZES[1]);
-            ui.add(size.logarithmic(true).fixed_decimals(2).suffix(" m")).on_hover_text("How large its pieces are");
-        });
+        percent_slider(ui, "Amount", &mut pattern.amount, 0.0, "How much of the surface has it");
+        let size = egui::Slider::new(&mut pattern.size, Pattern::SIZES[0]..=Pattern::SIZES[1]);
+        let size = size.logarithmic(true).fixed_decimals(2).suffix(" m");
+        setting(ui, "Size", |ui| ui.add(size)).on_hover_text("How large its pieces are");
     }
-    ui.horizontal_wrapped(|ui| {
+    setting(ui, "Heat", |ui| {
         let mut is_marked = old.heat.is_some();
         let hint = "How warm the paint is for a thermal camera, whatever its colour: a marking that only is seen there. The 3D view does \
                     not show it. With \"Finish only\" it is not seen without one";
@@ -76,7 +101,14 @@ fn more_finish(ui: &mut egui::Ui, old: Finish, picked: &mut Finish, dragged: &mu
             picked.heat = is_marked.then_some(1.0);
         }
         if let Some(heat) = &mut dragged.heat {
-            percent_slider(ui, "Warmth", heat, 0.0, "0 stays as cold as its surroundings, and 100 is as warm as a hot engine");
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(40.0);
+            percent_slider(
+                ui,
+                "Warmth",
+                heat,
+                0.0,
+                "0 stays as cold as its surroundings, and 100 is as warm as a hot engine",
+            );
         }
     });
 }
@@ -87,41 +119,49 @@ impl<V: Opened> Editor<'_, V> {
         let merging = open.canvas.document.merging().map_err(|error| format!("{error:#}"));
         let count = open.canvas.document.chosen().len();
         let deletes_paint = deletes_paint(&open.canvas.document);
-        let hint = |shortcuts: &Shortcuts, text, action| shortcuts.hint(text, action);
-        ui.horizontal_wrapped(|ui| {
-            let new = hint(self.shortcuts, "An empty layer above the chosen one", Action::NewLayer);
-            if ui.button("New").on_hover_text(new).clicked() {
+        ui.horizontal(|ui| {
+            let hint = self.shortcuts.hint("An empty layer above the chosen one", Action::NewLayer);
+            if ui.button((icon::PLUS, "New layer")).on_hover_text(hint).clicked() {
                 self.step(Document::add_layer);
             }
-            let duplicate = hint(self.shortcuts, "A copy of each chosen layer above them", Action::DuplicateLayer);
-            if ui.button("Duplicate").on_hover_text(duplicate).clicked() {
-                self.duplicate_layer();
-            }
-            let label = if count > 1 { "Merge" } else { "Merge down" };
-            let merge = ui.add_enabled(merging.is_ok(), egui::Button::new(label));
-            let merge = merge.on_disabled_hover_text(merging.err().unwrap_or_default());
-            let text = "Make this layer and the one below it, or the chosen ones, a single one. A blend mode of an upper \
-                        one then no longer changes the game's texture or layers further down. Texts, pictures and effects \
-                        become paint";
-            if merge.on_hover_text(hint(self.shortcuts, text, Action::MergeDown)).clicked() {
-                self.merge_down();
-            }
-            let (label, text) = if deletes_paint {
-                let text = "Delete the selected paint on the chosen layers. For whole layers, clear the selection first \
-                            or right click one";
-                ("Delete selected", text)
-            } else if count > 1 {
-                ("Delete", "Delete the chosen layers")
-            } else {
-                ("Delete", "Delete this layer")
-            };
-            if ui.button(label).on_hover_text(hint(self.shortcuts, text, Action::DeleteLayer)).clicked() {
-                self.delete();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = match (deletes_paint, count) {
+                    (true, _) => {
+                        "Delete the selected paint on the chosen layers. For whole layers, clear the selection first or right \
+                         click one"
+                    }
+                    (false, 1) => "Delete this layer",
+                    (false, _) => "Delete the chosen layers",
+                };
+                let hint = self.shortcuts.hint(text, Action::DeleteLayer);
+                let delete = named(ui.button(icon::TRASH), if deletes_paint { "Delete selected" } else { "Delete" });
+                if delete.on_hover_text(hint).clicked() {
+                    self.delete();
+                }
+                let text = "Make this layer and the one below it, or the chosen ones, a single one. A blend mode of an upper \
+                            one then no longer changes the game's texture or layers further down. Texts, pictures and effects \
+                            become paint";
+                let hint = self.shortcuts.hint(text, Action::MergeDown);
+                let merge = ui.add_enabled(merging.is_ok(), egui::Button::new(icon::ARROW_LINE_DOWN));
+                let merge = named(merge, if count > 1 { "Merge" } else { "Merge down" });
+                let merge = merge.on_disabled_hover_text(merging.err().unwrap_or_default());
+                if merge.on_hover_text(hint).clicked() {
+                    self.merge_down();
+                }
+                let hint = self.shortcuts.hint("A copy of each chosen layer above them", Action::DuplicateLayer);
+                if named(ui.button(icon::COPY), "Duplicate").on_hover_text(hint).clicked() {
+                    self.duplicate_layer();
+                }
+            });
         });
-        self.active_layer_settings(ui);
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // what comes under the list keeps its place while there are many layers
+        let (row, gap) = (
+            ui.spacing().interact_size.y.max(ui.text_style_height(&TextStyle::Body) + 6.0),
+            ui.spacing().item_spacing.y,
+        );
+        let below = 2.0 * row + 6.0 + 4.0 * gap;
+        let highest = (ui.available_height() - below).max(2.0 * row);
+        egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(highest).show(ui, |ui| {
             let count = self.open.as_deref().map_or(0, |open| open.canvas.document.layers().len());
             // the top layer is the first in the list; a change ends it, as the numbers may not be right any more
             for number in (0..count).rev() {
@@ -129,8 +169,21 @@ impl<V: Opened> Editor<'_, V> {
                     break;
                 }
             }
-            ui.weak("The original texture lies under all layers.");
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height(ui)), Sense::hover());
+            let chip = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + EYE + 8.0 + 7.0 + CHIP / 2.0, rect.center().y),
+                egui::Vec2::splat(CHIP),
+            );
+            let weak = ui.visuals().weak_text_color();
+            ui.painter().text(chip.center(), Align2::CENTER_CENTER, icon::STACK, FontId::proportional(16.0), weak);
+            let font = TextStyle::Body.resolve(ui.style());
+            let at = egui::pos2(chip.right() + 8.0, rect.center().y);
+            ui.painter().text(at, Align2::LEFT_CENTER, "The game's own texture", font, weak);
+            response.on_hover_text("It lies under all layers, and is seen where they have no paint");
         });
+        ui.separator();
+        self.active_layer_settings(ui);
     }
 
     /// Says why not where the button for it is grey.
@@ -176,86 +229,89 @@ impl<V: Opened> Editor<'_, V> {
     fn active_layer_settings(&mut self, ui: &mut egui::Ui) {
         let Some(open) = self.open.as_deref() else { return };
         let (active, chosen_layers) = (open.canvas.document.active(), open.canvas.document.chosen());
-        let Layer { mut opacity, blend, .. } = *open.canvas.document.layers()[active];
-        ui.horizontal_wrapped(|ui| {
+        let layer = &open.canvas.document.layers()[active];
+        let (name, mut opacity, blend) = (layer.name.clone(), layer.opacity, layer.blend);
+        ui.horizontal(|ui| {
+            let letters = ((ui.available_width() - 172.0) / 7.0).max(6.0) as usize;
+            ui.label(match chosen_layers.len() {
+                1 => format!("{}:", shortened(&name, letters)),
+                count => format!("{count} layers:"),
+            });
             let mut chosen = blend;
-            egui::ComboBox::from_id_salt("blend").selected_text(blend.label()).height(500.0).show_ui(ui, |ui| {
+            let list = egui::ComboBox::from_id_salt("blend").width(80.0).selected_text(blend.label()).height(500.0);
+            let list = list.show_ui(ui, |ui| {
                 for blend in Blend::ALL {
                     ui.selectable_value(&mut chosen, blend, blend.label());
                 }
             });
+            list.response.on_hover_text("How the chosen layers mix with what is under them");
             if chosen != blend {
                 self.step(|document| {
                     chosen_layers.iter().for_each(|&layer| document.change_layer(layer, |layer| layer.blend = chosen));
                     document.commit();
                 });
             }
-            let hint = "Of everything on the chosen layers";
-            let slider = percent_slider(ui, "Opacity", &mut opacity, 0.0, hint);
-            if slider.changed() {
-                self.change_live(ui.ctx(), |document| {
-                    chosen_layers
-                        .iter()
-                        .for_each(|&layer| document.change_layer(layer, |layer| layer.opacity = opacity));
-                });
-            }
             let hint = "Outline, shadow and a change of colours for everything on the chosen layers";
-            ui.toggle_value(self.effects_open, "Effects").on_hover_text(hint);
+            if ui.button("Effects...").on_hover_text(hint).clicked() {
+                *self.effects_open = !*self.effects_open;
+            }
         });
+        if percent_slider(ui, "Opacity", &mut opacity, 0.0, "Of everything on the chosen layers").changed() {
+            self.change_live(ui.ctx(), |document| {
+                let layers = chosen_layers.iter();
+                layers.for_each(|&layer| document.change_layer(layer, |layer| layer.opacity = opacity));
+            });
+        }
     }
 
-    /// What the chosen layers make of the surface where they are painted, for a program that has a use for it.
-    pub fn finish(&mut self, ui: &mut egui::Ui) {
-        let Some(open) = self.open.as_deref() else { return };
-        let document = &open.canvas.document;
-        let (before, chosen) = (document.layers()[document.active()].finish, document.chosen());
-        let old = before.unwrap_or(Finish::NONE);
+    /// The finish of the active layer, or of one that has none.
+    fn layers_finish(&self) -> Option<(Option<Finish>, Vec<usize>)> {
+        let document = &self.open.as_deref()?.canvas.document;
+        Some((document.layers()[document.active()].finish, document.chosen()))
+    }
+
+    /// How the chosen layers shine where they are painted, for a program that has a use for it.
+    pub fn finish_samples(&mut self, ui: &mut egui::Ui) {
+        let Some((finish, chosen)) = self.layers_finish() else { return };
+        let old = finish.unwrap_or(Finish::NONE);
+        let shines_as = |sample: &Sample| old.shining_as(sample.look.unwrap_or(Finish::NONE)) == old;
+        if let Some(number) = samples(ui, &FINISHES, FINISHES.iter().position(shines_as)) {
+            let new = old.shining_as(FINISHES[number].look.unwrap_or(Finish::NONE));
+            self.step(|document| {
+                set_finish(document, &chosen, new);
+                document.commit();
+            });
+        }
+    }
+
+    /// The same by numbers, and what else the chosen layers make of the surface.
+    pub fn finish_details(&mut self, ui: &mut egui::Ui) {
+        let Some((finish, chosen)) = self.layers_finish() else { return };
+        let old = finish.unwrap_or(Finish::NONE);
         // what is picked is a step of its own, and what is dragged becomes one once that ends
         let (mut picked, mut dragged) = (old, old);
-        ui.horizontal_wrapped(|ui| {
-            let label = old.label().unwrap_or(NO_FINISH);
-            let list = egui::ComboBox::from_id_salt("finish").selected_text(format!("Finish: {label}"));
-            let list = list.show_ui(ui, |ui| {
-                let all = [(NO_FINISH, Finish::NONE)].into_iter().chain(Finish::ALL).chain([("Custom", Finish::CUSTOM)]);
-                for (name, finish) in all {
-                    if ui.selectable_label(name == label, name).clicked() && name != label {
-                        picked = old.shining_as(finish);
-                    }
-                }
-            });
-            list.response.on_hover_text(
-                "How the chosen layers shine, wherever they have paint. \"As the game\" leaves the shine as it is under them: the \
-                 game's, or that of a layer further down",
-            );
-            if before.is_some() {
-                ui.checkbox(&mut picked.alone, "Finish only").on_hover_text(
-                    "Only the finish is seen, and not the colours of the layer. Paint it first and then tick this, as you would not \
-                     see what you paint",
-                );
-            }
-        });
         if !old.keeps_shine {
-            ui.horizontal_wrapped(|ui| {
-                let hint = "How much light it gives back: from dull paint to a mirror";
-                percent_slider(ui, "Shine", &mut dragged.shine, 0.0, hint);
-                let hint = "How small and clear the lights on it are: from a wide glow to points";
-                percent_slider(ui, "Sharpness", &mut dragged.sharpness, 0.0, hint);
-            });
+            let hint = "How much light it gives back: from dull paint to a mirror";
+            percent_slider(ui, "Shine", &mut dragged.shine, 0.0, hint);
+            let hint = "How small and clear the lights on it are: from a wide glow to points";
+            percent_slider(ui, "Sharpness", &mut dragged.sharpness, 0.0, hint);
+        }
+        if finish.is_some() {
+            ui.checkbox(&mut picked.alone, "Finish only").on_hover_text(
+                "Only the finish is seen, and not the colours of the layer. Paint it first and then tick this, as you would not \
+                 see what you paint",
+            );
         }
         egui::CollapsingHeader::new("Relief, wear and heat").id_salt("more finish").show(ui, |ui| {
             more_finish(ui, old, &mut picked, &mut dragged);
         });
-        let set = |document: &mut Document, finish: Finish| {
-            let finish = finish.if_any();
-            chosen.iter().for_each(|&layer| document.change_layer(layer, |layer| layer.finish = finish));
-        };
         if picked != old {
             self.step(|document| {
-                set(document, picked);
+                set_finish(document, &chosen, picked);
                 document.commit();
             });
         } else if dragged != old {
-            self.change_live(ui.ctx(), |document| set(document, dragged));
+            self.change_live(ui.ctx(), |document| set_finish(document, &chosen, dragged));
         }
     }
 
@@ -368,7 +424,7 @@ impl<V: Opened> Editor<'_, V> {
             let mut visible = layer.visible;
             let hint = "Show this layer. Alt+click: show only this one, and again: those that were shown before. \
                         With a chosen one the others follow";
-            if ui.checkbox(&mut visible, "").on_hover_text(hint).changed() {
+            if eye(ui, &mut visible).on_hover_text(hint).changed() {
                 let is_alone = ui.input(|input| input.modifiers.alt);
                 self.step(
                     |document| {
@@ -383,8 +439,7 @@ impl<V: Opened> Editor<'_, V> {
             if self.rename_field(ui, number) {
                 return;
             }
-            let height = ui.text_style_height(&TextStyle::Body) + 8.0;
-            let size = egui::vec2(ui.available_width(), height);
+            let size = egui::vec2(ui.available_width(), row_height(ui));
             let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             let style = ui.style().interact_selectable(&response, is_chosen);
             let painter = ui.painter_at(rect);
@@ -396,25 +451,29 @@ impl<V: Opened> Editor<'_, V> {
             let takes = |dragged: &Dragged| !(dragged.0 == number || is_chosen && together.contains(&dragged.0));
             let colour = if layer.is_shown() { style.text_color() } else { ui.visuals().weak_text_color() };
             let font = TextStyle::Body.resolve(ui.style());
-            let inside = rect.shrink2(egui::vec2(6.0, 0.0));
+            let inside = rect.shrink2(egui::vec2(7.0, 0.0));
+            let kind = layer.object().map(|object| match object.content {
+                Content::Text(_) => icon::TEXT_T,
+                Content::Picture(_) => icon::IMAGE,
+            });
+            let chip = egui::Rect::from_center_size(
+                egui::pos2(inside.left() + CHIP / 2.0, rect.center().y),
+                egui::Vec2::splat(CHIP),
+            );
+            paint_chip(&painter, chip, layer.main_colour(), kind, colour);
             let settings = match (layer.blend, (layer.opacity * 100.0).round()) {
                 (Blend::Normal, 100.0) => String::new(),
                 (Blend::Normal, percent) => format!("{percent}%"),
                 (blend, 100.0) => blend.label().to_owned(),
                 (blend, percent) => format!("{}, {percent}%", blend.label()),
             };
-            let kind = layer.object().map(|object| match object.content {
-                Content::Text(_) => "text",
-                Content::Picture(_) => "picture",
-            });
             let effects = (!layer.effects.is_none()).then_some("effects");
-            let finish = layer.finish.map(Finish::words);
+            let finish = layer.finish.map(|finish| format!("{}  {}", icon::SPARKLE, finish.words()));
             let settings = Some(settings.as_str()).filter(|settings| !settings.is_empty());
-            let details = [settings, finish.as_deref(), effects, kind];
-            let details = details.into_iter().flatten().collect::<Vec<_>>().join(", ");
+            let details = [settings, effects, finish.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
             let details = painter.text(inside.right_center(), Align2::RIGHT_CENTER, details, font.clone(), colour);
-            let for_name = inside.with_max_x(details.left() - 8.0);
-            ui.painter_at(for_name).text(inside.left_center(), Align2::LEFT_CENTER, &layer.name, font, colour);
+            let for_name = inside.with_min_x(chip.right() + 8.0).with_max_x(details.left() - 8.0);
+            ui.painter_at(for_name).text(for_name.left_center(), Align2::LEFT_CENTER, &layer.name, font, colour);
 
             response.dnd_set_drag_payload(Dragged(number));
             if let Some(dragged) = response.dnd_hover_payload::<Dragged>()
@@ -472,6 +531,64 @@ impl<V: Opened> Editor<'_, V> {
         self.step(|_| {}); // which takes the name
         true
     }
+}
+
+/// Of a layer in the list.
+fn row_height(ui: &egui::Ui) -> f32 {
+    (ui.text_style_height(&TextStyle::Body) + 8.0).max(CHIP + 5.0)
+}
+
+/// Says what a button with only an icon does to what reads the window aloud, and to tests.
+fn named(button: egui::Response, name: &str) -> egui::Response {
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, button.enabled(), name));
+    button
+}
+
+/// Whether a layer is seen.
+fn eye(ui: &mut egui::Ui, is_open: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(EYE, row_height(ui)), Sense::click());
+    if response.clicked() {
+        *is_open = !*is_open;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *is_open, "Shown"));
+    let colour = match (*is_open, response.hovered()) {
+        (_, true) => ui.visuals().strong_text_color(),
+        (true, _) => ui.visuals().text_color(),
+        (false, _) => ui.visuals().weak_text_color(),
+    };
+    let picture = if *is_open { icon::EYE } else { icon::EYE_SLASH };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, picture, FontId::proportional(16.0), colour);
+    response
+}
+
+/// The colour that most of a layer has, with the sign of what it is unless that is paint; empty while there is no paint.
+fn paint_chip(
+    painter: &egui::Painter,
+    chip: egui::Rect,
+    paint: Option<[u8; 3]>,
+    kind: Option<&str>,
+    text_colour: Color32,
+) {
+    let edge = Stroke::new(1.0, Color32::from_black_alpha(100));
+    let on_it = match paint {
+        Some([r, g, b]) => {
+            painter.rect(chip, 3.0, Color32::from_rgb(r, g, b), edge, StrokeKind::Inside);
+            theme::readable_on(Color32::from_rgb(r, g, b))
+        }
+        None => {
+            painter.rect_stroke(chip, 3.0, Stroke::new(1.0, text_colour.gamma_multiply(0.5)), StrokeKind::Inside);
+            text_colour
+        }
+    };
+    if let Some(kind) = kind {
+        painter.text(chip.center(), Align2::CENTER_CENTER, kind, FontId::proportional(14.0), on_it);
+    }
+}
+
+fn set_finish(document: &mut Document, layers: &[usize], finish: Finish) {
+    let finish = finish.if_any();
+    layers.iter().for_each(|&layer| document.change_layer(layer, |layer| layer.finish = finish));
 }
 
 /// Whether deleting is about the selected paint. Several texts and pictures have none, so that it is about them.

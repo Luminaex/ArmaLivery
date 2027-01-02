@@ -224,6 +224,20 @@ pub fn decode_png(bytes: &[u8]) -> Result<(Vec<Pixel>, [u32; 2])> {
     Ok((pixels, [width, height]))
 }
 
+/// A PNG file of the pixels, made quickly rather than small.
+pub fn encode_png(pixels: &[Pixel], [width, height]: [u32; 2]) -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(Cursor::new(&mut file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Fast);
+    let written = encoder.write_header().and_then(|mut writer| {
+        writer.write_image_data(pixels.as_flattened())?;
+        writer.finish()
+    });
+    written.expect("a picture fits into memory");
+    file
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

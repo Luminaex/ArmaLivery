@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::grain::Grain;
 use crate::pattern::Pattern;
 
 /// What a layer makes of the surface under its paint. What the numbers come to is up to the program.
@@ -30,6 +31,9 @@ pub struct Finish {
     /// The paint is only there where the pattern is.
     #[serde(default)]
     pub pattern: Option<Pattern>,
+    /// What its colours look like from near. Goes with `shine` and the like.
+    #[serde(default)]
+    pub grain: Option<Grain>,
 }
 
 /// What is left of the light of a mirror's colours: 0.2, as the numbers of a picture have it.
@@ -37,12 +41,14 @@ const MIRROR_COLOUR: f32 = 0.48;
 
 impl Finish {
     /// By name, in the order of a menu.
-    pub const ALL: [(&'static str, Self); 5] = [
+    pub const ALL: [(&'static str, Self); 7] = [
         ("Matte", Self::new(0.1, 0.0)),
         ("Satin", Self::new(0.3, 0.2)),
         ("Gloss", Self::new(0.7, 0.8)),
         ("Polished", Self::new(1.0, 0.95)),
         ("Chrome", Self { mirror: true, ..Self::new(1.0, 0.95) }),
+        ("Carbon fibre", Self { grain: Some(Grain::Weave), ..Self::new(0.7, 0.8) }),
+        ("Metallic paint", Self { grain: Some(Grain::Flakes), ..Self::new(0.7, 0.3) }),
     ];
     /// To begin with when none of them will do.
     pub const CUSTOM: Self = Self::new(0.5, 0.5);
@@ -59,6 +65,7 @@ impl Finish {
             relief: 0.0,
             heat: None,
             pattern: None,
+            grain: None,
         }
     }
 
@@ -66,7 +73,8 @@ impl Finish {
     pub fn label(self) -> Option<&'static str> {
         let shine = |finish: Self| (finish.shine, finish.sharpness, finish.mirror);
         let known = Self::ALL.into_iter().find(|&(_, other)| shine(other) == shine(self));
-        (!self.keeps_shine).then(|| known.map_or("Custom", |(label, _)| label))
+        let label = || self.grain.map_or_else(|| known.map_or("Custom", |(label, _)| label), Grain::label);
+        (!self.keeps_shine).then(label)
     }
 
     /// All that it does, in words.
@@ -84,8 +92,8 @@ impl Finish {
 
     /// With the shine of another one.
     pub fn shining_as(self, other: Self) -> Self {
-        let Self { shine, sharpness, keeps_shine, mirror, .. } = other;
-        Self { shine, sharpness, keeps_shine, mirror, ..self }
+        let Self { shine, sharpness, keeps_shine, mirror, grain, .. } = other;
+        Self { shine, sharpness, keeps_shine, mirror, grain, ..self }
     }
 
     /// `None` if it does nothing.
@@ -125,7 +133,9 @@ mod tests {
         assert_eq!((cut.if_any(), cut.label(), cut.words()), (Some(cut), None, "engraved only".into()));
         let trim = cut.shining_as(Finish::ALL[4].1);
         assert_eq!((trim.words(), trim.relief), ("Chrome, engraved only".into(), -0.5));
-        assert_eq!(Finish::ALL[3].1.label(), Some("Polished"));
+        for (name, finish) in Finish::ALL {
+            assert_eq!((finish.label(), cut.shining_as(finish).shining_as(Finish::NONE)), (Some(name), cut));
+        }
         assert!(trim.check().is_ok() && Finish { relief: -1.5, ..trim }.check().is_err());
     }
 

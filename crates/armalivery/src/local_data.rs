@@ -48,6 +48,11 @@ impl Places {
         self.data.join("remembered.json")
     }
 
+    /// The file with where the panels are.
+    pub fn panels(&self) -> PathBuf {
+        self.data.join("panels.json")
+    }
+
     /// The folder for problem reports.
     pub fn reports(&self) -> PathBuf {
         self.data.join("reports")

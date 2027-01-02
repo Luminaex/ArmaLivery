@@ -1,7 +1,6 @@
 //! Strokes on a placed picture, and moving a part of it. Both change the picture's own pixels, so that it stays one that can be
 //! moved, turned and scaled.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +12,7 @@ use paint_core::{
 use rayon::prelude::*;
 
 use crate::canvas::{Place, Target, Tool};
-use crate::lettering::{LARGEST_SIDE, decode_png};
+use crate::lettering::{LARGEST_SIDE, decode_png, encode_png};
 use crate::model::Model;
 use crate::placing::PlacedBox;
 use crate::selecting::Sight;
@@ -73,17 +72,8 @@ fn can_be_written([width, height]: [u32; 2]) -> bool {
 }
 
 /// The picture with other pixels.
-pub fn repainted(name: &str, pixels: &[Pixel], [width, height]: [u32; 2]) -> Picture {
-    let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(Cursor::new(&mut file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_compression(png::Compression::Fast);
-    let written = encoder.write_header().and_then(|mut writer| {
-        writer.write_image_data(pixels.as_flattened())?;
-        writer.finish()
-    });
-    written.expect("a picture fits into memory");
-    Picture { name: name.to_owned(), file: Arc::new(file) }
+pub fn repainted(name: &str, pixels: &[Pixel], size: [u32; 2]) -> Picture {
+    Picture { name: name.to_owned(), file: Arc::new(encode_png(pixels, size)) }
 }
 
 impl Laid {

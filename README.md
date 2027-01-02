@@ -22,6 +22,9 @@ and change them together, and keep several vehicles open in tabs. Vehicles can b
 gloss, chrome, metallic paint and raised detail, which you try in the game. **Send to game** shows everything that is open in the running
 game about a second later, and **Export** writes the `.paa` files and the script for your mission.
 
+A **Details** tab draws panel lines and rivets over your paint (tuned for the Ghost Hawk), and **Settings** has other
+styles and layouts, including a guided one with a tutorial.
+
 Mod makers can also [open their own model](https://github.com/Luminaex/ArmaLivery/wiki/Getting-started#open-your-own-model), a `.p3d` from their disk, and paint
 textures for it. Please only do this with models that you made or have permission to use.
 

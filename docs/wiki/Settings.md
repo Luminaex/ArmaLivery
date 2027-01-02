@@ -2,6 +2,21 @@
 
 **Settings** in the **File** menu, or **Ctrl+,**. Changes count at once. The field at the top searches all of them.
 
+## Appearance
+
+- **Style**: the colours and letters of the window. **Classic** is the usual dark blue-grey, **Booth** is light, **Neutral** is mid-grey
+  so that the only colour is your paint, and **Cockpit** is turquoise with amber.
+- **Setup**: which panels there are. **Standard** has the 3D view, the texture and the layers side by side. **Painter** has a large
+  view with the texture as a tab behind it, and the colour and the brush always open. [Guided](Getting-started.md#the-tutorial-and-guided)
+  goes through five steps.
+- **Interface size**, on top of the size set in Windows.
+- **3D background**: the one of the style, or a colour of your own. It is behind the texture too.
+- **Put the panels of this setup back** undoes what you moved. In Standard and Painter you can drag the edges between the panels, and
+  their tabs to other places; each setup keeps its own.
+
+At the first start, and once after the update that brought them, a window asks for a style and a setup. What you click is shown
+at once, and **Keep it as it was** changes nothing.
+
 ## Shortcuts
 
 Every key is listed. Click one, then press the key or combination you want instead. A key that does something else already is
@@ -24,10 +39,8 @@ What the right and the middle button do in the 3D view, with one choice as in Bl
 zooms. The left button always paints. **Alt** with a drag of the right button always changes the size of the brush, eraser or
 clone tool, whatever that button does otherwise.
 
-## Look and saving
+## Saving
 
-- **Interface size**, on top of the size set in Windows.
-- **Background** of the 3D view, also used for a GIF.
 - **Autosave**: how often unsaved work is copied. Your own file only changes when you save.
 
 ## Updates

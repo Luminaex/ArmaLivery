@@ -14,11 +14,32 @@ use crate::blend::{Blend, composite, over};
 use crate::cutout::{Cutout, faded, has_paint};
 use crate::effects::{Effects, Under};
 use crate::finish::Finish;
+use crate::grain::Grained;
 use crate::pattern::Patterned;
 use crate::placed::{Content, Picture, Placed, Rendered};
 use crate::selection::Selection;
 use crate::surface::Surface;
 use crate::tiles::{self, Area, Pixel, TILE, TILE_PIXELS, Tile, Tiles, area_of, tile_count, tiles_across};
+
+/// The tiles of a whole image, without those that have nothing on them. `image`: may be empty.
+fn tiles_of(size: [u32; 2], image: &[Pixel]) -> Tiles {
+    let mut tiles = Tiles::new(size);
+    if image.is_empty() {
+        return tiles;
+    }
+    assert_eq!(image.len(), size[0] as usize * size[1] as usize);
+    for number in 0..tile_count(size) {
+        let Area { x, y, width, height } = area_of(size, number);
+        let mut tile = vec![[0; 4]; TILE_PIXELS];
+        for row in 0..height {
+            let (from, to) = (((y + row) * size[0] + x) as usize, (row * TILE) as usize);
+            tile[to..to + width as usize].copy_from_slice(&image[from..from + width as usize]);
+        }
+        let tile = Arc::new(tile);
+        tiles.replace(number, has_paint(&tile).then_some(tile));
+    }
+    tiles
+}
 
 /// Undo keeps at most this much, but always the last step.
 const UNDO_BYTES: usize = 1 << 30;
@@ -95,6 +116,8 @@ pub struct Layer {
     pub effects: Effects,
     /// `None` leaves the shine as it is under the layer.
     pub finish: Option<Finish>,
+    /// What the program knows a layer by that it made itself, as [`Made::mark`]; `None` for those of the user.
+    pub(crate) mark: Option<String>,
     /// The paint, without the effects. One per slot.
     pub(crate) slots: Vec<Tiles>,
     /// What the paint was made from, if it is a text or a picture that can be changed.
@@ -103,8 +126,23 @@ pub struct Layer {
     pub(crate) under: Option<Arc<Under>>,
     /// Where the finish lets the paint be seen, if it has a pattern.
     pub(crate) patterned: Option<Arc<Patterned>>,
+    /// The grain of the finish on the slots, if it has one.
+    pub(crate) grained: Option<Arc<Grained>>,
     /// While a single layer is shown alone: whether this one was visible before. Not saved.
     pub(crate) visible_before: Option<bool>,
+}
+
+/// A layer that the program makes, and can make again.
+pub struct Made {
+    /// A document has one layer with it.
+    pub mark: String,
+    pub name: String,
+    /// 0 to 1.
+    pub opacity: f32,
+    pub blend: Blend,
+    pub finish: Option<Finish>,
+    /// For each slot all of its pixels, or none at all.
+    pub images: Vec<Vec<Pixel>>,
 }
 
 /// The layers as they were before an action (or after it, once undone).
@@ -137,6 +175,11 @@ impl Slot {
         self.size
     }
 
+    /// The texture under the layers.
+    pub fn base(&self) -> &[Pixel] {
+        &self.base
+    }
+
     /// Whether the texture under the layers has pixels that are not opaque.
     pub fn is_transparent(&self) -> bool {
         self.base.iter().any(|pixel| pixel[3] < 255)
@@ -153,10 +196,12 @@ impl Layer {
             blend: Blend::Normal,
             effects: Effects::default(),
             finish: None,
+            mark: None,
             slots,
             object: None,
             under: None,
             patterned: None,
+            grained: None,
             visible_before: None,
         }
     }
@@ -195,6 +240,23 @@ impl Layer {
     /// Whether anything of it is on a texture. A text or picture beside the model has nothing there.
     pub fn has_pixels(&self) -> bool {
         self.tiles().next().is_some()
+    }
+
+    /// The colour that most of its paint has, more or less; `None` when there is none.
+    pub fn main_colour(&self) -> Option<[u8; 3]> {
+        /// About how many pixels are looked at: this is asked for every layer in a list, again and again.
+        const MOST: usize = 4096;
+        let count = self.tiles().count();
+        let step = (count * TILE_PIXELS / MOST).max(1) | 1; // an odd one does not stay in the same column
+        let pixels = self.tiles().flat_map(|(.., tile)| tile.iter()).step_by(step).filter(|pixel| pixel[3] > 127);
+        let mut alike: HashMap<[u8; 3], ([u32; 3], u32)> = HashMap::new();
+        for &[r, g, b, _] in pixels {
+            let (sum, count) = alike.entry([r, g, b].map(|channel| channel >> 4)).or_default();
+            sum.iter_mut().zip([r, g, b]).for_each(|(sum, channel)| *sum += u32::from(channel));
+            *count += 1;
+        }
+        let (_, (sum, count)) = alike.into_iter().max_by_key(|&(key, (_, count))| (count, key))?;
+        Some(sum.map(|sum| (sum / count) as u8))
     }
 
     /// Whether there is nothing on it, neither paint nor a text or picture.
@@ -281,6 +343,11 @@ impl Layer {
             let wanted: HashSet<_> = self.seen_tiles().collect();
             old.unwrap_or_else(|| Arc::new(Patterned::new(surface, pattern, |at| wanted.contains(&at))))
         });
+        self.grained = self.finish.and_then(|finish| finish.grain).map(|grain| {
+            let surface = surface.expect("a document whose layers have a grain needs the model's surface");
+            let old = self.grained.take().filter(|old| old.is_for(surface, grain));
+            old.unwrap_or_else(|| Arc::new(Grained::new(surface, grain)))
+        });
     }
 
     fn is_fresh(&self, surface: Option<&Arc<Surface>>) -> bool {
@@ -289,7 +356,12 @@ impl Layer {
             (None, None, _) => true,
             _ => false,
         };
-        is_pattern_fresh && self.is_under_fresh(surface)
+        let is_grain_fresh = match (&self.grained, self.finish.and_then(|finish| finish.grain), surface) {
+            (Some(grained), Some(grain), Some(surface)) => grained.is_for(surface, grain),
+            (None, None, _) => true,
+            _ => false,
+        };
+        is_pattern_fresh && is_grain_fresh && self.is_under_fresh(surface)
     }
 
     fn is_under_fresh(&self, surface: Option<&Arc<Surface>>) -> bool {
@@ -737,6 +809,22 @@ impl Document {
         self.insert_layer(layer);
     }
 
+    /// Makes the lowest layer the active one: that with this name, or an empty one that gets it, or else a new one. A step only
+    /// after [`Document::commit`].
+    pub fn choose_base_layer(&mut self, name: &str) {
+        let lowest = &self.stack.layers[0];
+        let (is_it, is_empty) = (lowest.name == name && lowest.object.is_none(), lowest.is_empty());
+        let fresh = Layer::empty(name.into(), &self.slots);
+        self.change(|stack| {
+            if is_empty {
+                Arc::make_mut(&mut stack.layers[0]).name = name.into();
+            } else if !is_it {
+                stack.layers.insert(0, Arc::new(fresh));
+            }
+            stack.choose(0);
+        });
+    }
+
     fn free_name(&self) -> String {
         let is_free = |name: &String| self.stack.layers.iter().all(|layer| layer.name != *name);
         let mut names = (self.stack.layers.len() + 1..).map(|number| format!("Layer {number}"));
@@ -781,6 +869,70 @@ impl Document {
         self.change_layer(layer, |layer| (layer.slots, layer.object) = (slots, Some(Arc::new(object))));
     }
 
+    /// The number of the layer that was made with this mark.
+    pub fn marked(&self, mark: &str) -> Option<usize> {
+        self.stack.layers.iter().position(|layer| layer.mark.as_deref() == Some(mark))
+    }
+
+    /// Puts layers that the program made where the others with these marks are: new pixels on a layer that is there
+    /// already, whose settings stay, and new layers in the order of `order`, under the texts and pictures that lie on top of everything. All
+    /// of them are visible then. The layers that are chosen stay so. A step only after [`Document::commit`].
+    pub fn put_made(&mut self, made: Vec<Made>, order: &[String]) {
+        for made in made {
+            let tiles = |(slot, image): (&Slot, &Vec<Pixel>)| tiles_of(slot.size, image);
+            let slots: Vec<_> = self.slots.par_iter().zip(&made.images).map(tiles).collect();
+            assert_eq!(slots.len(), self.slots.len(), "an image, or an empty one, for every slot");
+            if let Some(number) = self.marked(&made.mark) {
+                self.change_layer(number, |layer| (layer.slots, layer.object, layer.visible) = (slots, None, true));
+                continue;
+            }
+            let Made { mark, name, opacity, blend, finish, .. } = made;
+            let rank = |mark: &String| order.iter().position(|other| other == mark);
+            let own = rank(&mark);
+            let rank_of = |layer: &Arc<Layer>| layer.mark.as_ref().and_then(rank);
+            let layers = &self.stack.layers;
+            let below = layers.iter().rposition(|layer| rank_of(layer).is_some_and(|other| Some(other) < own));
+            let above = layers.iter().position(|layer| rank_of(layer).is_some_and(|other| Some(other) > own));
+            let under_objects = layers.iter().rposition(|layer| layer.object.is_none()).map_or(0, |top| top + 1);
+            let at = below.map(|below| below + 1).or(above).unwrap_or(under_objects);
+            let empty = Layer::empty(name, &self.slots);
+            let layer = Layer { opacity, blend, finish, mark: Some(mark), slots, ..empty };
+            self.change(|stack| {
+                let moved = |number: usize| number + usize::from(number >= at);
+                stack.layers.insert(at, Arc::new(layer));
+                stack.active = moved(stack.active);
+                stack.also = stack.also.iter().map(|&number| moved(number)).collect();
+            });
+        }
+    }
+
+    /// Deletes the layers with these marks, whatever is chosen. A step only after [`Document::commit`].
+    pub fn delete_made(&mut self, marks: &[String]) {
+        let is_it = |layer: &Arc<Layer>| layer.mark.as_ref().is_some_and(|mark| marks.contains(mark));
+        let fresh = Arc::new(Self::first_layer(&self.slots));
+        self.change(|stack| {
+            let gone: Vec<usize> = (0..stack.layers.len()).filter(|&number| is_it(&stack.layers[number])).collect();
+            let left = |number: usize| number - gone.partition_point(|&other| other < number);
+            stack.also =
+                stack.also.iter().filter(|number| !gone.contains(number)).map(|&number| left(number)).collect();
+            let was_deleted = gone.contains(&stack.active);
+            stack.active = left(stack.active).saturating_sub(usize::from(was_deleted));
+            stack.also.remove(&stack.active);
+            stack.layers.retain(|layer| !is_it(layer));
+            if stack.layers.is_empty() {
+                stack.layers.push(fresh);
+            }
+        });
+    }
+
+    /// What a slot looks like without the layers that the program made.
+    pub fn flatten_own(&self, slot: usize) -> Vec<Pixel> {
+        let mut own = self.clone();
+        let made = own.stack.layers.iter_mut().filter(|layer| layer.mark.is_some());
+        made.for_each(|layer| Arc::make_mut(layer).visible = false);
+        own.flatten(slot)
+    }
+
     /// Says what the picture on a layer is now, after [`Self::change_object`] has shown it.
     pub fn change_picture(&mut self, layer: usize, picture: Picture) {
         self.change_layer(layer, |layer| {
@@ -806,7 +958,7 @@ impl Document {
         let chosen = self.chosen();
         let copy = |&layer: &usize| {
             let layer = &self.stack.layers[layer];
-            Arc::new(Layer { name: format!("{} copy", layer.name), ..Layer::clone(layer) })
+            Arc::new(Layer { name: format!("{} copy", layer.name), mark: None, ..Layer::clone(layer) })
         };
         let copies: Vec<_> = chosen.iter().map(copy).collect();
         let above = chosen[chosen.len() - 1] + 1;
@@ -1068,6 +1220,9 @@ impl Document {
             let Some(mut above) = layer.look(slot, tile) else { continue };
             if let Some(finish) = layer.finish.filter(|finish| finish.mirror && !finish.keeps_shine) {
                 above.to_mut().iter_mut().flat_map(|pixel| &mut pixel[..3]).for_each(|c| *c = finish.darkened(*c));
+            }
+            if let Some(grained) = &layer.grained {
+                grained.lay(slot, &area, above.to_mut());
             }
             for (out, above) in out.chunks_mut(area.width as usize).zip(above.chunks(TILE as usize)) {
                 composite(layer.blend, out, &above[..out.len()], layer.opacity);
@@ -1335,6 +1490,29 @@ mod tests {
         assert!(off <= 1, "{off}");
         document.undo();
         assert!(document.flatten(0) == pixels);
+    }
+
+    #[test]
+    fn a_grain_is_in_the_colours_of_its_layer_only() {
+        let mut document = document([512, 256]);
+        document.set_surface(Arc::new(Surface::flat(&[[512, 256]])));
+        let paint = [90, 90, 90, 255];
+        fill(&mut document, 0, paint);
+        let before = document.flatten(0);
+        for finish in [Finish::ALL[5].1, Finish::ALL[6].1] {
+            document.change_layer(0, |layer| layer.finish = Some(finish));
+            document.commit();
+            let pixels = document.flatten(0);
+            let reds: Vec<_> = (0..256).map(|number| pixels[number * 512 + number][0]).collect();
+            let spread = reds.iter().max().unwrap() - reds.iter().min().unwrap();
+            assert!(spread > 8 && (0..256).all(|y| pixels[y * 512 + 256..][..256] == before[y * 512 + 256..][..256]));
+            // paint without it covers it
+            document.add_layer();
+            fill(&mut document, 0, paint);
+            assert!(document.flatten(0) == before);
+            (0..3).for_each(|_| document.undo());
+            assert!(document.flatten(0) == before);
+        }
     }
 
     #[test]

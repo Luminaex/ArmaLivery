@@ -44,6 +44,8 @@ pub struct Vehicle {
     pub has_logo_plates: bool,
     pub parts: Parts,
     pub rig: Rig,
+    /// As [`Mesh::spins`].
+    pub spins: Vec<bool>,
     /// What the slots are made of in the game.
     pub materials: Materials,
     /// What the document said of them when it was last brought to the 3D view.
@@ -189,6 +191,7 @@ impl Vehicle {
             parts: mesh.parts,
             posed: mesh.rig.start(),
             rig: mesh.rig,
+            spins: mesh.spins,
             shown,
         };
         Ok((vehicle, slots))
@@ -225,6 +228,7 @@ impl Vehicle {
             has_logo_plates: false,
             parts: Parts::default(),
             rig: Rig::default(),
+            spins: Vec::new(),
             materials: Materials::default(),
             materials_shown: Mutex::default(),
             posed: Vec::new(),

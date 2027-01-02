@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use eframe::egui::{self, Event};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, Style, TabViewer};
 use egui_phosphor::regular as icon;
 use paint_core::Document;
 use paint_ui::menus::Menus;
 use paint_ui::remembered::Remembered;
+use serde::{Deserialize, Serialize};
 
+use crate::appearance::{Setup, Welcome};
 use crate::autosave::About;
 use crate::brushes::Brushes;
 use crate::canvas::{Canvas, Kind, Tool, UNUSED};
@@ -22,6 +24,7 @@ use crate::editor::{Editor, Scenery, Wish, staying_open};
 use crate::family::Family;
 use crate::game_files::GameFiles;
 use crate::gpu::Gpu;
+use crate::guided::{self, Guide};
 use crate::job::Job;
 use crate::kept::Kept;
 use crate::live::{self, World};
@@ -33,6 +36,7 @@ use crate::model::{Display, Worn};
 use crate::moving::PartKind;
 use crate::open::Open;
 use crate::palettes::Palettes;
+use crate::panels_file::Arrangements;
 use crate::report::Report;
 use crate::settings::{SendTo, Settings, SettingsWindow};
 use crate::shortcuts::{Action, Shortcut};
@@ -44,7 +48,7 @@ use crate::update::{self, Updates};
 use crate::vehicle::{self, LOGO_SIZES, Vehicle};
 use crate::views::Hover;
 use crate::widgets::{
-    Clicked, delete_button, list_button, list_row, paint_arrow, row_height, row_text, search_field, shortened,
+    Clicked, delete_button, list_button, list_row, paint_arrow, row_height, row_text, search_field, shortened, switch,
 };
 
 pub struct App {
@@ -75,16 +79,24 @@ struct Start {
 
 struct Workspace {
     dock: DockState<Tab>,
+    /// Whose panels these are.
+    setup: Setup,
+    /// They were drawn, so that it is known where they are.
+    is_dock_shown: bool,
+    arrangements: Kept<Arrangements>,
     panels: Panels,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Tab {
     Model,
     Uv,
     Layers,
     Slots,
     Material,
+    Details,
+    /// Only in the setup Painter.
+    Brush,
 }
 
 pub struct Panels {
@@ -140,6 +152,15 @@ pub struct Panels {
     wish: Option<Wish>,
     /// The window with the chosen layer's effects is open.
     pub effects_open: bool,
+    pub guide: Guide,
+    /// The window that asks for a style and a setup, until it is answered.
+    pub welcome: Option<Welcome>,
+    /// The panel Material is about the whole slot, and not about the chosen layers.
+    pub whole_slot: bool,
+    /// The panels are to go back to where they were at first.
+    pub reset_panels: bool,
+    /// The other one of the 3D and the UV view is to be seen.
+    switch_view: bool,
 }
 
 /// The backpack that a soldier can wear while the uniform is painted: the one that was open last.
@@ -170,6 +191,8 @@ pub type OpenVehicle = Open<Vehicle>;
 impl App {
     pub fn new(ctx: &egui::Context, gpu: Gpu, open_first: Option<String>, places: Places) -> Self {
         theme::apply(ctx);
+        // the window says so later when they are damaged
+        theme::use_style(ctx, Kept::<Settings>::load(places.settings()).now.look.style);
         ctx.add_plugin(Menus::default());
         ctx.options_mut(|options| options.zoom_with_keyboard = false); // the settings have the size
         let (log, log_start) = Log::start(&places.data);
@@ -212,6 +235,7 @@ impl App {
                     let (brushes, mut problems) = Brushes::load(ui.ctx(), self.places.brushes());
                     let (palettes, others) = Palettes::load(self.places.palettes());
                     problems.extend(others);
+                    let arrangements = Kept::<Arrangements>::load(self.places.panels());
                     let mut panels =
                         Panels::new(self.gpu.clone(), start, self.places.clone(), brushes, palettes, self.log.clone());
                     match self.log_start.take() {
@@ -235,13 +259,15 @@ impl App {
                     }
                     panels.offer_recovery();
                     if panels.error.is_none() {
-                        let kept =
-                            [&panels.settings.problem, &panels.remembered.problem].into_iter().flatten().cloned();
+                        let kept = [&panels.settings.problem, &panels.remembered.problem, &arrangements.problem];
+                        let kept = kept.into_iter().flatten().cloned();
                         let first = problems.first().map(|problem| format!("{problem:#}"));
                         let told: Vec<_> = kept.chain(first).collect();
                         panels.error = (!told.is_empty()).then(|| told.join(". "));
                     }
-                    Stage::Ready(Box::new(Workspace { dock: default_layout(), panels }))
+                    let setup = panels.setup();
+                    let dock = arrangements.now.of(setup);
+                    Stage::Ready(Box::new(Workspace { dock, setup, is_dock_shown: false, arrangements, panels }))
                 }
                 Err(error) => {
                     self.log.write(&format!("ERROR The game could not be read: {error:#}"));
@@ -282,6 +308,7 @@ impl App {
             match (use_folder(self.places.settings(), folder), &mut self.stage) {
                 (Ok(()), stage) => {
                     if let Stage::Ready(workspace) = stage {
+                        workspace.keep_panels();
                         workspace.panels.close_all(); // the question about their changes came first
                     }
                     *stage = Stage::Reading(read_game(ui.ctx(), &self.places));
@@ -328,6 +355,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         if let Stage::Ready(workspace) = &mut self.stage {
+            workspace.keep_panels();
             workspace.panels.leave();
             // after that, as the new one looks for autosaves that nobody holds
             if workspace.panels.restart
@@ -363,16 +391,10 @@ fn use_folder(settings: PathBuf, folder: PathBuf) -> Result<()> {
     settings.save()
 }
 
-fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Model]);
-    let tree = dock.main_surface_mut();
-    let [_, right] = tree.split_right(NodeIndex::root(), 0.62, vec![Tab::Uv]);
-    tree.split_below(right, 0.62, vec![Tab::Layers, Tab::Slots, Tab::Material]);
-    dock
-}
-
 /// Width of the strip with the tools.
 const TOOLS: f32 = 72.0;
+/// The same with icons only.
+const SLIM_TOOLS: f32 = 46.0;
 /// The size of the list of models as a menu.
 const LIST: egui::Vec2 = egui::vec2(380.0, 560.0);
 /// Said of a click with the fill tool beside everything on a texture.
@@ -400,6 +422,9 @@ impl Workspace {
             if !panels.behind.is_empty() {
                 show_tabs(ui, panels);
             }
+            if panels.setup() == Setup::Guided && panels.choosing {
+                show_steps(ui, panels);
+            }
             egui::Panel::bottom("readout").show(ui, |ui| panels.readout(ui));
             egui::CentralPanel::default().show(ui, |ui| panels.start_screen(ui));
             panels.show_settings(ui.ctx());
@@ -410,26 +435,39 @@ impl Workspace {
         }
         egui::Panel::top("toolbar").show(ui, |ui| panels.toolbar(ui));
         show_tabs(ui, panels);
-        egui::Panel::top("options").show(ui, |ui| panels.tool_options(ui));
-        let strip = egui::Frame::side_top_panel(ui.style()).inner_margin(4);
-        egui::Panel::left("tools")
-            .resizable(false)
-            .exact_size(TOOLS)
-            .frame(strip)
-            .show(ui, |ui| panels.editor().tools(ui));
+        let setup = panels.setup();
+        match setup {
+            Setup::Standard => drop(egui::Panel::top("options").show(ui, |ui| panels.tool_options(ui))),
+            Setup::Painter => {}
+            Setup::Guided => show_steps(ui, panels),
+        }
+        egui::Panel::bottom("readout").show(ui, |ui| panels.readout(ui));
+        match setup {
+            Setup::Standard => tool_strip(ui, TOOLS, |ui| panels.editor().tools(ui)),
+            Setup::Painter => tool_strip(ui, SLIM_TOOLS, |ui| panels.editor().slim_tools(ui)),
+            Setup::Guided => {
+                let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(0);
+                let side = egui::Panel::left("guide").resizable(false).exact_size(guided::WIDTH).frame(frame);
+                side.show(ui, |ui| panels.guide(ui));
+                let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(8);
+                let side = egui::Panel::right("guided layers").resizable(false).exact_size(guided::LAYERS).frame(frame);
+                side.show(ui, |ui| {
+                    ui.strong("Layers");
+                    ui.separator();
+                    panels.layers(ui);
+                });
+            }
+        }
         if panels.tool.kind != Kind::Transform {
             panels.editor().end_transform(Canvas::apply_transform); // another tool was chosen
         }
-        egui::Panel::bottom("readout").show(ui, |ui| panels.readout(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            let mut style = Style::from_egui(ui.style());
-            style.tab.tab_body.inner_margin = 6.into();
-            DockArea::new(&mut self.dock)
-                .style(style)
-                .show_leaf_close_all_buttons(false)
-                .show_leaf_collapse_buttons(false)
-                .show_inside(ui, panels);
-        });
+        if setup == Setup::Guided {
+            let frame = egui::Frame::central_panel(ui.style()).inner_margin(6);
+            egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| panels.model(ui));
+        } else {
+            self.show_dock(ui, setup);
+        }
+        let panels = &mut self.panels;
         panels.editor().effects(ui.ctx());
         panels.editor().finish_change(ui.ctx());
         panels.show_settings(ui.ctx());
@@ -446,6 +484,67 @@ impl Workspace {
         panels.finish_frame(ui.ctx());
         std::mem::take(&mut panels.pick_arma_folder)
     }
+}
+
+impl Workspace {
+    /// The panels that can be moved.
+    fn show_dock(&mut self, ui: &mut egui::Ui, setup: Setup) {
+        if self.setup != setup {
+            self.keep_panels();
+            (self.dock, self.setup) = (self.arrangements.now.of(setup), setup);
+            self.is_dock_shown = false;
+        }
+        if std::mem::take(&mut self.panels.reset_panels) {
+            self.arrangements.now.set(setup, None);
+            self.dock = self.arrangements.now.of(setup);
+        }
+        if std::mem::take(&mut self.panels.switch_view) {
+            self.switch_view();
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let mut style = Style::from_egui(ui.style());
+            style.tab.tab_body.inner_margin = 6.into();
+            DockArea::new(&mut self.dock)
+                .style(style)
+                .show_leaf_close_all_buttons(false)
+                .show_leaf_collapse_buttons(false)
+                .show_inside(ui, &mut self.panels);
+        });
+        self.is_dock_shown = true;
+    }
+
+    /// Brings the UV view to the front where the 3D view is, and the other way round.
+    fn switch_view(&mut self) {
+        let is_in_front = |tab| {
+            let path = self.dock.find_tab(&tab)?;
+            Some(self.dock.leaf(path.node_path()).ok()?.active == path.tab)
+        };
+        let hidden = if is_in_front(Tab::Model) == Some(false) { Tab::Model } else { Tab::Uv };
+        if let Some(path) = self.dock.find_tab(&hidden) {
+            // it was just found
+            self.dock.set_active_tab(path).expect("a tab that is there");
+        }
+    }
+
+    /// Notes where the panels are now. The program goes on without that, as it is only about their places.
+    fn keep_panels(&mut self) {
+        if !self.is_dock_shown {
+            return;
+        }
+        self.arrangements.now.set(self.setup, Some(self.dock.clone()));
+        if let Err(error) = self.arrangements.save() {
+            self.panels.log.write(&format!("ERROR {error:#}"));
+        }
+    }
+}
+
+fn tool_strip(ui: &mut egui::Ui, width: f32, show: impl FnOnce(&mut egui::Ui)) {
+    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(4);
+    egui::Panel::left("tools").resizable(false).exact_size(width).frame(frame).show(ui, show);
+}
+
+fn show_steps(ui: &mut egui::Ui, panels: &mut Panels) {
+    egui::Panel::top("steps").exact_size(guided::BAR).show(ui, |ui| panels.steps_bar(ui));
 }
 
 fn show_tabs(ui: &mut egui::Ui, panels: &mut Panels) {
@@ -467,6 +566,8 @@ impl TabViewer for Panels {
             Tab::Layers => "Layers",
             Tab::Slots => "Slots",
             Tab::Material => "Material",
+            Tab::Details => "Details",
+            Tab::Brush => "Colour and brush",
         }
         .into()
     }
@@ -478,6 +579,8 @@ impl TabViewer for Panels {
             Tab::Layers => self.layers(ui),
             Tab::Slots => self.slots(ui),
             Tab::Material => self.material(ui),
+            Tab::Details => self.details(ui),
+            Tab::Brush => self.brush(ui),
         }
     }
 
@@ -493,8 +596,10 @@ impl TabViewer for Panels {
 impl Panels {
     fn new(gpu: Arc<Gpu>, start: Start, places: Places, brushes: Brushes, palettes: Palettes, log: Rc<Log>) -> Self {
         let Start { catalogue, remembered, recent_projects } = start;
+        // nothing was painted or set up so far
+        let is_new = !places.settings().exists() && !places.remembered().exists();
         let settings = Kept::<Settings>::load(places.settings());
-        Self {
+        let mut panels = Self {
             gpu,
             catalogue: Arc::new(catalogue),
             search: String::new(),
@@ -532,7 +637,14 @@ impl Panels {
             unfinished: None,
             wish: None,
             effects_open: false,
-        }
+            guide: Guide::default(),
+            welcome: None,
+            whole_slot: false,
+            reset_panels: false,
+            switch_view: false,
+        };
+        panels.welcome(is_new);
+        panels
     }
 
     /// What is noted once everything of a frame has happened.
@@ -544,7 +656,7 @@ impl Panels {
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop"));
             let (painter, rect) = (ctx.layer_painter(layer), ctx.content_rect());
             painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(170));
-            let text = "Drop a project or a model of your own to open it, or a PNG to put it on the model";
+            let text = "Drop a project or a model of your own to open it, or a picture to put it on the model";
             let font = egui::FontId::proportional(22.0);
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, egui::Color32::WHITE);
         }
@@ -659,7 +771,7 @@ impl Panels {
     }
 
     /// Does what the shared panels leave to the program.
-    fn grant_wish(&mut self, ctx: &egui::Context) {
+    pub fn grant_wish(&mut self, ctx: &egui::Context) {
         match self.wish.take() {
             Some(Wish::DeleteLastLayer) => self.dialog = Some(Dialog::DeleteLastLayer),
             Some(Wish::ShowModel(model, view)) => match self.variant_with(&model) {
@@ -687,8 +799,9 @@ impl Panels {
             Action::SaveAs => self.save(ctx, true, None),
             Action::Export => self.choose_export(ctx),
             Action::SendToGame => self.send_to_game(ctx),
-            Action::ExportGif => self.choose_gif(ctx),
+            Action::ExportGif => self.choose_gif(),
             Action::NewTab => self.new_tab(),
+            Action::SwitchView => self.switch_view = true,
             _ => {
                 self.editor().act(ctx, action);
                 self.grant_wish(ctx);
@@ -699,6 +812,14 @@ impl Panels {
     /// The row with the settings of the tool in hand.
     fn tool_options(&mut self, ui: &mut egui::Ui) {
         self.editor().tool_options_with(ui, |editor, ui| editor.fill_slot_button(ui));
+        self.grant_wish(ui.ctx());
+    }
+
+    /// The same as a panel.
+    fn brush(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            self.editor().tool_panel(ui, |editor, ui| editor.fill_slot_button(ui));
+        });
         self.grant_wish(ui.ctx());
     }
 
@@ -723,7 +844,7 @@ impl Panels {
             let is_uniform = open.vehicle.category.subject() == Subject::Uniform;
             self.editor().shared_button(ui, "both sleeves");
             if is_uniform {
-                ui.toggle_value(&mut self.backpack.shown, "Backpack").on_hover_text(format!(
+                switch(ui, &mut self.backpack.shown, "Backpack").on_hover_text(format!(
                     "Wear {} in grey, to see what it covers. Open another backpack to wear that one.",
                     self.backpack.class
                 ));
@@ -749,7 +870,7 @@ impl Panels {
     fn with_scenery(&mut self, show: impl FnOnce(&mut Editor<'_, Vehicle>, &Scenery<'_>)) {
         let worn = self.open.as_ref().and_then(|open| self.backpack.worn(&open.vehicle)).cloned();
         let settings = self.settings.now.clone();
-        let background = settings.look.background;
+        let background = settings.look.background();
         let scenery = Scenery { mouse: &settings.mouse, background, worn: worn.as_ref() };
         show(&mut self.editor(), &scenery);
     }
@@ -799,6 +920,12 @@ impl Panels {
                     self.send_to_game(ui.ctx());
                 }
                 self.map_button(ui);
+                ui.separator();
+                let hint = "Write the files for a mission or a server, to use or to send";
+                let hint = self.hint(hint, Action::Export);
+                if ui.button((icon::EXPORT, "Export...")).on_hover_text(hint).clicked() {
+                    self.choose_export(ui.ctx());
+                }
                 self.update_button(ui);
             });
         });
@@ -837,7 +964,11 @@ impl Panels {
                 ("Open...", Action::Open, "Open a project, in a tab of its own"),
                 ("Save", Action::Save, "Save the project"),
                 ("Save as...", Action::SaveAs, "Save it as another file"),
-                ("Export...", Action::Export, "Write the painted textures as .paa and .png"),
+                (
+                    "Export...",
+                    Action::Export,
+                    "Write the painted textures, the materials and the code for a mission, to use or to send",
+                ),
                 ("Export GIF...", Action::ExportGif, "Save a looping picture of it turning round once"),
                 ("Close tab", Action::CloseTab, "It asks first if something is not saved"),
                 ("Settings", Action::Settings, "Keys, the Arma 3 folder and profile, the mouse, the look, autosave"),
@@ -860,7 +991,7 @@ impl Panels {
                 Some(Action::Save) => self.save(ui.ctx(), false, None),
                 Some(Action::SaveAs) => self.save(ui.ctx(), true, None),
                 Some(Action::Export) => self.choose_export(ui.ctx()),
-                Some(Action::ExportGif) => self.choose_gif(ui.ctx()),
+                Some(Action::ExportGif) => self.choose_gif(),
                 Some(Action::NewTab) => self.new_tab(),
                 Some(Action::CloseTab) => self.request(ui.ctx(), Next::CloseTab(self.place)),
                 Some(Action::Settings) => self.settings_window.is_open = true,
@@ -992,7 +1123,7 @@ impl Panels {
         });
     }
 
-    fn object_list(&mut self, ui: &mut egui::Ui) {
+    pub fn object_list(&mut self, ui: &mut egui::Ui) {
         search_field(ui, &mut self.search, "Search name, class or faction");
         ui.horizontal(|ui| {
             for (subject, label) in Subject::ALL {
@@ -1101,6 +1232,7 @@ impl Panels {
                 ui.horizontal(|ui| {
                     if ui.button("Back").clicked() {
                         self.choosing = false;
+                        self.guide.is_tutorial = false;
                     }
                     ui.label("What do you want to paint?");
                 });
@@ -1123,6 +1255,10 @@ impl Panels {
             }
             if button(ui, "Open your own model...").on_hover_text(OWN_MODEL).clicked() {
                 self.choose_model(ui.ctx());
+            }
+            let hint = "Paint a first livery in five steps. Your own setup comes back when you leave it";
+            if button(ui, "Guided tutorial").on_hover_text(hint).clicked() {
+                self.start_tutorial();
             }
             ui.add_space(20.0);
             let hint = self.hint("Keys, the Arma 3 folder, the mouse and more", Action::Settings);
